@@ -1,11 +1,12 @@
-name: Keep Render service awake
+name: Keep Veyra backends awake
 
-# Render's free tier spins the web service down after ~15 minutes without
-# inbound traffic. While it spins back up, Render serves its own loading page,
-# which Chrome refuses to frame — Veyra tabs then show
-# "veyraserver-xscy.onrender.com refused to connect (ERR_BLOCKED_BY_RESPONSE)".
-# This workflow pings the service every 10 minutes so it never goes idle.
-# If the service URL changes, update it here (and in the browser web config).
+# Free instances spin down after inactivity. Ping every configured backend so a
+# healthy primary and its backups are warm before a browser needs them.
+#
+# Optional repository variables:
+#   VEYRA_BACKENDS       comma-separated backend origins
+#   VEYRA_GATEWAY_URL    stable gateway URL (Caddy or Cloudflare Worker)
+# If VEYRA_BACKENDS is not set, the original Render service is used.
 
 on:
   schedule:
@@ -16,11 +17,29 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      VEYRA_BACKENDS: ${{ vars.VEYRA_BACKENDS || 'https://veyraserver-xscy.onrender.com' }}
+      VEYRA_GATEWAY_URL: ${{ vars.VEYRA_GATEWAY_URL }}
     steps:
-      - name: Ping the Veyra API health endpoint
+      - name: Ping configured Veyra backends
         run: |
-          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 120 https://veyraserver-xscy.onrender.com/health)
-          echo "health responded: $code"
-          if [ "$code" != "200" ]; then
-            echo "::warning::VeyraServer health check returned $code (service may be suspended or the URL changed)"
+          set -u
+          failed=0
+          IFS=',' read -ra urls <<< "$VEYRA_BACKENDS"
+          for raw in "${urls[@]}"; do
+            url="${raw%/}"
+            [ -z "$url" ] && continue
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 120 "$url/health" || true)
+            api=$(node -e "try{const j=require('/tmp/health.json');process.stdout.write(j.api||'')}catch{}" 2>/dev/null || true)
+            echo "$url -> HTTP $code${api:+ (api=$api)}"
+            if [ "$code" != "200" ]; then
+              echo "::warning::Veyra backend $url returned $code"
+              failed=$((failed + 1))
+            fi
+          done
+          if [ -n "${VEYRA_GATEWAY_URL:-}" ]; then
+            code=$(curl -s -o /tmp/gateway.json -w "%{http_code}" --max-time 30 "${VEYRA_GATEWAY_URL%/}/__veyra/gateway/health" || true)
+            echo "gateway -> HTTP $code"
+            [ "$code" != "200" ] && echo "::warning::Veyra gateway returned $code"
           fi
+          echo "Unhealthy backends: $failed"

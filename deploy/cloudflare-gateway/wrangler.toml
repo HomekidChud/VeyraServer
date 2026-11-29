@@ -1,0 +1,21 @@
+name = "veyra-api-gateway"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Deploy with:
+#   npx wrangler deploy
+# Then add the resulting workers.dev URL (or your custom domain) to the browser
+# boot.json apiBase and CSP allowlist. Set the same list on every backend's
+# PUBLIC_API_ORIGIN so rewritten pages call the gateway, not one replica.
+[vars]
+VEYRA_BACKENDS = '["https://veyraserver-xscy.onrender.com","https://veyra-backup.fly.dev"]'
+VEYRA_FRONTEND_ORIGINS = "https://homekidchud.github.io,https://localhost"
+VEYRA_HEALTH_TTL_MS = "15000"
+VEYRA_HEALTH_TIMEOUT_MS = "4000"
+VEYRA_FAILOVER_STATUSES = "502,503,504"
+
+# Optional custom domain:
+# [[routes]]
+# pattern = "api.veyra.example/*"
+# zone_name = "veyra.example"

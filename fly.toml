@@ -1,0 +1,45 @@
+# VeyraServer on Fly.io.
+# 1. Change `app` to a globally unique name, or run `fly launch --no-deploy`
+#    and let Fly rewrite it.
+# 2. Create the data volume: fly volumes create veyra_data --region iad --size 1
+# 3. Set secrets: fly secrets set VEYRA_AUTH_SECRET=... MONGODB_URI=...
+# 4. Deploy: fly deploy
+app = "veyra-backup"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  VEYRA_ENV = "production"
+  PORT = "8080"
+  VEYRA_DATA_DIR = "/data"
+  BROWSER_ENABLED = "false"
+  VEYRA_CHROMIUM_ENABLED = "false"
+  GATE_ENABLED = "true"
+  GATE_WAITLIST_OPEN = "true"
+  FRONTEND_ORIGIN = "https://homekidchud.github.io,https://localhost"
+  VEYRA_FRONTEND_URL = "https://homekidchud.github.io/VeyraBrowser/"
+  PUBLIC_API_ORIGIN = "https://veyra-backup.fly.dev"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 100
+    hard_limit = 250
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[[mounts]]
+  source = "veyra_data"
+  destination = "/data"

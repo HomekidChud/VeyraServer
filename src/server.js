@@ -5440,7 +5440,9 @@ const vpnErrStatus = code => ({ VPN_DISABLED: 503, VPN_NOT_CONFIGURED: 404, VPN_
 
 const deployRevision = /^[a-f0-9]{40}$/i.test(process.env.RENDER_GIT_COMMIT || "") ? process.env.RENDER_GIT_COMMIT : "";
 app.get(['/health', '/api/health'], (req, res) => res.set("Cache-Control", "no-store")
-  .json({ ok: true, uptime: Math.round(process.uptime()), plan: VEYRA_CONFIG.plan.label, time: new Date().toISOString(),
+  .json({ ok: true, api: "veyra", service: "VeyraServer", version: VEYRA_VERSION,
+    uptime: Math.round(process.uptime()), plan: VEYRA_CONFIG.plan.label, time: new Date().toISOString(),
+    persistence: { mode: mongoStore.connected ? "mongodb" : "local", mongoConfigured: mongoStore.enabled, mongoConnected: mongoStore.connected },
     ...(deployRevision ? { revision: deployRevision } : {}) }));
 
 let vpnProfileHydration, vpnProfileRefreshAt = 0;

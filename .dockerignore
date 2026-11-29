@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+data
+*.log
+.env
+.env.*
+!.env.example
+coverage
+.nyc_output
+.DS_Store

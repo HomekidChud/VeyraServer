@@ -1,0 +1,58 @@
+services:
+  veyra:
+    build: .
+    image: veyra-server:local
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - "${VEYRA_PORT:-10000}:10000"
+    environment:
+      NODE_ENV: production
+      VEYRA_ENV: production
+      PORT: "10000"
+      VEYRA_DATA_DIR: /data
+      MONGODB_URI: mongodb://mongo:27017/veyra
+      MONGODB_DB: veyra
+      MONGODB_MAX_POOL_SIZE: "4"
+      BROWSER_ENABLED: "false"
+      VEYRA_CHROMIUM_ENABLED: "false"
+      GATE_ENABLED: "true"
+      GATE_WAITLIST_OPEN: "true"
+      FRONTEND_ORIGIN: "${FRONTEND_ORIGIN:-https://homekidchud.github.io,https://localhost}"
+      PUBLIC_API_ORIGIN: "${PUBLIC_API_ORIGIN:-http://localhost:10000}"
+      VEYRA_FRONTEND_URL: "${VEYRA_FRONTEND_URL:-https://homekidchud.github.io/VeyraBrowser/}"
+      VEYRA_AUTH_SECRET: "${VEYRA_AUTH_SECRET:?set VEYRA_AUTH_SECRET in .env}"
+      VEYRA_SIGNUP_KEY: "${VEYRA_SIGNUP_KEY:-}"
+      VEYRA_ADMIN_TOKEN: "${VEYRA_ADMIN_TOKEN:-}"
+      GATE_OWNER_TOKENS: "${GATE_OWNER_TOKENS:-}"
+      BRAVE_SEARCH_API_KEY: "${BRAVE_SEARCH_API_KEY:-}"
+      BING_SEARCH_API_KEY: "${BING_SEARCH_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_API_BASE: "${OPENAI_API_BASE:-}"
+    volumes:
+      - veyra_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:10000/health').then(r=>r.json()).then(j=>process.exit(j.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    command: ["mongod", "--bind_ip_all"]
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  veyra_data:
+  mongo_data:
