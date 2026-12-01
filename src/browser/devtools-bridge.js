@@ -287,6 +287,7 @@ function installVeyraDevtools(emitFn, opts) {
   function storageList(kind) { const s = store(kind), out = []; for (let i = 0; i < s.length && i < 2000; i++) { const k = s.key(i); const v = s.getItem(k) || ""; out.push([k, v.length > 20000 ? v.slice(0, 20000) + "…" : v]); } return out; }
 
   
+  const EXT_MAX_CHARS = 2 * 1024 * 1024 * 1024;
   const ext = { css: new Map(), scripts: new Map(), scriptValues: new Map(), zoom: 1 };
   function extStyle(key, css) {
     let el = document.querySelector("style[" + OWN + '="ext-' + key + '"]');
@@ -401,13 +402,13 @@ function installVeyraDevtools(emitFn, opts) {
     "ext.css": p => {
       const css = p.css ? String(p.css) : "";
       if (/@import\b|url\s*\(|javascript\s*:|expression\s*\(|-moz-binding|behavior\s*:|@font-face|@namespace\b/i.test(css)) throw new Error("Veyra only allows isolated CSS extensions; imports, URLs and script-capable constructs are blocked.");
-      if (css.length > 120000) throw new Error("Extension CSS exceeds the 120 KB safety limit.");
-      extStyle("user-" + String(p.key).replace(/[^\w-]/g, ""), css.slice(0, 120000)); return true;
+      if (css.length > EXT_MAX_CHARS) throw new Error("Extension CSS exceeds the 2 GB safety limit.");
+      extStyle("user-" + String(p.key).replace(/[^\w-]/g, ""), css); return true;
     },
     "ext.script": p => {
       const key = String(p.key || "user").replace(/[^\w-]/g, "");
       const source = String(p.script || "");
-      if (source.length > 200000) throw new Error("Userscript exceeds the 200 KB safety limit.");
+      if (source.length > EXT_MAX_CHARS) throw new Error("Userscript exceeds the 2 GB safety limit.");
       const old = ext.scripts.get(key); if (old === source) return true;
       if (!source.trim()) { ext.scripts.delete(key); extStyle("script-" + key, ""); return true; }
       const values = ext.scriptValues.get(key) || Object.create(null); ext.scriptValues.set(key, values);
@@ -415,7 +416,7 @@ function installVeyraDevtools(emitFn, opts) {
       const gmSet = (name, value) => { values[String(name)] = value; return value; };
       const gmDelete = name => { delete values[String(name)]; return true; };
       const gmList = () => Object.keys(values).slice(0, 200);
-      const gmStyle = css => { if (String(css).length > 120000) throw new Error("GM_addStyle CSS is too large."); extStyle("script-" + key, String(css)); };
+      const gmStyle = css => { if (String(css).length > EXT_MAX_CHARS) throw new Error("GM_addStyle CSS is too large."); extStyle("script-" + key, String(css)); };
       const run = new Function("GM_getValue", "GM_setValue", "GM_deleteValue", "GM_listValues", "GM_addStyle", `${source}\n//# sourceURL=veyra-userscript-${key}.user.js`);
       run(gmGet, gmSet, gmDelete, gmList, gmStyle);
       ext.scripts.set(key, source); return true;
