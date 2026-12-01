@@ -354,6 +354,17 @@ class MongoStore {
     ));
     if (!result?.acknowledged) throw new Error("Access policy write was not acknowledged");
   }
+  async loadServerRegistry() {
+    const result = await this.withDb(async db => ({ doc: await db.collection("gate_state").findOne({ _id: "server-registry" }) }));
+    if (!result) throw new Error("Server registry storage unavailable");
+    return result.doc === null ? null : result.doc.state;
+  }
+  async saveServerRegistry(state) {
+    const result = await this.withDb(db => db.collection("gate_state").replaceOne(
+      { _id: "server-registry" }, { _id: "server-registry", state }, { upsert: true, writeConcern: { w: "majority" } }
+    ));
+    if (!result?.acknowledged) throw new Error("Server registry write was not acknowledged");
+  }
   status() { return { configured: !!this.uri, enabled: this.enabled, connected: this.connected, db: this.dbName, poolSize: this.maxPoolSize, cacheBodyMaxBytes: this.cacheBodyMaxBytes, cacheTtlMs: this.cacheTtlMs, retryAfter: this.retryAfter || null, disabledReason: this.disabledReason || null, stats: { ...this.stats } }; }
   async close() { this.connected = false; try { await this.client?.close(); } catch {} this.client = null; this.db = null; }
 }

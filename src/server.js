@@ -5438,6 +5438,25 @@ const vpnErrStatus = code => ({ VPN_DISABLED: 503, VPN_NOT_CONFIGURED: 404, VPN_
 
 
 
+const { ServerRegistry } = require("./core/server-registry");
+const serverRegistry = new ServerRegistry({ dataDir: CFG.authDataDir, persistence: mongoStore });
+// Public rotation list: the browser merges this into its server pool after reaching any healthy origin.
+app.get('/api/servers', async (req, res) => {
+  await serverRegistry.ready();
+  res.set("Cache-Control", "no-store").json(serverRegistry.publicView());
+});
+app.get('/api/admin/servers', requireAdmin, async (req, res) => {
+  await serverRegistry.ready();
+  res.set("Cache-Control", "no-store").json({ ok: true, ...serverRegistry.state });
+});
+app.put('/api/admin/servers', requireAdmin, express.json({ limit: '64kb' }), async (req, res) => {
+  try {
+    const state = await serverRegistry.update(req.body || {});
+    serverLog('info', 'SERVERS', `Admin updated server rotation: ${state.servers.length} server(s), strategy=${state.strategy}.`);
+    res.json({ ok: true, ...state });
+  } catch (e) { respondError(res, e.status || 500, e.message || "Could not save servers.", e.code || "SERVERS_SAVE_FAILED"); }
+});
+
 const deployRevision = /^[a-f0-9]{40}$/i.test(process.env.RENDER_GIT_COMMIT || "") ? process.env.RENDER_GIT_COMMIT : "";
 app.get(['/health', '/api/health'], (req, res) => res.set("Cache-Control", "no-store")
   .json({ ok: true, api: "veyra", service: "VeyraServer", version: VEYRA_VERSION,
