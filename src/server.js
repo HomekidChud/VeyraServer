@@ -2395,9 +2395,11 @@ function makeGetFormProxyAction(url, sid) {
 // TEMPORARY: Veyra's streamed Chromium is not fully working yet, so the
 // "Verify in real Chromium" handoff is hidden from the challenge screen.
 // Flip this back to false once Chromium fully works to restore the option.
-const CHROMIUM_VERIFY_DISABLED = true;
+const CHROMIUM_VERIFY_DISABLED_FORCED = /^(1|true|yes|on)$/i.test(String(process.env.CHROMIUM_VERIFY_DISABLED || ""));
 
 function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
+  // The real-Chromium handoff is offered whenever this server can run Chromium.
+  const CHROMIUM_VERIFY_DISABLED = CHROMIUM_VERIFY_DISABLED_FORCED || !CFG.browserEnabled;
   const safe = escapeHtml(url);
   let query = "";
   try { const u = new URL(url); const cont = u.searchParams.get("continue"); const src = cont ? new URL(cont) : u; query = src.searchParams.get("q") || src.searchParams.get("query") || ""; } catch {}
@@ -2407,7 +2409,7 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
     google ? "Google is asking for a captcha" : "This site requires its own security verification";
   const why = google
     ? "Google did not serve search results through Fast Proxy. Continue with Veyra Search or open Google directly. Veyra will not bypass Google's checks."
-    : `Veyra's server proxy detected a security or bot-verification page (${escapeHtml(info?.type || "verification")}). It was not indexed as site content and Veyra will not attempt to bypass the site's security controls.`;
+    : `Veyra's server proxy detected a security or bot-verification page (${escapeHtml(info?.type || "verification")}). It was not indexed as site content and Veyra will not attempt to bypass the site's security controls. Sites behind Cloudflare often refuse datacenter IPs outright; run Veyra on your own computer (Settings, Servers, Use local server) so the check runs on your own connection.`;
   const alt = query ? [
     ["Bing", `https://www.bing.com/search?q=${encodeURIComponent(query)}`],
     ["Brave Search", `https://search.brave.com/search?q=${encodeURIComponent(query)}`],
@@ -7973,7 +7975,13 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     // it — and when the site's check passes and redirects, the fast proxy
     // follows the redirect and the site loads fully instead of being
     // replaced by an interstitial card.
-    if (challenge.type === "unusual-traffic") {
+    // A Cloudflare managed challenge (cf-mitigated: challenge) validates the
+    // hostname it runs on, so it can never complete inside a rewritten proxy
+    // page ("Unable to connect to the website"). Hand it to real Chromium
+    // (the user completes the site's own check, cookies sync back) or, when
+    // Chromium is unavailable, explain it instead of showing a broken loop.
+    const cfManaged = /challenge/i.test(String(result.cfMitigated || ""));
+    if (challenge.type === "unusual-traffic" || cfManaged) {
       res.setHeader("X-Veyra-Challenge", "true");
       res.setHeader("X-Veyra-Canonical-URL", canonical);
       return res.status(200).type("html").send(challengeFallbackHtml(canonical, challenge, sid, requestOrigin(req)));
