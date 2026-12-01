@@ -204,3 +204,22 @@ The script exits non-zero only when no backend is healthy.
    origin the primary.
 6. Run `scripts/check-backends.js` and test the browser with the Render host
    blocked in DevTools to confirm it switches.
+
+## 6. Server rotation from the admin panel
+
+Admin > Servers lets you add any number of VeyraServer origins (Render, Fly.io,
+Railway, Koyeb, a VPS, a Cloudflare gateway), enable or disable them, set their
+priority, and choose a mode:
+
+- Auto rotation: priority failover, or spread load across healthy servers.
+- Pin one server: that server goes first, the rest stay as backups.
+- Local server: this browser uses `http://localhost:10000` first (run `npm start`
+  in VeyraServer). Only loopback addresses are accepted.
+
+Save applies to the current browser. Publish stores the list through
+`PUT /api/admin/servers` (MongoDB when configured, otherwise
+`VEYRA_DATA_DIR/server-registry.json`). Every browser then caches
+`GET /api/servers` from whichever healthy origin it reaches and adds those
+servers to its fallbacks. The maintenance screen also has a Use local server
+button. For a list that survives every server being down, copy the generated
+snippet into `VeyraBrowser/web/config/boot.json`.
