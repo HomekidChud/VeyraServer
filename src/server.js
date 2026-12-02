@@ -279,6 +279,16 @@ const CFG = Object.freeze({
   proxyWarmPerHost: numberEnv("PROXY_WARM_PER_HOST", LEAN_MODE ? 2 : 4, 1, 16),
   proxyCriticalPreloadLimit: numberEnv("PROXY_CRITICAL_PRELOAD_LIMIT", LEAN_MODE ? 12 : 24, 4, 40),
   proxyWarmHardMs: numberEnv("PROXY_WARM_HARD_MS", LEAN_MODE ? 3500 : 10000, 1500, 30000),
+  // Rendered-page cache: the fully rewritten HTML of a proxied page is reused
+  // for a short window so back/forward, reloads, prefetches and repeat visits
+  // skip upstream fetch + parse + rewrite entirely (sub-10 ms responses).
+  // Tests drive stubbed upstreams and per-request state transitions, so the
+  // rendered-page cache stays off there; it must never outlive a real change.
+  viewCacheEnabled: boolEnv("VIEW_CACHE_ENABLED", process.env.VEYRA_ENV !== "test"),
+  viewCacheTtlMs: numberEnv("VIEW_CACHE_TTL_MS", 15000, 1000, 120000),
+  viewCacheMaxEntries: numberEnv("VIEW_CACHE_MAX_ENTRIES", 48, 1, 512),
+  viewCacheMaxBodyBytes: numberEnv("VIEW_CACHE_MAX_BODY_BYTES", 3 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
+  viewCacheMaxTotalBytes: numberEnv("VIEW_CACHE_MAX_TOTAL_BYTES", 32 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
   mediaRequestTimeoutMs: numberEnv("MEDIA_REQUEST_TIMEOUT_MS", 20000, 3000, 120000),
   mediaBodyTimeoutMs: numberEnv("MEDIA_BODY_TIMEOUT_MS", 12000, 2000, 120000),
   proxyInlineWarmScanChars: numberEnv("PROXY_INLINE_WARM_SCAN_CHARS", 800000, 10000, 3000000),
@@ -595,6 +605,63 @@ class Semaphore {
 const fetchSemaphore = new Semaphore(CFG.maxActiveFetches);
 const proxyWarmSemaphore = new Semaphore(CFG.proxyWarmConcurrency);
 const runtimeGuard = { pressure: false, critical: false, lastNotice: 0 };
+
+// --- Rendered-page cache ---------------------------------------------------
+// Keyed by session + requested URL + a per-session generation counter that any
+// state-changing proxy request bumps, so a login POST or form submit can never
+// be answered with HTML from before the change.
+const viewCache = new Map();
+const viewCacheGen = new Map();
+let viewCacheBytes = 0;
+function viewCacheKey(sid, url, variant = "") {
+  return `${sid}|${viewCacheGen.get(sid) || 0}|${variant}|${url}`;
+}
+function bumpViewCacheGeneration(sid) {
+  if (!sid) return;
+  viewCacheGen.set(sid, (viewCacheGen.get(sid) || 0) + 1);
+  if (viewCacheGen.size > 5000) viewCacheGen.clear();
+  const prefix = `${sid}|`;
+  for (const key of viewCache.keys()) if (key.startsWith(prefix)) {
+    const entry = viewCache.get(key);
+    viewCacheBytes -= entry?.size || 0;
+    viewCache.delete(key);
+  }
+}
+function viewCacheGet(key) {
+  const entry = viewCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > CFG.viewCacheTtlMs) {
+    viewCache.delete(key);
+    viewCacheBytes -= entry.size;
+    return null;
+  }
+  // Refresh LRU position without extending the TTL (content stays fresh).
+  viewCache.delete(key);
+  viewCache.set(key, entry);
+  return entry;
+}
+function viewCachePut(key, entry) {
+  if (!CFG.viewCacheEnabled) return;
+  const size = entry.size || 0;
+  if (size <= 0 || size > CFG.viewCacheMaxBodyBytes) return;
+  const existing = viewCache.get(key);
+  if (existing) { viewCacheBytes -= existing.size; viewCache.delete(key); }
+  entry.at = Date.now();
+  viewCache.set(key, entry);
+  viewCacheBytes += size;
+  while (viewCache.size > CFG.viewCacheMaxEntries || viewCacheBytes > CFG.viewCacheMaxTotalBytes) {
+    const oldest = viewCache.keys().next();
+    if (oldest.done) break;
+    const victim = viewCache.get(oldest.value);
+    viewCacheBytes -= victim?.size || 0;
+    viewCache.delete(oldest.value);
+  }
+  if (viewCacheBytes < 0) viewCacheBytes = 0;
+}
+const VIEW_CACHE_SKIP_HEADERS = new Set([
+  "x-veyra-request-id", "x-veyra-session-expires", "x-veyra-cache",
+  "etag", "last-modified", "content-length", "date", "connection", "keep-alive"
+]);
 function effectiveCrawlerConcurrency(job = null) {
   let limit = CFG.maxActiveFetches;
   
@@ -1571,7 +1638,13 @@ async function fetchBuffer(url, opts = {}) {
             // Only retry over undici when nothing was sent: unsupported ALPN or
             // a failed connection. A stream-level failure is a real upstream
             // error and gets the normal retry/error path.
-            if (h2Error?.code !== H2_UNSUPPORTED && h2Error?.phase !== "connect") throw h2Error;
+            // A stalled h2 stream (headers never arrive) is retried once over
+            // HTTP/1.1 for safe methods: some origins accept the stream and
+            // then answer only h1.1 clients, and the tab must not sit on a
+            // skeleton waiting for an answer that never comes.
+            const h2Fallback = h2Error?.code === H2_UNSUPPORTED || h2Error?.phase === "connect"
+              || (h2Error?.code === "H2_STALL" && (method === "GET" || method === "HEAD"));
+            if (!h2Fallback) throw h2Error;
             response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
           }
         } else if (directMode && isGoogleAccountsUrl(current)) {
@@ -7906,6 +7979,9 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     || /\.m3u8(?:$|[?#])/i.test(canonical) || /googlevideo\.com/i.test(canonical) || /videoplayback/i.test(canonical)
   );
   if (!safeMethod(method)) return respondError(res, 405, "Unsupported proxy method.", "PROXY_METHOD_NOT_ALLOWED");
+  // A state-changing request (login, form submit, like, delete) invalidates
+  // every cached rendered page for this session.
+  if (method !== "GET" && method !== "HEAD") bumpViewCacheGeneration(sid);
   // The 302 redirect is only safe for native-tab requests (same-origin). In
   // the fast-proxy iframe a cross-origin redirect to YouTube's CDN is blocked
   // by the browser, leaving scripts at HTTP 0 and the page stuck on its
@@ -7969,6 +8045,33 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const escaped = escapedPathFor(canonical);
     const liveSid = liveSessionId(sid);
     if (escaped && liveSid && documentNavigation(req)) return markEscapedNavigation(req, res, escaped, liveSid);
+  }
+  // Cached rendered page: replay the fully rewritten HTML instantly. Only
+  // plain, non-forced navigations qualify; an explicit no-cache (hard reload),
+  // a download, a form postback or a private session always goes upstream.
+  const viewCacheRec = sessionManager.peek(sid);
+  const viewCacheUsable = CFG.viewCacheEnabled && mode === "view" && method === "GET" && !download
+    && !formRouting && !!viewCacheRec && !viewCacheRec.incognito
+    && !/(?:^|,)\s*(?:no-cache|no-store)\s*(?:,|$)/i.test(String(req.get("Cache-Control") || ""))
+    && !/^\s*no-cache\s*$/i.test(String(req.get("Pragma") || ""));
+  // Rendering also depends on request-shape inputs the URL itself does not
+  // carry: whether this is a top-level document or a frame, and Veyra's own
+  // `__veyra_*` opt-in flags. They are part of the key so a page whose
+  // treatment differs between those cases is never served across them.
+  const viewCacheVariant = [
+    String(req.get("Sec-Fetch-Dest") || "").toLowerCase(),
+    Object.keys(req.query || {}).filter(k => k.startsWith("__veyra_")).sort()
+      .map(k => `${k}=${req.query[k]}`).join("&")
+  ].join("|");
+  let viewCacheStoreKey = "";
+  if (viewCacheUsable) {
+    const hit = viewCacheGet(viewCacheKey(sid, canonical, viewCacheVariant));
+    if (hit) {
+      res.setHeader("X-Veyra-Cache", "view-hit");
+      for (const [k, v] of Object.entries(hit.headers)) res.setHeader(k, v);
+      return res.status(hit.status).send(hit.payload);
+    }
+    viewCacheStoreKey = viewCacheKey(sid, canonical, viewCacheVariant);
   }
   const headers = forwardProxyBrowserHeaders(req, canonical, sourceUrl, mode, {
     accept,
@@ -8183,6 +8286,16 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   if (!transformedText && !result.truncated) {
     const outLength = payload && payload.length ? payload.length : Number(result.contentLength) || 0;
     if (outLength) res.setHeader("content-length", outLength);
+  }
+  if (viewCacheStoreKey && result.status === 200 && !result.truncated && !result.tooLarge
+    && !challenge && /html|xhtml/i.test(result.contentType || "")
+    && !res.getHeader("X-Veyra-Challenge") && !res.getHeader("X-Veyra-Soft-Blocked")) {
+    const stored = {};
+    for (const [k, v] of Object.entries(res.getHeaders())) {
+      if (VIEW_CACHE_SKIP_HEADERS.has(String(k).toLowerCase())) continue;
+      if (v !== undefined && v !== null) stored[k] = v;
+    }
+    viewCachePut(viewCacheStoreKey, { status: result.status, payload, headers: stored, size: payload.length });
   }
   res.status(result.status).send(payload);
   if (mode === "view" && !req.veyraPrivateTraffic && CFG.sessionCacheEnabled && !result.truncated && !result.tooLarge && /html|xhtml|^$/i.test(result.contentType || "")) {

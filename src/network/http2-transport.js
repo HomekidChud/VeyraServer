@@ -21,6 +21,11 @@ const { Readable } = require("node:stream");
 const zlib = require("node:zlib");
 
 const H2_UNSUPPORTED = "H2_UNSUPPORTED";
+// A stalled TCP/TLS handshake or a server that accepts the stream but never
+// answers must not pin a proxied navigation forever: both are bounded, and a
+// stall falls back to HTTP/1.1 instead of leaving the tab on its skeleton.
+const H2_CONNECT_TIMEOUT_MS = Number(process.env.H2_CONNECT_TIMEOUT_MS || 8000);
+const H2_HEADER_TIMEOUT_MS = Number(process.env.H2_HEADER_TIMEOUT_MS || 6000);
 const MAX_POOL = 24;
 const IDLE_CLOSE_MS = 45_000;
 
@@ -84,12 +89,19 @@ function openSession(origin, lookup) {
       reject(unsupported("HTTP/2 connection could not be created.", error));
       return;
     }
+    const connectTimer = setTimeout(() => {
+      try { session.destroy(); } catch {}
+      reject(unsupported("HTTP/2 connection timed out."));
+    }, H2_CONNECT_TIMEOUT_MS);
+    connectTimer.unref?.();
     const onConnectError = error => {
+      clearTimeout(connectTimer);
       try { session.destroy(); } catch {}
       reject(unsupported("HTTP/2 connection failed.", error));
     };
     session.once("error", onConnectError);
     session.once("connect", () => {
+      clearTimeout(connectTimer);
       session.off("error", onConnectError);
       if (session.alpnProtocol !== "h2") {
         try { session.destroy(); } catch {}
@@ -210,8 +222,13 @@ async function h2Fetch(url, opts = {}) {
   }
 
   const signal = opts.signal;
+  let abortNow = null;
   const onAbort = () => {
     try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch {}
+    // Some servers keep a cancelled stream silent, which used to leave this
+    // promise pending for ever (the caller's timeout never resolved). Settle
+    // explicitly so the request always fails fast instead of hanging.
+    abortNow?.();
   };
   if (signal) {
     if (signal.aborted) onAbort();
@@ -230,15 +247,44 @@ async function h2Fetch(url, opts = {}) {
 
   return await new Promise((resolve, reject) => {
     let settled = false;
+    const headerTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch {}
+      try { stream.destroy(); } catch {}
+      finishedSafe();
+      reject(Object.assign(new Error("Upstream did not send HTTP/2 response headers in time."), { code: "H2_STALL", phase: "stall" }));
+    }, H2_HEADER_TIMEOUT_MS);
+    headerTimer.unref?.();
+    const clearHeaderTimer = () => { try { clearTimeout(headerTimer); } catch {} };
+    const finishedSafe = () => { try { signal?.removeEventListener("abort", onAbort); scheduleIdleClose(origin, session); } catch {} };
+    abortNow = () => {
+      if (settled) return;
+      settled = true;
+      clearHeaderTimer();
+      finishedSafe();
+      reject(Object.assign(new Error("Upstream request was cancelled."), { code: "H2_ABORTED", phase: "abort" }));
+    };
     // The session is only unref'd once the stream is finished, so a response
     // body still in flight keeps both the socket and the process alive.
     const finished = () => {
+      clearHeaderTimer();
       signal?.removeEventListener("abort", onAbort);
       scheduleIdleClose(origin, session);
     };
     stream.once("end", finished);
-    stream.once("close", finished);
+    stream.once("close", () => {
+      finished();
+      // A stream that closes before any response headers (some origins answer
+      // h2 with a bare close) used to leave this promise pending for ever, so
+      // the tab sat on its skeleton until the user gave up. Fail instead.
+      if (!settled) {
+        settled = true;
+        reject(Object.assign(new Error("HTTP/2 stream closed before a response arrived."), { code: "H2_STALL", phase: "stall" }));
+      }
+    });
     stream.once("response", raw => {
+      clearHeaderTimer();
       const status = Number(raw[":status"]) || 502;
       const headers = responseHeaders(raw);
       const encoding = headers.get("content-encoding") || "";
@@ -270,6 +316,7 @@ async function h2Fetch(url, opts = {}) {
     stream.once("error", error => {
       if (settled) return;
       settled = true;
+      clearHeaderTimer();
       finished();
       // A refused/aborted stream is a real upstream failure; let fetchBuffer
       // retry or surface it rather than silently switching protocols.
@@ -278,6 +325,7 @@ async function h2Fetch(url, opts = {}) {
     stream.once("aborted", () => {
       if (settled) return;
       settled = true;
+      clearHeaderTimer();
       finished();
       reject(Object.assign(new Error("Upstream aborted the HTTP/2 stream."), { code: "H2_ABORTED", phase: "stream" }));
     });
