@@ -232,6 +232,12 @@ class BrowserEngine {
             '--disable-default-apps',
             '--disable-sync',
             '--no-first-run',
+            // Streamed pages are often hidden/occluded from Chromium's point of
+            // view; without these, timers, rAF and video decode get throttled.
+            '--disable-background-timer-throttling',
+            '--disable-renderer-backgrounding',
+            '--disable-backgrounding-occluded-windows',
+            '--autoplay-policy=no-user-gesture-required',
             ...(this.cfg.leanMode ? [
               '--disable-gpu',
               '--disable-extensions',

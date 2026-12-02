@@ -7962,7 +7962,14 @@ async function streamOversizeResponse(req, res, result, ctx) {
   const type = result.contentType || "application/octet-stream";
   const eventStream = !ctx.download && isProxyEventStream(type);
   res.setHeader("content-type", type);
-  res.setHeader("cache-control", "no-store");
+  // Let the browser reuse HLS/DASH segments and ranged media for a short time
+  // (seeking back, quality switches, replays) instead of re-proxying them.
+  const cacheableMedia = !eventStream && !ctx.download && !ctx.private && !result.setCookieHeader
+    && [200, 206].includes(result.status) && /^(?:video|audio)\//i.test(type)
+    && !/no-store|private|no-cache/i.test(result.cacheControl || "");
+  res.setHeader("cache-control", cacheableMedia ? "private, max-age=300" : "no-store");
+  if (cacheableMedia && result.vary) res.vary("Accept-Encoding");
+  try { res.socket?.setNoDelay?.(true); } catch {}
   if (eventStream) res.setHeader("X-Accel-Buffering", "no");
   // Mirror the upstream's nosniff decision instead of forcing it on (see
   // fetchBuffer's xContentTypeOptions note); the shield middleware may
@@ -8028,7 +8035,8 @@ async function streamOversizeResponse(req, res, result, ctx) {
       while (!closed) {
         const { done, value } = await withTimeout(handle.reader.read(), ctx.bodyTimeoutMs, "Response body timed out.");
         if (done) break;
-        await writeChunk(Buffer.from(value));
+        // View the reader's chunk in place; Buffer.from(Uint8Array) would copy every media chunk.
+        await writeChunk(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       }
     }
   } catch {
@@ -8311,7 +8319,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     && (CFG.proxyStreamOversize || eventStream) && !(download && result.bytes > CFG.maxDownloadBytes);
   if (streamNow) {
     if (/javascript|ecmascript/i.test(result.contentType || "")) noteScriptDir(sid, result.finalUrl || canonical);
-    return streamOversizeResponse(req, res, result, { canonical, sid, download, record, bodyTimeoutMs: eventStream ? Math.max(bodyTimeoutMs, 60_000) : bodyTimeoutMs });
+    return streamOversizeResponse(req, res, result, { canonical, sid, download, record, private: !!req.veyraPrivateTraffic || !!hasAuthorization || !!cookieHeader(sid, canonical), bodyTimeoutMs: eventStream ? Math.max(bodyTimeoutMs, 60_000) : bodyTimeoutMs });
   }
   if (result.stream) result.stream.cancel();
   if (result.tooLarge || (download && result.bytes > CFG.maxDownloadBytes)) return respondError(res, 413, "The upstream response exceeds Veyra's safety limit.", "RESPONSE_TOO_LARGE");
