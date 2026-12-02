@@ -1,0 +1,32 @@
+# Veyra server with the Chromium lane enabled.
+#
+# The fast proxy cannot pass bot checks such as Cloudflare's managed challenge
+# (nowsecure.nl is the usual test). The Chromium lane can: the app escalates a
+# blocked page to a real browser session automatically when the server reports
+# the engine as available. Use this image on a host with at least 1 GB of RAM
+# (Render Starter or larger, Fly.io, Railway, a VPS).
+#
+#   docker build -f Dockerfile.browser -t veyra-browser .
+#   docker run -p 10000:10000 veyra-browser
+FROM mcr.microsoft.com/playwright:v1.65.0-jammy
+
+ENV NODE_ENV=production \
+    VEYRA_ENV=production \
+    PORT=10000 \
+    VEYRA_DATA_DIR=/data \
+    BROWSER_ENABLED=true \
+    VEYRA_CHROMIUM_ENABLED=true \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY . .
+RUN node scripts/install-wireproxy.js || true \
+    && mkdir -p /data && chown -R pwuser:pwuser /app /data
+
+USER pwuser
+EXPOSE 10000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||10000)+'/health').then(r=>r.json()).then(j=>process.exit(j.ok?0:1)).catch(()=>process.exit(1))"
+CMD ["node", "src/server.js"]
