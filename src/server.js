@@ -704,7 +704,7 @@ let sharedViewCacheBytes = 0;
 // Guest sessions are private by design (no caching of their traffic), so the
 // shared tier serves signed-in sessions unless the operator opts guests out (VIEW_SHARED_GUESTS=false).
 const SHARED_VIEW_GUESTS = boolEnv("VIEW_SHARED_GUESTS", true);
-const SHARED_VIEW_TTL_MS = 120000;
+const SHARED_VIEW_TTL_MS = 300000;
 const SHARED_VIEW_MAX_ENTRIES = 24;
 const SHARED_VIEW_MAX_BYTES = 24 * 1024 * 1024;
 function sharedViewKey(req, canonical, variant) {
@@ -2601,10 +2601,11 @@ function makeGetFormProxyAction(url, sid) {
   return `/api/form-get/${token}/${safeSid}`;
 }
 
-// TEMPORARY: Veyra's streamed Chromium is not fully working yet, so the
-// "Verify in real Chromium" handoff is hidden from the challenge screen.
-// Flip this back to false once Chromium fully works to restore the option.
-const CHROMIUM_VERIFY_DISABLED = true;
+// The Chromium handoff is on by default: the challenge card advertises the
+// "Verify in real Chromium" action and posts the veyra:challenge message so the
+// app can move the tab onto the browser lane. Ops can still switch it off with
+// VEYRA_DISABLE_CHROMIUM_VERIFY=1 (forks that cannot run a browser lane).
+const CHROMIUM_VERIFY_DISABLED = /^(1|true|yes|on)$/i.test(String(process.env.VEYRA_DISABLE_CHROMIUM_VERIFY || ""));
 
 function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   const safe = escapeHtml(url);
@@ -8333,7 +8334,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   const staticResource = mode === "resource" && !download && !result.setCookieHeader && !requestHasAuth && !privateResponse && !cookieHeader(sid, canonical) && /^(?:text\/css|application\/(?:javascript|x-javascript)|text\/javascript|image\/|font\/)/i.test(result.contentType || "");
   const upstreamHeaders = {
     "content-type": result.contentType || (mode === "view" ? "text/html; charset=utf-8" : "application/octet-stream"),
-    "cache-control": req.veyraPrivateTraffic || download || !staticResource ? "no-store" : "private, max-age=60",
+    "cache-control": req.veyraPrivateTraffic || download || !staticResource ? "no-store" : "private, max-age=600",
     ...(download ? { "content-disposition": `attachment; filename="${safeDownloadFilename(result.finalUrl || canonical, result.contentType)}"` } : {}),
     // Mirror the upstream's own nosniff decision instead of forcing it on:
     // CDNs that serve scripts as binary/octet-stream without nosniff rely on
@@ -8494,8 +8495,13 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       if (session?.cookies) for (const [k, c] of session.cookies) if (!jarBefore?.has(k)) gained.set(k, { ...c });
       const text = timing.plain.toString("utf8");
       if (gained.size <= 20 && text.includes(sid)) {
-        delete stored["content-encoding"];
-        sharedViewPut(sharedKey, { status: result.status, text, sid, headers: stored, cookies: gained, contentType: result.contentType, size: text.length });
+        // The shared copy stores plain text, so drop content-encoding from its
+        // header set only. Deleting it from `stored` in place also stripped the
+        // header from the per-session view cache entry, whose payload stays
+        // gzipped — every cache hit then shipped gzip bytes labelled text/html.
+        const sharedHeaders = { ...stored };
+        for (const k of Object.keys(sharedHeaders)) if (k.toLowerCase() === "content-encoding") delete sharedHeaders[k];
+        sharedViewPut(sharedKey, { status: result.status, text, sid, headers: sharedHeaders, cookies: gained, contentType: result.contentType, size: text.length });
       }
     }
   }

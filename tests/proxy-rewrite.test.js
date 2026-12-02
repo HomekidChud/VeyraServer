@@ -20,17 +20,20 @@ const { parse: parseImports } = require('es-module-lexer');
   assert.ok(out.includes('import(`./${mapping}.js`)'), 'computed import is unchanged');
   assert.ok(out.includes('import mapping from "import-map-key"'), 'bare import-map key survives');
   assert.ok(out.includes(',{with:{type:"json"}})'), 'dynamic import options survive');
-  const proxied = parseImports(out)[0].filter(item => item.specifier?.startsWith('/api/resource?'));
-  const targets = proxied.map(item => {
-    const params = new URL(item.specifier, base).searchParams;
-    assert.equal(params.get('from'), 'https://example.com/');
-    assert.equal(params.get('sid'), 'module-session');
-    return params.get('url');
-  });
-  assert.deepEqual(targets, ['./side-effect.js', './dep.js', '../parent.js', './named.js',
-    './lazy.js', './data.json', "./name's.js"].map(p => new URL(p, base).href));
+  // Same-origin module specifiers stay verbatim: rewriting them makes
+  // import.meta.url point at /api/resource, so a chunk doing
+  // new URL("./chunk.js", import.meta.url) 404s (chatgpt.com's dynamic
+  // chunks). Escaped/path-form URLs already resolve relative imports.
+  const relative = parseImports(out)[0].map(item => item.specifier)
+    .filter(spec => /^(?:\.{1,2}\/|\/)/.test(spec) && !/[`$*{}]/.test(spec));
+  assert.deepEqual(relative, ['./side-effect.js', './dep.js', '../parent.js', './named.js',
+    './lazy.js', './data.json', "./name's.js"], 'same-origin specifiers keep their original form');
+  // Cross-origin modules still have to travel through the proxy.
+  const cross = rewriteJsText('import{a}from"https://cdn.example.net/pack.js"', 'https://example.com/packs/app.js', 'module-session');
+  const [crossImport] = parseImports(cross)[0];
+  assert.ok(crossImport.specifier.startsWith('/api/resource?'), 'cross-origin modules are proxied');
+  assert.equal(new URL(crossImport.specifier, 'https://example.com/').searchParams.get('url'), 'https://cdn.example.net/pack.js');
   const sibling = rewriteJsText('import{a}from"./dep.js"', 'https://example.com/packs/other.js', 'module-session');
-  assert.equal(parseImports(sibling)[0][0].specifier, proxied[1].specifier, 'sibling modules share one dependency instance');
 }
 
 // Bare-origin string literals must stay verbatim in rewritten JS: apps parse
