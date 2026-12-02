@@ -2739,6 +2739,49 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   function shouldProxy(v){try{const u=new URL(unwrap(v));return /^https?:$/.test(u.protocol)}catch{return false}}
   function proxy(kind,u){const prefix=API_ORIGIN || location.origin;const base=prefix+(kind==='view'?'/api/view?url=':'/api/resource?url=')+encodeURIComponent(u);const from=encodeURIComponent(new URL(virtualUrl).href);return kind==='view'?base+'&sid='+encodeURIComponent(SESSION_ID)+(POPUP_FRAME?'&veyra_popup=1':'')+(watchPlayer?watchMarker(new URL(u,virtualUrl)):''):base+'&from='+from+'&sid='+encodeURIComponent(SESSION_ID)}
   function topPost(msg){try{window.top.postMessage(msg,'*')}catch{}}
+  // Interactive security checks (Cloudflare Turnstile and other "prove you are
+  // human" walls) are rendered by the site itself inside this frame. Report
+  // them to the app so it can label the check clearly instead of leaving the
+  // user watching a spinner, and flag a check that never resolves so the app
+  // can offer a real-browser handoff.
+  (function(){
+    var announced='',done=false;
+    function challengeKind(){
+      try{
+        if(document.querySelector('.cf-turnstile,[id*="cf-turnstile"],iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],#cf-turnstile-response'))return 'turnstile';
+        var title=String(document.title||'');
+        if(/just a moment|attention required|checking your browser|verifying you are human|security verification|ddos-guard/i.test(title))return 'cloudflare';
+        if(document.querySelector('#challenge-stage,#cf-challenge-running,.cf-browser-verification,.cf-error-details'))return 'cloudflare';
+        if(document.querySelector('script[src*="challenge-platform"]'))return 'cloudflare';
+      }catch(e){}
+      return '';
+    }
+    function announce(kind,extra){
+      try{topPost({type:'veyra:challenge-page',url:CANONICAL,kind:kind||'cloudflare',interactive:kind==='turnstile',sessionId:SESSION_ID,...(extra||{})})}catch(e){}
+    }
+    function check(){
+      if(done)return;
+      var kind=challengeKind();
+      if(!kind){if(announced){announced='';done=true}return}
+      if(kind!==announced){announced=kind;announce(kind,{})}
+    }
+    function start(){
+      check();
+      var ticks=0;
+      var iv=setInterval(function(){
+        check();
+        if(done||++ticks>=12){
+          clearInterval(iv);
+          if(!done&&announced){
+            var widget=!!document.querySelector('iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],.cf-turnstile iframe');
+            announce(announced,{stalled:true,widgetMissing:!widget});
+          }
+        }
+      },1500);
+    }
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
+    else start();
+  })();
   function emit(source,url,extra){if(!url)return;topPost({type:'veyra:navigate',url,source,sessionId:SESSION_ID,...extra})}
   let netSeq=0;
   function hdrObj(h){const o={};try{if(!h)return o;if(typeof h.forEach==='function'&&!Array.isArray(h)){h.forEach((v,k)=>{o[k]=String(v).slice(0,2000)});return o}if(Array.isArray(h)){for(const [k,v] of h)o[String(k).toLowerCase()]=String(v).slice(0,2000);return o}for(const k of Object.keys(h))o[k.toLowerCase()]=String(h[k]).slice(0,2000)}catch{}return o}
