@@ -340,6 +340,10 @@ class BrowserEngine {
 
     if (this.sessions.size + this.creatingSessions >= this.cfg.maxBrowserSessions) {
       const candidates = [...this.sessions.values()].sort((a, b) => a.lastUsed - b.lastUsed);
+      // A hung navigation owns a slot it can never use; reclaim it before
+      // reporting the engine as full.
+      const stuck = candidates.find(s => s.navigationActive && Date.now() - (s.navigationStartedAt || s.lastUsed) > 45000);
+      if (stuck) await this.stop(stuck.id).catch(() => {});
       const reusable = candidates.find(s => !s.navigationActive && Date.now() - s.lastUsed >= this.cfg.browserEvictMinIdleMs);
       if (reusable && this.cfg.browserEvictIdleOnCapacity) await this.stop(reusable.id).catch(() => {});
       if (this.sessions.size + this.creatingSessions >= this.cfg.maxBrowserSessions) {
@@ -386,6 +390,17 @@ class BrowserEngine {
       let page = null;
       try {
         context = await browser.newContext(contextOptions);
+        // Playwright leaves navigator.webdriver=true and a bare window.chrome,
+        // which challenge pages (Cloudflare, OpenAI login) use to escalate to an
+        // interactive check. Mask those tells for a normal browser fingerprint.
+        await context.addInitScript(() => {
+          try {
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            if (!window.chrome) window.chrome = { runtime: {} };
+            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+            Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+          } catch {}
+        }).catch(() => {});
         await context.route('**/*', async route => {
           const targetUrl = route.request().url();
           try {
@@ -431,15 +446,27 @@ class BrowserEngine {
       };
       this.sessions.set(sid, session);
       this.attachPage(session, page);
-      try {
-        await this.navigateSession(session, url, { fast: !!extra.fastStart });
-        return this.public(session);
-      } catch (e) {
-        session.navigationActive = false;
-        session.status = 'ERROR';
-        session.error = e.message;
+      const finishNavigation = async () => {
+        try {
+          await this.navigateSession(session, url, { fast: !!extra.fastStart });
+          return this.public(session);
+        } catch (e) {
+          session.navigationActive = false;
+          session.navigationStartedAt = 0;
+          session.status = 'ERROR';
+          session.error = e.message;
+          return this.public(session);
+        }
+      };
+      // Deferred mode hands the session back as soon as Chromium owns the
+      // page and lets the first navigation finish in the background. Waiting
+      // on it here meant a cold start or a Cloudflare hold blocked the POST
+      // past the client's timeout, orphaning the session and wedging the slot.
+      if (extra.awaitNavigation === false) {
+        void finishNavigation();
         return this.public(session);
       }
+      return await finishNavigation();
     } catch (e) {
       throw e;
     } finally {
@@ -529,73 +556,95 @@ class BrowserEngine {
     if (session.network.length > 600) session.network.splice(0, session.network.length - 600);
   }
 
+  /**
+   * Races a promise against a hard deadline. Chromium calls such as
+   * page.title(), page.evaluate() or page.screenshot() can hang forever when a
+   * page's main thread is wedged. An unbounded await there leaves the session
+   * stuck in LOADING with navigationActive=true, which permanently blocks the
+   * only browser slot on a small instance.
+   */
+  withDeadline(promise, ms, label = 'Chromium step') {
+    const budget = Math.max(250, Number(ms) || 5000);
+    let timer;
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out after ${Math.round(budget / 1000)}s.`), { code: 'BROWSER_STEP_TIMEOUT' })), budget);
+      if (timer.unref) timer.unref();
+    });
+    return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+  }
+
   async navigateSession(session, target, options = {}) {
     const url = safeUrl(target);
     if (!url) throw Object.assign(new Error('Invalid browser URL.'), { code: 'INVALID_URL' });
     await this.assertPublicUrl(url);
     session.status = 'LOADING';
     session.navigationActive = true;
+    session.navigationStartedAt = Date.now();
     session.error = '';
     session.verification = null;
     session.screenshot = null;
     session.lastUsed = Date.now();
     try {
-      
-      
-      
-      
-      let response;
-      try {
-        response = await session.page.goto(url, {
-          waitUntil: 'commit',
-          timeout: this.cfg.browserNavigationTimeoutMs
-        });
-      } catch (gotoError) {
-        
-        
-        
-        
-        const current = safeUrl(session.page.url());
-        const message = String(gotoError?.message || '');
-        if (!current || current === 'about:blank') throw gotoError;
-        if (/ERR_ABORTED/i.test(message)) {
-          this.pushConsole(session, 'info', `Navigation reported ERR_ABORTED after document handoff; continuing with ${sanitizeUrl(current)}`);
-        } else {
-          let sameTarget = false;
-          try {
-            const actual = new URL(current), expected = new URL(url);
-            sameTarget = actual.origin === expected.origin && actual.pathname === expected.pathname;
-          } catch {}
-          if (!/timeout/i.test(message) || !sameTarget) throw gotoError;
-          this.pushConsole(session, 'warn', `Navigation timed out after reaching ${sanitizeUrl(current)}; keeping the partial page available for challenge verification.`);
-        }
-      }
-      await session.page.waitForLoadState('domcontentloaded', { timeout: Math.min(8000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
-      await session.page.waitForLoadState('load', { timeout: options.fast ? 1800 : Math.min(4000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
-      session.canonicalUrl = safeUrl(session.page.url()) || url;
-      session.title = await session.page.title().catch(() => '');
-      const challenge = await this.detectVerification(session.page);
-      if (challenge) {
-        session.status = 'VERIFICATION_REQUIRED';
-        session.verification = challenge;
-        
-        if (this.onVerification) try { this.onVerification(session, challenge); } catch {}
-      } else {
-        session.status = 'NORMAL';
-      }
-      if (response && response.status() >= 400 && !challenge) session.error = `HTTP ${response.status()}`;
-      await this.capture(session, true);
-      await this.#exportSessionState(session);
-      return this.public(session);
+      return await this.withDeadline(this.performNavigation(session, url, options), options.fast ? 30000 : 50000, 'Chromium navigation');
     } catch (e) {
+      if (e?.code === 'BROWSER_STEP_TIMEOUT') {
+        // Something on the page is still fetching slowly. Keep whatever was
+        // captured so the tab shows real content instead of an error card.
+        session.status = 'NORMAL';
+        session.error = 'Page is still loading slowly; some resources have not finished.';
+        this.pushConsole(session, 'warn', session.error);
+        return this.public(session);
+      }
       session.status = 'ERROR';
       session.error = e?.message || 'Chromium navigation failed.';
       session.screenshot = null;
       throw Object.assign(new Error(session.error), { code: e?.code || (/timeout/i.test(session.error) ? 'BROWSER_NAVIGATION_TIMEOUT' : 'BROWSER_NAVIGATION_ERROR'), cause: e });
     } finally {
       session.navigationActive = false;
+      session.navigationStartedAt = 0;
       session.lastUsed = Date.now();
     }
+  }
+
+  async performNavigation(session, url, options = {}) {
+    let response;
+    try {
+      response = await session.page.goto(url, {
+        waitUntil: 'commit',
+        timeout: this.cfg.browserNavigationTimeoutMs
+      });
+    } catch (gotoError) {
+      const current = safeUrl(session.page.url());
+      const message = String(gotoError?.message || '');
+      if (!current || current === 'about:blank') throw gotoError;
+      if (/ERR_ABORTED/i.test(message)) {
+        this.pushConsole(session, 'info', `Navigation reported ERR_ABORTED after document handoff; continuing with ${sanitizeUrl(current)}`);
+      } else {
+        let sameTarget = false;
+        try {
+          const actual = new URL(current), expected = new URL(url);
+          sameTarget = actual.origin === expected.origin && actual.pathname === expected.pathname;
+        } catch {}
+        if (!/timeout/i.test(message) || !sameTarget) throw gotoError;
+        this.pushConsole(session, 'warn', `Navigation timed out after reaching ${sanitizeUrl(current)}; keeping the partial page available for challenge verification.`);
+      }
+    }
+    await session.page.waitForLoadState('domcontentloaded', { timeout: Math.min(8000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
+    await session.page.waitForLoadState('load', { timeout: options.fast ? 1800 : Math.min(4000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
+    session.canonicalUrl = safeUrl(session.page.url()) || url;
+    session.title = await this.withDeadline(session.page.title(), 4000, 'Reading the page title').catch(() => session.title || '');
+    const challenge = await this.withDeadline(this.detectVerification(session.page), 6000, 'Detecting a security check').catch(() => null);
+    if (challenge) {
+      session.status = 'VERIFICATION_REQUIRED';
+      session.verification = challenge;
+      if (this.onVerification) try { this.onVerification(session, challenge); } catch {}
+    } else {
+      session.status = 'NORMAL';
+    }
+    if (response && response.status() >= 400 && !challenge) session.error = `HTTP ${response.status()}`;
+    await this.capture(session, true);
+    await this.#exportSessionState(session);
+    return this.public(session);
   }
 
   async renderedContent(sid, timeoutMs = 1800) {
@@ -762,7 +811,15 @@ class BrowserEngine {
     }
     const idleCutoff = nowMs - this.cfg.browserIdleTimeoutMs;
     const ttlCutoff = nowMs - this.cfg.browserSessionTtlMs;
+    const stuckCutoff = nowMs - Math.max(45000, this.cfg.browserNavigationTimeoutMs * 3);
     for (const [sid, s] of this.sessions) {
+      // A wedged page can keep navigationActive=true forever; without this the
+      // stuck tab blocks every later handoff on a single-session instance.
+      if (s.navigationActive && (s.navigationStartedAt || s.lastUsed) < stuckCutoff) {
+        this.log('warn', 'BROWSER', `Reaping ${sid}: navigation stuck for ${Math.round((nowMs - (s.navigationStartedAt || s.lastUsed)) / 1000)}s.`);
+        await this.stop(sid).catch(() => {});
+        continue;
+      }
       if (!s.navigationActive && (s.lastUsed < idleCutoff || s.createdAt < ttlCutoff)) await this.stop(sid).catch(() => {});
     }
   }

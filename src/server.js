@@ -6713,7 +6713,11 @@ app.post('/api/browser/session', async (req, res) => {
     
     
     const storageState = sessionManager.getStorageState(proxySessionId);
-    const session = await browserEngine.create(tabId, url, jobId, vpnProfile, { proxySessionId, fastStart: !!req.body?.fastStart, storageState });
+    // Hand the session back as soon as Chromium owns it and let the first
+    // navigation finish in the background. Waiting on it here meant a slow
+    // cold start or a Cloudflare hold blocked this request past the client's
+    // timeout, orphaning the session and wedging the engine slot.
+    const session = await browserEngine.create(tabId, url, jobId, vpnProfile, { proxySessionId, fastStart: !!req.body?.fastStart, storageState, awaitNavigation: req.body?.awaitNavigation === true });
     if (sessionManager.checkLimit(proxySessionId) || !sessionManager.has(proxySessionId)) {
       await browserEngine.stop(session.id);
       return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
