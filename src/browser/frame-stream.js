@@ -40,6 +40,7 @@ async function serveFrames(res, session, preset, checkLive) {
   const lease = {};
   session.frameLease = lease;
   const page = session.page;
+  try { res.socket?.setNoDelay?.(true); } catch {}
   let cdp, pulse, started = false, subscribed = false, done = false, sentFrame = false, blockedAt = 0, first;
   let finish;
   const finished = new Promise(resolve => { finish = resolve; });
