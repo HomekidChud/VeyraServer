@@ -8041,6 +8041,7 @@ async function maybeCompressProxyPayload(req, payload, contentType) {
   return null;
 }
 async function proxyRequest(req, res, mode, { formRouting, download: downloadOption = false, forceDownload = false } = {}) {
+  const timing = { t0: performance.now() };
   const query = formRouting || req.query;
   const sid = normalizeSessionId(query.sid);
   req.veyraPrivateTraffic = !canCacheSession(sessionManager.peek(sid));
@@ -8223,6 +8224,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   
   
   
+  timing.upstream = performance.now();
   const streamable = mode === "resource" || !/html|xhtml/i.test(String(result.contentType || ""));
   // Stream binary resources straight through — no full-resource buffering.
   const eventStream = mode === "resource" && !download && isProxyEventStream(result.contentType);
@@ -8293,6 +8295,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   if (mode === "resource" && /javascript|ecmascript/i.test(result.contentType || "")) noteScriptDir(sid, result.finalUrl || canonical);
   let payload = result.body;
   let fullPageEnhanced = false;
+  timing.rewriteStart = performance.now();
   try {
     if (mayTransform && mode === "view" && (/html|xhtml|^$/.test(result.contentType.toLowerCase()))) {
       
@@ -8342,6 +8345,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     if (!req.veyraPrivateTraffic) recordRewriteFailure(result.finalUrl || canonical, mode, rewriteErr);
     payload = result.body;
   }
+  timing.rewriteEnd = performance.now();
   if (mayTransform && method === "GET" && proxyCompressibleContentType(result.contentType || (mode === "view" ? "text/html" : ""))) {
     res.vary("Accept-Encoding");
     const compressed = await maybeCompressProxyPayload(req, payload, result.contentType || (mode === "view" ? "text/html" : "")).catch(() => null);
@@ -8349,6 +8353,15 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       payload = compressed.body;
       res.setHeader("content-encoding", compressed.encoding);
     }
+  }
+  {
+    // Server-Timing: where a proxied response spent its time (upstream fetch,
+    // HTML/CSS/JS rewrite, compression). Visible in devtools and to curl.
+    const now = performance.now();
+    const up = Math.max(0, (timing.upstream || timing.t0) - timing.t0);
+    const rw = Math.max(0, (timing.rewriteEnd || now) - (timing.rewriteStart || now));
+    const cp = Math.max(0, now - (timing.rewriteEnd || now));
+    res.setHeader("Server-Timing", `upstream;dur=${up.toFixed(1)}, rewrite;dur=${rw.toFixed(1)}, compress;dur=${cp.toFixed(1)}, total;dur=${(now - timing.t0).toFixed(1)}`);
   }
   for (const [k,v] of Object.entries(upstreamHeaders)) if (v) res.setHeader(k, v);
   // The global shield middleware pre-set nosniff on every response. Proxied
