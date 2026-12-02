@@ -5634,14 +5634,15 @@ app.post('/api/browser/capability', async (req, res) => {
     // FAST_PROXY so the fast proxy iframe is used directly instead of waiting
     // for a Chromium session that will never start.
     const browserAvailable = CFG.browserEnabled === true;
-    const forceBrowser = browserAvailable && (hostNeedsRealBrowser(result.finalUrl || raw) || signals.gameOrRemoteBrowser || youtubeHome);
+    const forceBrowser = browserAvailable && (hostNeedsRealBrowser(result.finalUrl || raw) || youtubeHome);
     
     
     
     
     signals.fullPage = fullPage.hasFullPageState(result.body?.toString('utf8') || '');
     let mode = 'FAST_PROXY';
-    if (browserAvailable && (challenge || forceBrowser)) mode = 'BROWSER_ENGINE';
+    // Only a positively identified Cloudflare challenge or a must-have-Chromium host leaves the fast proxy.
+    if (browserAvailable && ((challenge && challenge.provider === 'cloudflare') || forceBrowser)) mode = 'BROWSER_ENGINE';
     // Heavy/JS-rich pages (video sites etc.) run fine through the proxy; Chromium is
     // reserved for real challenges and hosts that cannot work without it.
     else if (signals.heavy) mode = 'ACCELERATED_PROXY';
