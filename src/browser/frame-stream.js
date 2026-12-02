@@ -3,9 +3,9 @@ const { performance } = require('node:perf_hooks');
 const MEDIA_TYPE = 'application/vnd.veyra.jpeg-stream';
 const MAX_FRAME_BYTES = 768 * 1024;
 const PRESETS = Object.freeze({
-  adaptive: { width: 1280, height: 768, quality: 74, fps: 30, bytesPerSecond: 650_000 },
-  responsive: { width: 960, height: 578, quality: 66, fps: 30, bytesPerSecond: 360_000 },
-  sharp: { width: 1365, height: 820, quality: 85, fps: 30, bytesPerSecond: 950_000 }
+  adaptive: { width: 1280, height: 768, quality: 62, fps: 30, bytesPerSecond: 2_500_000 },
+  responsive: { width: 960, height: 578, quality: 55, fps: 30, bytesPerSecond: 1_200_000 },
+  sharp: { width: 1365, height: 820, quality: 78, fps: 30, bytesPerSecond: 4_000_000 }
 });
 
 function framePreset(name) { return Object.hasOwn(PRESETS, name) ? PRESETS[name] : PRESETS.adaptive; }

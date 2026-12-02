@@ -2304,7 +2304,12 @@ function detectChallenge(body, contentType, status, headers = {}) {
   if (/unusual traffic from your computer network/.test(text) || (/\/sorry\/index/.test(String(headers.finalUrl || "")) && /captcha/.test(text))) {
     return { type: "unusual-traffic", status, signals: signals + 1, provider: "google" };
   }
-  if (titleLike || (signals >= 2 && (status === 403 || status === 429 || status === 503 || text.length < 150000)) || (headerSignal && signals >= 1)) {
+  // Only treat a page as a challenge when it really looks like one. Large 200 pages
+  // (pornhub, video sites, etc.) mention "captcha"/"security verification" in
+  // ordinary scripts and carry a cf-ray header; those must stay on the fast proxy.
+  const blockedStatus = status === 403 || status === 429 || status === 503;
+  const smallInterstitial = text.length < 30000;
+  if (titleLike || (signals >= 2 && (blockedStatus || (status === 200 && smallInterstitial))) || (headerSignal && signals >= 1 && (blockedStatus || smallInterstitial))) {
     return { type: "security-verification", status, signals, ...(cloudflareSignal ? { provider: "cloudflare" } : {}) };
   }
   return null;
@@ -5637,7 +5642,9 @@ app.post('/api/browser/capability', async (req, res) => {
     signals.fullPage = fullPage.hasFullPageState(result.body?.toString('utf8') || '');
     let mode = 'FAST_PROXY';
     if (browserAvailable && (challenge || forceBrowser)) mode = 'BROWSER_ENGINE';
-    else if (signals.heavy) mode = (lean || signals.fullPage || !browserAvailable) ? 'ACCELERATED_PROXY' : 'BROWSER_ENGINE';
+    // Heavy/JS-rich pages (video sites etc.) run fine through the proxy; Chromium is
+    // reserved for real challenges and hosts that cannot work without it.
+    else if (signals.heavy) mode = 'ACCELERATED_PROXY';
     
     const failoverInfo = failoverController ? failoverController.breakerStatus(proxySessionId) : null;
     if (mode === 'BROWSER_ENGINE' && failoverInfo && failoverInfo.state === 'open') {
@@ -5652,7 +5659,7 @@ app.post('/api/browser/capability', async (req, res) => {
     const forceBrowser = CFG.browserEnabled === true && (hostNeedsRealBrowser(raw) || youtubeHome);
     // When Chromium is disabled, fall back to ACCELERATED_PROXY regardless of
     // lean mode — the browser engine is not running on this server.
-    const mode = forceBrowser ? 'BROWSER_ENGINE' : (CFG.browserEnabled !== true ? 'ACCELERATED_PROXY' : (CFG.leanMode ? 'ACCELERATED_PROXY' : 'BROWSER_ENGINE'));
+    const mode = forceBrowser ? 'BROWSER_ENGINE' : 'ACCELERATED_PROXY';
     res.json({ ok: true, url: raw, mode, lean: CFG.leanMode, forceBrowser, reason: 'capability_probe_failed', error: e.message });
   }
 });
