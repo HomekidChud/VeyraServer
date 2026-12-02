@@ -1,0 +1,14 @@
+{
+  "name": "Veyra server with Chromium lane (development and testing)",
+  "image": "mcr.microsoft.com/playwright:v1.65.0-jammy",
+  "containerEnv": {
+    "BROWSER_ENABLED": "true",
+    "VEYRA_CHROMIUM_ENABLED": "true",
+    "GATE_ENABLED": "false",
+    "PORT": "10000"
+  },
+  "forwardPorts": [10000],
+  "portsAttributes": { "10000": { "label": "Veyra server", "visibility": "private" } },
+  "postCreateCommand": "npm ci",
+  "postStartCommand": "echo 'Run: npm start  (then open the forwarded port 10000)'"
+}
