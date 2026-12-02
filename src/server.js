@@ -2962,8 +2962,8 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   // escaped into raw browser tabs at path-based proxy URLs. The app answers
   // an embed ping; once acked, popups route through the app as new Veyra
   // tabs and element inspection works on the main frame too.
-  var appEmbedded=false;
-  try{addEventListener('message',function(ev){try{if(ev.source===window.top&&ev.data&&ev.data.type==='veyra:embed-ack')appEmbedded=true}catch{}});topPost({type:'veyra:embed-ping',sessionId:SESSION_ID})}catch{}
+  var appEmbedded=false,appLinkClick=false;
+  try{addEventListener('message',function(ev){try{if(ev.source===window.top&&ev.data&&ev.data.type==='veyra:embed-ack'){appEmbedded=true;if(ev.data.linkClick)appLinkClick=true}}catch{}});topPost({type:'veyra:embed-ping',sessionId:SESSION_ID})}catch{}
   // ----- Popup relay: OAuth popups open as proxied Veyra tabs -----
   // A site's window.open() (Google/Microsoft/Apple sign-in, "continue with
   // …" OAuth popups) must not escape to a raw browser tab, and the popup
@@ -3665,7 +3665,7 @@ ${pageActionsRuntime()}
   // SPA routers that handle the click themselves (preventDefault) are untouched.
   document.addEventListener('click',function(ev){
     try{
-      if(!appEmbedded||!rootProxiedFrame()||ev.defaultPrevented||!ev.isTrusted)return;
+      if(!appLinkClick||!rootProxiedFrame()||ev.defaultPrevented||!ev.isTrusted)return;
       if(ev.button!==0||ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey)return;
       const a=anchorFromEvent(ev);if(!a||directElements.has(a)||a.hasAttribute('download'))return;
       const raw=String(a.getAttribute('href')||'').trim();
