@@ -2849,6 +2849,10 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
         if(document.querySelector('#challenge-stage,#cf-challenge-running,.cf-browser-verification'))return 'cloudflare';
         var text=String((document.body&&document.body.innerText)||'').slice(0,600);
         if(/unable to connect to the website/i.test(text))return 'unreachable';
+        // Sites that answer with their own refusal page (Reddit's "You've been
+        // blocked by network security", bare 403s) used to paint an empty frame
+        // with no explanation at all.
+        if(/you'?ve been blocked by network security|blocked by network security|access denied|request blocked|you have been blocked|403 forbidden/i.test(text))return 'blocked';
         if(document.querySelector('script[src*="challenge-platform"]')&&/performing security verification|verify you are human|checking your browser/i.test(text))return 'cloudflare';
       }catch(e){}
       return '';
