@@ -3725,7 +3725,17 @@ function restoreAndRewriteInlineScriptBlocks(html, originals, base, sid = "") {
   }
   return out;
 }
+// Hotlink guards (for example the Pornhub family) compare location.href with a
+// whitelist and send the frame to the real site when it is not on it. Behind
+// the proxy the frame is always "hotlinked", and the real site refuses to be
+// framed, so the page ends up blank. Drop those inline guards.
+function stripHotlinkGuards(html) {
+  if (!html || html.indexOf("hotlinkerredirects") < 0) return html;
+  return html.replace(/<script\b[^>]*>(?:(?!<\/script>)[\s\S])*?<\/script>/gi, (block) => block.indexOf("hotlinkerredirects") >= 0 ? "" : block);
+}
+
 function rewriteHtml(html, base, sid = "", watchPlayer = null) {
+  html = stripHotlinkGuards(html);
   const protectedScripts = protectInlineScriptBlocks(html);
   const $ = cheerio.load(protectedScripts.html, { decodeEntities: false });
   const declaredBase = $("base[href]").first().attr("href");
