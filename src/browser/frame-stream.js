@@ -35,13 +35,14 @@ function framePacer(preset, clock = () => performance.now()) {
   };
 }
 
-async function serveFrames(res, session, preset, checkLive) {
+async function serveFrames(res, session, preset, checkLive, capture) {
   if (session.frameLease) throw Object.assign(new Error('A frame stream is already attached.'), { status: 409, code: 'FRAME_STREAM_BUSY' });
   const lease = {};
   session.frameLease = lease;
   const page = session.page;
   try { res.socket?.setNoDelay?.(true); } catch {}
-  let cdp, pulse, started = false, subscribed = false, done = false, sentFrame = false, blockedAt = 0, first;
+  let cdp, pulse, fallback, started = false, subscribed = false, done = false, sentFrame = false, blockedAt = 0, first;
+  let lastNative = 0, lastWrite = 0, capturing = false;
   let finish;
   const finished = new Promise(resolve => { finish = resolve; });
   const stop = () => { done = true; lease.active = false; finish(); };
@@ -56,12 +57,14 @@ async function serveFrames(res, session, preset, checkLive) {
     const bytes = Buffer.from(data, 'base64');
     if (!permit(bytes.length, !!blockedAt || res.writableNeedDrain)) return;
     sentFrame = true;
+    lastWrite = performance.now();
     send(frameRecord(bytes));
   };
   const frame = ({ data, sessionId }) => {
     void cdp.send('Page.screencastFrameAck', { sessionId }).catch(stop);
     if (done || session.page !== page) return;
     if (!subscribed) { first = data; return; }
+    lastNative = performance.now();
     writeFrame(data);
   };
   res.once('close', stop);
@@ -89,10 +92,27 @@ async function serveFrames(res, session, preset, checkLive) {
     if (first) writeFrame(first);
     first = null;
     const began = performance.now();
+    // WebGL/game pages (poxel.io) often produce no screencast frames from a
+    // software compositor. Fall back to periodic CDP captures so the surface
+    // still updates instead of sitting on "Waiting for frame…".
+    if (typeof capture === 'function') {
+      fallback = setInterval(async () => {
+        if (done || session.page !== page || capturing) return;
+        if (performance.now() - Math.max(lastNative, lastWrite) < 500) return;
+        if (blockedAt || res.writableNeedDrain) return;
+        capturing = true;
+        try {
+          const image = await capture(session);
+          if (image && image.length && !done) writeFrame(Buffer.from(image).toString('base64'));
+        } catch {}
+        finally { capturing = false; }
+      }, 350);
+      fallback.unref?.();
+    }
     pulse = setInterval(() => {
       try {
         checkLive();
-        if (session.page !== page || (!sentFrame && performance.now() - began > 4500)) return stop();
+        if (session.page !== page || (!sentFrame && performance.now() - began > (typeof capture === 'function' ? 9000 : 4500))) return stop();
         if (blockedAt) {
           if (performance.now() - blockedAt > 3000) { res.destroy(); stop(); }
           return;
@@ -105,6 +125,7 @@ async function serveFrames(res, session, preset, checkLive) {
   } finally {
     stop();
     clearInterval(pulse);
+    clearInterval(fallback);
     res.off('close', stop);
     res.off('drain', drain);
     page.off('close', stop);

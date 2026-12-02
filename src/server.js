@@ -6860,7 +6860,7 @@ app.get('/api/browser/session/:sid/frames', async (req, res) => {
   };
   try {
     if (!CFG.browserEnabled) return respondError(res, 503, 'Chromium streaming is disabled.', 'BROWSER_ENGINE_UNAVAILABLE');
-    await serveFrames(res, checkLive(), framePreset(req.query.quality), checkLive);
+    await serveFrames(res, checkLive(), framePreset(req.query.quality), checkLive, session => browserEngine.capture(session, false));
   } catch (e) {
     if (!res.headersSent && !res.destroyed) respondError(res, e.status || 503, 'Chromium frame stream unavailable.', e.code || 'FRAME_STREAM_UNAVAILABLE');
   }
