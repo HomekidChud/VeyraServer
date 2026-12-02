@@ -3653,6 +3653,27 @@ ${pageActionsRuntime()}
     topPost({type:'veyra:open',url:u,target:tgt,sessionId:SESSION_ID});
   }
   document.addEventListener('click',relayTargetLink);
+  // App-embedded root frame: a same-frame link click used to navigate the iframe
+  // natively through a redirect hop, and the app's escape probe could mistake the
+  // slow-booting new page for an escape and reload the OLD url (Roblox game tiles
+  // bounced back to the home page). Hand the click to the app instead, which
+  // loads the target straight through /api/view. Runs in the bubble phase so
+  // SPA routers that handle the click themselves (preventDefault) are untouched.
+  document.addEventListener('click',function(ev){
+    try{
+      if(!appEmbedded||!rootProxiedFrame()||ev.defaultPrevented||!ev.isTrusted)return;
+      if(ev.button!==0||ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey)return;
+      const a=anchorFromEvent(ev);if(!a||directElements.has(a)||a.hasAttribute('download'))return;
+      const raw=String(a.getAttribute('href')||'').trim();
+      if(!raw||raw.charAt(0)==='#'||/^(javascript|mailto|tel|data|blob):/i.test(raw))return;
+      const tgt=String(a.getAttribute('target')||'').toLowerCase();
+      if(tgt&&tgt!=='_self')return;
+      const u=canonicalizeMaybeProxy(raw);if(!u)return;
+      if(u.split('#')[0]===String(virtualUrl).split('#')[0])return;
+      ev.preventDefault();
+      topPost({type:'veyra:navigate',url:u,source:'link-click',sessionId:SESSION_ID});
+    }catch{}
+  });
   document.addEventListener('auxclick',relayTargetLink);
   document.addEventListener('submit',function(ev){
     if(rootProxiedFrame())return;
