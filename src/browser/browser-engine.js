@@ -238,6 +238,19 @@ class BrowserEngine {
             '--disable-renderer-backgrounding',
             '--disable-backgrounding-occluded-windows',
             '--autoplay-policy=no-user-gesture-required',
+            // Keep memory bounded on small hosts so heavy WebGL games (poxel.io etc.)
+            // don't take the whole lane down with an OOM.
+            '--renderer-process-limit=2',
+            '--disable-features=IsolateOrigins,site-per-process,TranslateUI,BackForwardCache',
+            '--disable-site-isolation-trials',
+            '--js-flags=--max-old-space-size=384',
+            '--disk-cache-size=1',
+            '--media-cache-size=1',
+            // No GPU in the container: use software GL so WebGL pages render.
+            '--use-gl=angle',
+            '--use-angle=swiftshader',
+            '--enable-unsafe-swiftshader',
+            '--ignore-gpu-blocklist',
             ...(this.cfg.leanMode ? [
               '--disable-gpu',
               '--disable-extensions',
