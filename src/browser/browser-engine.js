@@ -379,11 +379,20 @@ class BrowserEngine {
       // redirect to sign-in walls. Present the real desktop Chrome identity
       // (version taken from the launched browser) so streamed pages behave like
       // a normal visitor.
+      let major = '';
       try {
         const version = (await browser.version()) || '';
-        const major = /^(\d+)/.exec(version)?.[1];
+        major = /^(\d+)/.exec(version)?.[1] || '';
         if (major) contextOptions.userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
       } catch {}
+      contextOptions.locale = contextOptions.locale || 'en-US';
+      // Client Hints travel on the request too; server-side bot rules compare
+      // them with the UA, so advertise the same Chrome build there.
+      if (major) contextOptions.extraHTTPHeaders = {
+        'sec-ch-ua': `"Not)A;Brand";v="8", "Chromium";v="${major}", "Google Chrome";v="${major}"`,
+        'sec-ch-ua-mobile': '?0',
+        'sec-ch-ua-platform': '"Windows"'
+      };
       if (vpnProfile?.proxy) {
         contextOptions.proxy = { ...vpnProfile.proxy };
         const hints = vpnProfile.contextHints || {};
@@ -409,14 +418,26 @@ class BrowserEngine {
         // Playwright leaves navigator.webdriver=true and a bare window.chrome,
         // which challenge pages (Cloudflare, OpenAI login) use to escalate to an
         // interactive check. Mask those tells for a normal browser fingerprint.
-        await context.addInitScript(() => {
+        await context.addInitScript((major) => {
           try {
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             if (!window.chrome) window.chrome = { runtime: {} };
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
             Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+            Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+            Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+            // The UA string says Chrome but Client Hints still advertise
+            // HeadlessChrome, which is a reliable bot signal for Turnstile.
+            const brands = [
+              { brand: 'Not)A;Brand', version: '8' },
+              { brand: 'Chromium', version: String(major) },
+              { brand: 'Google Chrome', version: String(major) }
+            ];
+            Object.defineProperty(Navigator.prototype, 'userAgentData', {
+              get: () => ({ brands, mobile: false, platform: 'Windows', getHighEntropyValues: async () => ({ brands, mobile: false, platform: 'Windows', platformVersion: '10.0.0', architecture: 'x86', model: '', uaFullVersion: `${major}.0.0.0` }) })
+            });
           } catch {}
-        }).catch(() => {});
+        }, String(major || 131)).catch(() => {});
         await context.route('**/*', async route => {
           const targetUrl = route.request().url();
           try {
