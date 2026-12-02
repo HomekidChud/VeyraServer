@@ -96,6 +96,33 @@ function unusualTrafficHtml() {
     assert.equal(String(r.headers.get("x-veyra-challenge") || ""), "security-verification",
       "the pass-through must still report the detected challenge type");
 
+    // Capability routing must distinguish Cloudflare from generic security
+    // pages; only the former may trigger the browser-lane handoff.
+    app.locals.veyraProxyFetchBuffer = async () => ({
+      ok: true, status: 403, contentType: "text/html; charset=utf-8",
+      body: Buffer.from(securityVerificationHtml(), "utf8"),
+      serverHeader: "cloudflare", cfRay: "test-ray", finalUrl: "https://example.com/", cacheControl: "no-store",
+    });
+    let capability = await fetch(`${base}/api/browser/capability`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/cloudflare-check" }),
+    });
+    let capabilityJson = await capability.json();
+    assert.equal(capabilityJson.cloudflareChallenge, true, "Cloudflare challenge metadata must be explicit");
+
+    app.locals.veyraProxyFetchBuffer = async () => ({
+      ok: true, status: 403, contentType: "text/html; charset=utf-8",
+      body: Buffer.from(securityVerificationHtml(), "utf8"),
+      serverHeader: "origin-app", finalUrl: "https://example.com/", cacheControl: "no-store",
+    });
+    capability = await fetch(`${base}/api/browser/capability`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/generic-check" }),
+    });
+    capabilityJson = await capability.json();
+    assert.equal(capabilityJson.challenge, "security-verification", "generic security pages may still be detected");
+    assert.equal(capabilityJson.cloudflareChallenge, false, "generic security pages must not trigger browserlane");
+
     // ---------- /api/view: Google's captcha wall keeps the card ----------
     app.locals.veyraProxyFetchBuffer = async () => ({
       ok: true, status: 429, contentType: "text/html; charset=utf-8",

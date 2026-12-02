@@ -537,8 +537,19 @@ class BrowserEngine {
         
         
         const current = safeUrl(session.page.url());
-        if (!/ERR_ABORTED/i.test(String(gotoError?.message || '')) || !current || current === 'about:blank') throw gotoError;
-        this.pushConsole(session, 'info', `Navigation reported ERR_ABORTED after document handoff; continuing with ${sanitizeUrl(current)}`);
+        const message = String(gotoError?.message || '');
+        if (!current || current === 'about:blank') throw gotoError;
+        if (/ERR_ABORTED/i.test(message)) {
+          this.pushConsole(session, 'info', `Navigation reported ERR_ABORTED after document handoff; continuing with ${sanitizeUrl(current)}`);
+        } else {
+          let sameTarget = false;
+          try {
+            const actual = new URL(current), expected = new URL(url);
+            sameTarget = actual.origin === expected.origin && actual.pathname === expected.pathname;
+          } catch {}
+          if (!/timeout/i.test(message) || !sameTarget) throw gotoError;
+          this.pushConsole(session, 'warn', `Navigation timed out after reaching ${sanitizeUrl(current)}; keeping the partial page available for challenge verification.`);
+        }
       }
       await session.page.waitForLoadState('domcontentloaded', { timeout: Math.min(8000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
       await session.page.waitForLoadState('load', { timeout: options.fast ? 1800 : Math.min(4000, this.cfg.browserPageTimeoutMs) }).catch(() => {});

@@ -1824,6 +1824,7 @@ async function fetchBuffer(url, opts = {}) {
           contentLength,
           serverHeader: response.headers.get("server") || "",
           cfMitigated: response.headers.get("cf-mitigated") || "",
+          cfRay: response.headers.get("cf-ray") || "",
           // Mirror the upstream's own nosniff decision: some CDNs (e.g.
           // download.gameanalytics.com on S3) serve scripts as
           // binary/octet-stream WITHOUT x-content-type-options, and browsers
@@ -2295,12 +2296,16 @@ function detectChallenge(body, contentType, status, headers = {}) {
   ].filter(re => re.test(text)).length;
   const titleLike = /<title>\s*(?:just a moment|attention required|security verification|verify you are human)/i.test(text);
   const headerSignal = /challenge/i.test(String(headers["cf-mitigated"] || "")) || /challenge/i.test(String(headers["server"] || ""));
+  const cloudflareSignal = /cloudflare|cf-chl-|challenge-platform|cf-browser|__cf_chl_|cloudflare ray id|cf_clearance/i.test(text)
+    || /cloudflare/i.test(String(headers.server || ""))
+    || /challenge/i.test(String(headers["cf-mitigated"] || ""))
+    || !!String(headers["cf-ray"] || "");
   
   if (/unusual traffic from your computer network/.test(text) || (/\/sorry\/index/.test(String(headers.finalUrl || "")) && /captcha/.test(text))) {
     return { type: "unusual-traffic", status, signals: signals + 1, provider: "google" };
   }
   if (titleLike || (signals >= 2 && (status === 403 || status === 429 || status === 503 || text.length < 150000)) || (headerSignal && signals >= 1)) {
-    return { type: "security-verification", status, signals };
+    return { type: "security-verification", status, signals, ...(cloudflareSignal ? { provider: "cloudflare" } : {}) };
   }
   return null;
 }
@@ -2619,7 +2624,7 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   const chromiumNote = CHROMIUM_VERIFY_DISABLED
     ? ""
     : `<p style="font-size:13px;margin-top:18px">Chromium shows the site's own check so <b>you</b> can complete it. Veyra does not solve, evade, or weaken CAPTCHA/anti-bot checks. Once you finish the check, this tab returns to the fast proxy automatically.</p>`;
-  const chromiumScript = CHROMIUM_VERIFY_DISABLED ? "" : `<script>(function(){var m={type:"veyra:challenge",url:${JSON.stringify(String(url)).replace(/</g, "\\u003c")},kind:${JSON.stringify(String(info?.type || "verification"))},auto:${process.env.CHALLENGE_AUTO_HANDOFF == null ? "true" : /^(1|true|yes|on)$/i.test(String(process.env.CHALLENGE_AUTO_HANDOFF)) ? "true" : "false"}};try{if(parent!==window)parent.postMessage(m,"*")}catch(e){}var b=document.getElementById("veyraChromium");if(b){if(parent===window){b.href=${JSON.stringify(String(url)).replace(/</g, "\\u003c")};b.target="_blank";b.textContent="Open Google directly to verify"}else b.onclick=function(e){e.preventDefault();m.auto=false;m.manual=true;try{parent.postMessage(m,"*")}catch(x){}}}})();</script>`;
+  const chromiumScript = CHROMIUM_VERIFY_DISABLED ? "" : `<script>(function(){var m={type:"veyra:challenge",url:${JSON.stringify(String(url)).replace(/</g, "\\u003c")},kind:${JSON.stringify(String(info?.type || "verification"))},provider:${JSON.stringify(String(info?.provider || ""))},auto:${process.env.CHALLENGE_AUTO_HANDOFF == null ? "true" : /^(1|true|yes|on)$/i.test(String(process.env.CHALLENGE_AUTO_HANDOFF)) ? "true" : "false"}};try{if(parent!==window)parent.postMessage(m,"*")}catch(e){}var b=document.getElementById("veyraChromium");if(b){if(parent===window){b.href=${JSON.stringify(String(url)).replace(/</g, "\\u003c")};b.target="_blank";b.textContent="Open Google directly to verify"}else b.onclick=function(e){e.preventDefault();m.auto=false;m.manual=true;try{parent.postMessage(m,"*")}catch(x){}}}})();</script>`;
   // The cross-session cookie handoff (open the real site in your own
   // browser, then bring your cookies back) was removed. Sign-in and
   // verification happen inside the fast proxy: the challenge page runs in
@@ -5613,7 +5618,7 @@ app.post('/api/browser/capability', async (req, res) => {
     await assertPublicUrl(raw);
     const result = await fetchCached(raw, { private: !canCacheSession(sessionManager.peek(proxySessionId)), sessionId: proxySessionId, accept: 'text/html,application/xhtml+xml', limit: Math.min(CFG.maxProxyTextBytes, 1024 * 1024), timeout: CFG.requestTimeoutMs, retries: 0, referrer: '' });
     const signals = browserCapabilitySignals(result.body?.toString('utf8') || '', { 'content-type': result.contentType });
-    const challenge = detectChallenge(result.body?.toString('utf8') || '', result.contentType, result.status, { server: result.serverHeader, 'cf-mitigated': result.cfMitigated, finalUrl: result.finalUrl });
+    const challenge = detectChallenge(result.body?.toString('utf8') || '', result.contentType, result.status, { server: result.serverHeader, 'cf-mitigated': result.cfMitigated, 'cf-ray': result.cfRay, finalUrl: result.finalUrl });
     
     
     
@@ -5640,7 +5645,7 @@ app.post('/api/browser/capability', async (req, res) => {
     }
     const hasSnapshot = snapshotStore && CFG.sessionCacheEnabled && canCacheSession(sessionManager.peek(proxySessionId))
       ? await snapshotStore.has(proxySessionId, result.finalUrl || raw) : false;
-    res.json({ ok: true, url: result.finalUrl || raw, mode, lean: CFG.leanMode, challenge: challenge ? challenge.type : null, forceBrowser: !!forceBrowser, signals, fullPage: signals.fullPage, status: result.status, contentType: result.contentType, failover: failoverInfo, snapshot: hasSnapshot });
+    res.json({ ok: true, url: result.finalUrl || raw, mode, lean: CFG.leanMode, challenge: challenge ? challenge.type : null, cloudflareChallenge: challenge?.provider === 'cloudflare', forceBrowser: !!forceBrowser, signals, fullPage: signals.fullPage, status: result.status, contentType: result.contentType, failover: failoverInfo, snapshot: hasSnapshot });
   } catch (e) {
     // When the browser engine is disabled, never fall back to BROWSER_ENGINE;
     // the client would wait for a Chromium session that will never start.
