@@ -692,7 +692,15 @@ class BrowserEngine {
       
       
       
-      session.screenshot = await session.page.screenshot({ type: 'jpeg', quality: 80 });
+      // Heavy pages (games, ad stacks) stall the encoder while webfonts load,
+      // which used to hold the navigation open for the full 30s screenshot
+      // timeout. A bounded capture keeps the tab responsive and leaves the
+      // stream to fill in the picture.
+      session.screenshot = await this.withDeadline(
+        session.page.screenshot({ type: 'jpeg', quality: 80, timeout: 6000 }),
+        6500,
+        'Chromium screenshot'
+      );
       session.screenshotAt = Date.now();
       return session.screenshot;
     } catch (e) {
