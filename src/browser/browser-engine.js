@@ -345,7 +345,18 @@ class BrowserEngine {
         // the old one behind made the stream 404 forever ("Starting Chromium…").
         if (extra.proxySessionId) existing.proxySessionId = String(extra.proxySessionId);
         if (existing.status === 'ERROR') { existing.status = 'NORMAL'; existing.error = ''; }
-        await this.navigateSession(existing, url, { fast: !!extra.fastStart });
+        const navigation = this.navigateSession(existing, url, { fast: !!extra.fastStart });
+        // A reused tab must not hold the POST open either. A Cloudflare hold on
+        // the new URL used to stall the response for the whole navigation
+        // budget, so the caller timed out and deleted a perfectly good session.
+        if (extra.awaitNavigation === false) {
+          existing.status = 'LOADING';
+          existing.navigationActive = true;
+          existing.navigationStartedAt = Date.now();
+          navigation.catch(() => {});
+          return this.public(existing);
+        }
+        await navigation;
         return this.public(existing);
       }
       await this.stop(existing.id).catch(() => {});
