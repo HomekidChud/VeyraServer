@@ -346,7 +346,11 @@ const CFG = Object.freeze({
   resourceProfile: RESOURCE_PROFILE,
   memoryLimitMb: MEMORY_LIMIT_MB,
   browserCrawlerConcurrency: P.browserCrawlerConcurrency,
-  browserKeepWarm: boolEnv("BROWSER_KEEP_WARM", RESOURCE_PROFILE !== "free"),
+  // Keeping Chromium warm avoids a 20-30s relaunch before every streamed page,
+  // and prevents the close/relaunch race that used to fail a fresh session with
+  // "browser has been closed". The warm-idle timer still releases it after
+  // BROWSER_WARM_IDLE_MS of no sessions.
+  browserKeepWarm: boolEnv("BROWSER_KEEP_WARM", true),
   
   
   crawlerPageAccelerator: boolEnv("CRAWLER_PAGE_ACCELERATOR", true),
@@ -6717,7 +6721,19 @@ app.post('/api/browser/session', async (req, res) => {
     // navigation finish in the background. Waiting on it here meant a slow
     // cold start or a Cloudflare hold blocked this request past the client's
     // timeout, orphaning the session and wedging the engine slot.
-    const session = await browserEngine.create(tabId, url, jobId, vpnProfile, { proxySessionId, fastStart: !!req.body?.fastStart, storageState, awaitNavigation: req.body?.awaitNavigation === true });
+    const createOptions = { proxySessionId, fastStart: !!req.body?.fastStart, storageState, awaitNavigation: req.body?.awaitNavigation === true };
+    let session;
+    try {
+      session = await browserEngine.create(tabId, url, jobId, vpnProfile, createOptions);
+    } catch (createError) {
+      // A Chromium process that an OOM kill or the idle sweeper closed between
+      // launch and context creation used to surface as a hard 502 and drop the
+      // tab back to the blocked fast proxy. Relaunch and try once more.
+      if (!/has been closed|has disconnected|Target closed/i.test(String(createError?.message || ''))) throw createError;
+      serverLog('warn', 'BROWSER', `Chromium went away during session creation (${createError.message}); relaunching once.`);
+      await new Promise(r => setTimeout(r, 400));
+      session = await browserEngine.create(tabId, url, jobId, vpnProfile, createOptions);
+    }
     if (sessionManager.checkLimit(proxySessionId) || !sessionManager.has(proxySessionId)) {
       await browserEngine.stop(session.id);
       return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");

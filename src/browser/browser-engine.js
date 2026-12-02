@@ -198,6 +198,14 @@ class BrowserEngine {
     if (this.cfg.browserEnabled === false) {
       throw Object.assign(new Error('Chromium is disabled. Set VEYRA_CHROMIUM_ENABLED=true to opt in.'), { code: 'BROWSER_ENGINE_UNAVAILABLE' });
     }
+    if (this.browser && this.browser.isConnected?.() === false) {
+      // The Chromium process died (usually an OOM kill on a small instance).
+      // Drop the dead handle so the caller relaunches instead of failing with
+      // "Target page, context or browser has been closed".
+      this.browser = null;
+      this.playwright = null;
+      this.sessions.clear();
+    }
     if (this.browser) return this.browser;
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
@@ -769,7 +777,9 @@ class BrowserEngine {
     await s.context.close().catch(() => {});
     this.sessions.delete(String(sid));
     if (!this.sessions.size) this.lastSessionClosedAt = Date.now();
-    if (!this.sessions.size && this.browser && !this.cfg.browserKeepWarm) {
+    // Never tear the browser down while a session is being created against it;
+    // the new context would be built on a browser that is closing.
+    if (!this.sessions.size && !this.creatingSessions && this.browser && !this.cfg.browserKeepWarm) {
       await this.browser.close().catch(() => {});
       this.browser = null;
       this.playwright = null;
