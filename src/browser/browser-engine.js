@@ -1,6 +1,8 @@
 const crypto = require('crypto');
 const { followPopupWhenReady, restoreAfterClose } = require('./popup-follow');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 function id(prefix = 'b') { return `${prefix}_${crypto.randomBytes(12).toString('base64url')}`; }
 function sanitizeUrl(value) {
@@ -32,6 +34,33 @@ function sanitizeRequestWarmHeaders(headers = {}) {
     out[k] = String(v).slice(0, 2000);
   }
   return out;
+}
+
+// Chromium can arrive as Playwright's own download, a distro/system build, or
+// a build installed by a different Playwright version (which puts the binary
+// in a differently numbered folder). Any of those can open a page, so accept
+// them all instead of failing on a revision mismatch.
+function resolveChromiumExecutable(playwright) {
+  const explicit = String(process.env.BROWSER_EXECUTABLE_PATH || "").trim();
+  const candidates = [explicit];
+  try { candidates.push(playwright.chromium.executablePath()); } catch {}
+  candidates.push("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome");
+  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright"), path.join(__dirname, "..", "..", "node_modules", ".local-browsers")].filter(Boolean);
+  for (const root of roots) {
+    try {
+      for (const name of fs.readdirSync(root)) {
+        if (!/^chromium/.test(name)) continue;
+        const base = path.join(root, name);
+        for (const rel of ["chrome-linux64/chrome", "chrome-linux/chrome", "chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-win/chrome.exe"]) {
+          candidates.push(path.join(base, rel));
+        }
+      }
+    } catch {}
+  }
+  for (const candidate of candidates) {
+    try { if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate; } catch {}
+  }
+  return "";
 }
 
 class BrowserEngine {
@@ -183,15 +212,18 @@ class BrowserEngine {
           const connected = await this.connectRemote();
           if (connected) return connected;
         }
-        let executable = '';
-        try { executable = this.playwright.chromium.executablePath(); } catch {}
-        if (!executable || !fs.existsSync(executable)) {
-          throw Object.assign(new Error('Chromium executable is not installed in the deployment image. Run npx playwright install chromium during the Render build.'), { code: 'BROWSER_ENGINE_UNAVAILABLE' });
+        const executable = resolveChromiumExecutable(this.playwright);
+        if (!executable) {
+          throw Object.assign(new Error('Chromium executable is not installed in the deployment image. Run npx playwright install chromium during the build, set BROWSER_EXECUTABLE_PATH, or point BROWSER_BACKEND_URL at a remote Chromium.'), { code: 'BROWSER_ENGINE_UNAVAILABLE' });
         }
         this.browser = await this.playwright.chromium.launch({
           headless: this.cfg.browserHeadless !== false,
+          executablePath: executable,
           args: [
             '--disable-dev-shm-usage',
+            // A real Chrome build that does not advertise automation is far
+            // less likely to be served a managed challenge at all.
+            '--disable-blink-features=AutomationControlled',
             
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--webrtc-ip-handling-policy=disable_non_proxied_udp',

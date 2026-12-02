@@ -134,6 +134,18 @@ const LEAN_MODE = boolEnv("VEYRA_LEAN_MODE", VEYRA_CONFIG.plan.key === "free");
 // apply — the remote host carries the CPU/RAM, so Veyra can drive more pages.
 const REMOTE_BROWSER = String(process.env.BROWSER_BACKEND || "local").trim().toLowerCase() === "remote";
 const MB = 1024 * 1024;
+function chromiumInstalled() {
+  if (String(process.env.BROWSER_BACKEND_URL || "").trim()) return true;
+  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright"), path.join(__dirname, "..", "node_modules", ".local-browsers")].filter(Boolean);
+  for (const root of roots) {
+    try {
+      if (!fs.existsSync(root)) continue;
+      if (fs.readdirSync(root).some(name => /^chromium/.test(name))) return true;
+    } catch {}
+  }
+  return false;
+}
+
 const CFG = Object.freeze({
   leanMode: LEAN_MODE,
   
@@ -199,7 +211,13 @@ const CFG = Object.freeze({
   // The free plan is intentionally proxy-only. Keep this server-side gate so
   // a stale dashboard env var cannot turn on Chromium until the instance is
   // moved to a larger plan.
-  browserEnabled: VEYRA_CONFIG.plan.key !== "free" && boolEnv("VEYRA_CHROMIUM_ENABLED", boolEnv("BROWSER_ENABLED", false)),
+  // A machine that actually has a Chromium build (or a remote CDP backend)
+  // can complete interactive human checks, so it opts in by default. The free
+  // plan stays proxy-only, and an explicit env var always wins.
+  // A remote CDP backend costs this instance almost nothing, so it is allowed
+  // even on the free plan; a local Chromium build still needs a larger plan.
+  browserEnabled: (VEYRA_CONFIG.plan.key !== "free" || String(process.env.BROWSER_BACKEND_URL || "").trim().length > 0)
+    && boolEnv("VEYRA_CHROMIUM_ENABLED", boolEnv("BROWSER_ENABLED", chromiumInstalled())),
   browserHeadless: boolEnv("BROWSER_HEADLESS", true),
   maxBrowserSessions: REMOTE_BROWSER ? Math.min(numberEnv("MAX_BROWSER_SESSIONS", Math.max(4, P.browserSessions), 1, 64), 64) : Math.min(numberEnv("MAX_BROWSER_SESSIONS", P.browserSessions, 1, 16), P.browserSessions),
   maxBrowserPages: REMOTE_BROWSER ? Math.min(numberEnv("MAX_BROWSER_PAGES", Math.max(8, P.browserPages), 1, 64), 64) : Math.min(numberEnv("MAX_BROWSER_PAGES", P.browserPages, 1, 32), P.browserPages),
@@ -2748,11 +2766,17 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     var announced='',done=false;
     function challengeKind(){
       try{
-        if(document.querySelector('.cf-turnstile,[id*="cf-turnstile"],iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],#cf-turnstile-response'))return 'turnstile';
+        // A normal Cloudflare-fronted site also carries the challenge-platform
+        // script and may embed a Turnstile widget of its own, so only an
+        // interstitial counts: the "Just a moment" title, the challenge stage,
+        // or Cloudflare's own failure copy on the challenge page.
         var title=String(document.title||'');
-        if(/just a moment|attention required|checking your browser|verifying you are human|security verification|ddos-guard/i.test(title))return 'cloudflare';
-        if(document.querySelector('#challenge-stage,#cf-challenge-running,.cf-browser-verification,.cf-error-details'))return 'cloudflare';
-        if(document.querySelector('script[src*="challenge-platform"]'))return 'cloudflare';
+        var widget=!!document.querySelector('.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
+        if(/just a moment|attention required|checking your browser|verifying you are human|security verification|ddos-guard/i.test(title))return widget?'turnstile':'cloudflare';
+        if(document.querySelector('#challenge-stage,#cf-challenge-running,.cf-browser-verification'))return 'cloudflare';
+        var text=String((document.body&&document.body.innerText)||'').slice(0,600);
+        if(/unable to connect to the website/i.test(text))return 'unreachable';
+        if(document.querySelector('script[src*="challenge-platform"]')&&/performing security verification|verify you are human|checking your browser/i.test(text))return 'cloudflare';
       }catch(e){}
       return '';
     }
