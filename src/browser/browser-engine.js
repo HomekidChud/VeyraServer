@@ -340,6 +340,11 @@ class BrowserEngine {
       const requestedVpn = vpnProfile?.id || vpnProfile?.profileId || null;
       if (existingVpn === requestedVpn) {
         existing.jobId = String(jobId || existing.jobId || '');
+        // A reused tab keeps its live page, but the calling tab now owns a new
+        // proxy session. Frames/screenshots are gated on this id, so leaving
+        // the old one behind made the stream 404 forever ("Starting Chromium…").
+        if (extra.proxySessionId) existing.proxySessionId = String(extra.proxySessionId);
+        if (existing.status === 'ERROR') { existing.status = 'NORMAL'; existing.error = ''; }
         await this.navigateSession(existing, url, { fast: !!extra.fastStart });
         return this.public(existing);
       }
@@ -352,7 +357,10 @@ class BrowserEngine {
       // reporting the engine as full.
       const stuck = candidates.find(s => s.navigationActive && Date.now() - (s.navigationStartedAt || s.lastUsed) > 45000);
       if (stuck) await this.stop(stuck.id).catch(() => {});
-      const reusable = candidates.find(s => !s.navigationActive && Date.now() - s.lastUsed >= this.cfg.browserEvictMinIdleMs);
+      // A dedicated lane runs a single session, so waiting out an idle delay
+      // just wedges the new tab. Reclaim the least-recently-used page that is
+      // not currently navigating; a session that is navigating keeps its slot.
+      const reusable = candidates.find(s => !s.navigationActive);
       if (reusable && this.cfg.browserEvictIdleOnCapacity) await this.stop(reusable.id).catch(() => {});
       if (this.sessions.size + this.creatingSessions >= this.cfg.maxBrowserSessions) {
         throw Object.assign(new Error('Browser session capacity is full; this tab will continue with FAST_PROXY.'), { code: 'BROWSER_CAPACITY' });
