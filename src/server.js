@@ -285,7 +285,10 @@ const CFG = Object.freeze({
   // Tests drive stubbed upstreams and per-request state transitions, so the
   // rendered-page cache stays off there; it must never outlive a real change.
   viewCacheEnabled: boolEnv("VIEW_CACHE_ENABLED", process.env.VEYRA_ENV !== "test"),
-  viewCacheTtlMs: numberEnv("VIEW_CACHE_TTL_MS", 15000, 1000, 120000),
+  viewCacheTtlMs: numberEnv("VIEW_CACHE_TTL_MS", 60000, 1000, 120000),
+  // After the fresh window the page is still served immediately and refreshed
+  // in the background, so a revisit minutes later is as quick as a repeat.
+  viewCacheStaleMs: numberEnv("VIEW_CACHE_STALE_MS", 600000, 0, 3600000),
   viewCacheMaxEntries: numberEnv("VIEW_CACHE_MAX_ENTRIES", 48, 1, 512),
   viewCacheMaxBodyBytes: numberEnv("VIEW_CACHE_MAX_BODY_BYTES", 3 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
   viewCacheMaxTotalBytes: numberEnv("VIEW_CACHE_MAX_TOTAL_BYTES", 32 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
@@ -627,18 +630,48 @@ function bumpViewCacheGeneration(sid) {
     viewCache.delete(key);
   }
 }
-function viewCacheGet(key) {
+function viewCacheGet(key, { allowStale = false } = {}) {
   const entry = viewCache.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.at > CFG.viewCacheTtlMs) {
+  const age = Date.now() - entry.at;
+  if (age > CFG.viewCacheTtlMs + CFG.viewCacheStaleMs) {
     viewCache.delete(key);
     viewCacheBytes -= entry.size;
     return null;
   }
-  // Refresh LRU position without extending the TTL (content stays fresh).
+  const stale = age > CFG.viewCacheTtlMs;
+  if (stale && !allowStale) return null;
+  // Refresh LRU position without extending the freshness window.
   viewCache.delete(key);
   viewCache.set(key, entry);
+  entry.stale = stale;
   return entry;
+}
+// Background refresh of a stale entry: replay the same request against this
+// process on loopback, which runs the normal rewrite path and replaces the
+// cached copy. Coalesced per key and rate-limited so a burst of stale hits
+// costs one upstream fetch.
+const viewRevalidating = new Map();
+function scheduleViewRevalidate(req, key) {
+  if (!CFG.viewCacheEnabled || viewRevalidating.has(key)) return;
+  const now = Date.now();
+  const last = viewRevalidating.get(key) || 0;
+  if (last && now - last < 10000) return;
+  viewRevalidating.set(key, now);
+  const headers = {
+    "x-veyra-revalidate": "1",
+    accept: String(req.get("accept") || "text/html,*/*;q=0.8"),
+    "accept-language": String(req.get("accept-language") || "en-GB,en;q=0.9"),
+    "user-agent": String(req.get("user-agent") || ""),
+    "sec-fetch-dest": String(req.get("sec-fetch-dest") || "document"),
+    "sec-fetch-mode": String(req.get("sec-fetch-mode") || "navigate")
+  };
+  if (req.get("cookie")) headers.cookie = String(req.get("cookie"));
+  const target = `http://127.0.0.1:${PORT}${req.originalUrl}`;
+  fetch(target, { headers, redirect: "manual", signal: AbortSignal.timeout(25000) })
+    .then(r => r.arrayBuffer())
+    .catch(() => {})
+    .finally(() => { setTimeout(() => viewRevalidating.delete(key), 10000).unref?.(); });
 }
 function viewCachePut(key, entry) {
   if (!CFG.viewCacheEnabled) return;
@@ -657,6 +690,15 @@ function viewCachePut(key, entry) {
     viewCache.delete(oldest.value);
   }
   if (viewCacheBytes < 0) viewCacheBytes = 0;
+}
+function mutationTouchesView(req, method) {
+  if (method !== "POST") return true; // PUT/PATCH/DELETE are real writes
+  const dest = String(req.get("Sec-Fetch-Dest") || "").toLowerCase();
+  if (dest === "document" || dest === "iframe" || dest === "frame") return true;
+  const type = String(req.get("Content-Type") || "").toLowerCase();
+  if (/application\/(?:x-www-form-urlencoded|multipart\/form-data|csp-report)/.test(type)) return true;
+  if (/application\/json/.test(type) && /(?:login|log-in|signin|sign-in|signup|register|logout|password|session|auth|token|cart|checkout|basket|order|payment|subscribe|vote|comment|post|message|save|upload)/i.test(String(req.query?.url || ""))) return true;
+  return false;
 }
 const VIEW_CACHE_SKIP_HEADERS = new Set([
   "x-veyra-request-id", "x-veyra-session-expires", "x-veyra-cache",
@@ -7985,7 +8027,10 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   if (!safeMethod(method)) return respondError(res, 405, "Unsupported proxy method.", "PROXY_METHOD_NOT_ALLOWED");
   // A state-changing request (login, form submit, like, delete) invalidates
   // every cached rendered page for this session.
-  if (method !== "GET" && method !== "HEAD") bumpViewCacheGeneration(sid);
+  // Only mutations that can change what a page renders invalidate the cache.
+  // Sites beacon constantly (Wikipedia fires analytics POSTs on every view),
+  // and treating those as state changes wiped the cache on every visit.
+  if (method !== "GET" && method !== "HEAD" && mutationTouchesView(req, method)) bumpViewCacheGeneration(sid);
   // The 302 redirect is only safe for native-tab requests (same-origin). In
   // the fast-proxy iframe a cross-origin redirect to YouTube's CDN is blocked
   // by the browser, leaving scripts at HTTP 0 and the page stuck on its
@@ -8067,15 +8112,22 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     Object.keys(req.query || {}).filter(k => k.startsWith("__veyra_")).sort()
       .map(k => `${k}=${req.query[k]}`).join("&")
   ].join("|");
+  // A background revalidation replays the request with this header: it must
+  // skip the read but still write the refreshed copy back.
+  const viewRevalidateOnly = String(req.get("x-veyra-revalidate") || "") === "1";
   let viewCacheStoreKey = "";
   if (viewCacheUsable) {
-    const hit = viewCacheGet(viewCacheKey(sid, canonical, viewCacheVariant));
+    viewCacheStoreKey = viewCacheKey(sid, canonical, viewCacheVariant);
+    const hit = viewRevalidateOnly ? null : viewCacheGet(viewCacheStoreKey, { allowStale: true });
     if (hit) {
-      res.setHeader("X-Veyra-Cache", "view-hit");
+      res.setHeader("X-Veyra-Cache", hit.stale ? "view-stale" : "view-hit");
       for (const [k, v] of Object.entries(hit.headers)) res.setHeader(k, v);
+      if (hit.stale) {
+        res.setHeader("X-Veyra-Cache-Refresh", "1");
+        scheduleViewRevalidate(req, viewCacheStoreKey);
+      }
       return res.status(hit.status).send(hit.payload);
     }
-    viewCacheStoreKey = viewCacheKey(sid, canonical, viewCacheVariant);
   }
   const headers = forwardProxyBrowserHeaders(req, canonical, sourceUrl, mode, {
     accept,
@@ -9216,7 +9268,19 @@ function proxiedPageFromReferer(req) {
 
 
 const scriptDirsBySession = new Map();
+// Asset directories seen recently, across sessions. Cookie-less chunk requests
+// from a sandboxed frame arrive with no session, but the sibling bundle they
+// are importing is usually served from a directory this process fetched
+// seconds earlier; each candidate is HEAD-probed before use.
+const scriptDirsRecent = [];
+function noteScriptDirGlobal(dir) {
+  const at = scriptDirsRecent.indexOf(dir);
+  if (at >= 0) scriptDirsRecent.splice(at, 1);
+  scriptDirsRecent.unshift(dir);
+  if (scriptDirsRecent.length > 40) scriptDirsRecent.length = 40;
+}
 function noteScriptDir(sid, url) {
+  try { const u = new URL(url); noteScriptDirGlobal(u.origin + u.pathname.replace(/[^/]*$/, "")); } catch {}
   if (!sessionManager.has(sid) || sessionManager.checkLimit(sid)) return;
   let dir; try { const u = new URL(url); dir = u.origin + u.pathname.replace(/[^/]*$/, ""); } catch { return; }
   const list = (scriptDirsBySession.get(sid) || []).filter(d => d !== dir);
@@ -9226,7 +9290,13 @@ function noteScriptDir(sid, url) {
 }
 async function resolveEscapedChunk(sid, relative, pageUrl) {
   const origin = new URL(pageUrl).origin;
-  const dirs = (scriptDirsBySession.get(sid) || []).filter(dir => new URL(dir).origin === origin);
+  // Bundles are often hosted on a CDN origin (GitHub keeps its chunks on
+  // github.githubassets.com). Prefer the page's own origin, then any other
+  // origin this session actually loaded a script from; each candidate is
+  // validated with a HEAD probe, so an unrelated guess costs nothing.
+  const allDirs = scriptDirsBySession.get(sid) || [];
+  const pool = allDirs.length ? [...allDirs, ...scriptDirsRecent] : scriptDirsRecent;
+  const dirs = [...new Set([...pool.filter(dir => new URL(dir).origin === origin), ...pool.filter(dir => new URL(dir).origin !== origin)])];
   for (const dir of dirs.slice(0, 6)) {
     let candidate; try { candidate = normalizeUrl(new URL(relative, dir).href); } catch { continue; }
     if (!candidate) continue;
