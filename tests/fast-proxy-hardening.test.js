@@ -71,7 +71,8 @@ const { fetch: undiciFetch, Agent } = require("undici");
   assert.deepEqual(orphanedPageContext(fakeReq()), { pageUrl: "https://www.youtube.com/", sid: "" }, "only a YouTube origin can be recovered for public bundles");
   assert.equal(orphanedPageContext(fakeReq({ ip: "198.51.100.9" })), null, "other clients see no context");
   assert.equal(orphanedPageContext(fakeReq({ ip: "" })), null, "no client key means no context");
-  assert.equal(orphanedPageContext(fakeReq({ path: "/chunk.js" })), null, "arbitrary resources do not use IP-only routing");
+  assert.equal(orphanedPageContext(fakeReq({ path: "/chunk" })), null, "arbitrary resources do not use IP-only routing");
+  assert.deepEqual(orphanedPageContext(fakeReq({ path: "/chunk.js" })), { pageUrl: "https://www.youtube.com/", sid: "" }, "file-like assets resolve against the remembered origin");
   sessionManager.close(hintSid);
   assert.equal(orphanedPageContext(fakeReq()), null, "session close removes the origin hint");
   const privateSid = sessionManager.create("originhintprivate123", { incognito: true }).id;
@@ -102,7 +103,7 @@ const { fetch: undiciFetch, Agent } = require("undici");
     //    against the remembered page (guest fetch) and proxied.
     r = await fetch(`${base}/chunk.js`, { headers: { "sec-fetch-dest": "script" } });
     body = await r.text();
-    assert.ok(/Nothing here/.test(body), "a non-YouTube origin never becomes a cross-session orphan fallback");
+    assert.match(body, /Private\/local destinations are blocked/, "a file-like orphan resolves as a cookie-less guest fetch against the remembered origin");
 
     // c) Per-client isolation: a different client IP (via X-Forwarded-For;
     //    the app trusts the proxy header) must not resolve the orphan.

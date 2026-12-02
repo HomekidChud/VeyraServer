@@ -64,6 +64,7 @@ const https = require("node:https");
 const zlib = require("node:zlib");
 const { setTimeout: wait } = require("node:timers/promises");
 const { isGoogleAccountsUrl, requestGoogleAccounts } = require("./network/google-accounts-transport");
+const { h2Fetch, H2_UNSUPPORTED } = require("./network/http2-transport");
 const { searchEntry, googleProxySearchQuery } = require("./services/search-entry");
 const veyraConfigModule = require("./config");
 
@@ -302,6 +303,11 @@ const CFG = Object.freeze({
   proxyForwardClientHints: boolEnv("PROXY_FORWARD_CLIENT_HINTS", true),
   proxyStreamOversize: boolEnv("PROXY_STREAM_OVERSIZE", true),
   proxyPassthroughBinary: boolEnv("PROXY_PASSTHROUGH_BINARY", true),
+  // Undici is HTTP/1.1 only. Cloudflare-fronted sites answer h1.1 from a
+  // non-browser client with a managed challenge and the same request over
+  // h2 with the real page, so proxied fetches negotiate h2 first and fall
+  // back to undici when a host does not support it.
+  proxyHttp2: boolEnv("PROXY_HTTP2", true),
   proxyRelativeFallback: boolEnv("PROXY_RELATIVE_FALLBACK", true),
   proxyApiBodyBytes: numberEnv("PROXY_API_BODY_BYTES", 4 * 1024 * 1024, 64 * 1024, 32 * 1024 * 1024),
   proxyJsHeavyThreshold: numberEnv("PROXY_JS_HEAVY_THRESHOLD", 4, 1, 20),
@@ -399,8 +405,9 @@ function createPublicSocketLookup(resolve = dns.lookup) {
     }).catch(error => cb(error));
   };
 }
+const publicSocketLookup = createPublicSocketLookup();
 const DIRECT_HTTP_AGENT = new UndiciAgent({
-  connect: { timeout: 12000, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250, lookup: createPublicSocketLookup() },
+  connect: { timeout: 12000, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250, lookup: publicSocketLookup },
   // Keep upstream sockets warm longer and allow more parallel connections per
   // origin so a page's many subresources (same CDN/host) fetch concurrently
   // instead of queueing behind 24 sockets, and TCP/TLS handshakes are reused.
@@ -1533,9 +1540,27 @@ async function fetchBuffer(url, opts = {}) {
         // Test seam: fetchBuffer is the retry/redirect core of the fast proxy,
         // and tests inject a stub upstream here instead of hitting the network.
         const upstreamFetch = opts.upstreamFetch || undiciFetch;
-        const response = directMode && isGoogleAccountsUrl(current)
-          ? await requestGoogleAccounts(current, { method, headers: reqHeaders, body: requestBody, agent: GOOGLE_ACCOUNTS_HTTPS_AGENT, signal: controller.signal })
-          : await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
+        // h2 first for plain direct HTTPS traffic. VPN/custom dispatchers keep
+        // their own transport, and the Google Accounts endpoint needs the
+        // Node HTTPS agent for its redirect quirk.
+        const h2Eligible = CFG.proxyHttp2 && directMode && !suppliedDispatcher
+          && !isGoogleAccountsUrl(current) && /^https:\/\//i.test(current) && !opts.upstreamFetch;
+        let response;
+        if (h2Eligible) {
+          try {
+            response = await h2Fetch(current, { method, headers: reqHeaders, body: requestBody, signal: controller.signal, lookup: publicSocketLookup });
+          } catch (h2Error) {
+            // Only retry over undici when nothing was sent: unsupported ALPN or
+            // a failed connection. A stream-level failure is a real upstream
+            // error and gets the normal retry/error path.
+            if (h2Error?.code !== H2_UNSUPPORTED && h2Error?.phase !== "connect") throw h2Error;
+            response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
+          }
+        } else if (directMode && isGoogleAccountsUrl(current)) {
+          response = await requestGoogleAccounts(current, { method, headers: reqHeaders, body: requestBody, agent: GOOGLE_ACCOUNTS_HTTPS_AGENT, signal: controller.signal });
+        } else {
+          response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
+        }
         if (sessionId) storeSetCookies(sessionId, current, response);
         clearTimeout(timer);
         if (response.status === 304) {
@@ -2466,6 +2491,13 @@ function rewriteModuleSpecifiers(source, base, sid) {
     if (!specifier || !/^(?:https?:\/\/|\/|\.{1,2}\/)/i.test(specifier)) continue;
     const target = resolveResource(specifier, base);
     if (!target) continue;
+    // Same-origin modules served through an escaped (path-form) URL keep
+    // their specifier untouched: rewriting them to /api/resource?url=... makes
+    // import.meta.url point at the proxy route, so `new URL("./chunk.js",
+    // import.meta.url)` resolves to /api/chunk.js and 404s (chatgpt.com's
+    // dynamic chunks). Path-form URLs already resolve through the fallback.
+    const baseIsProxyUrl = /\/api\/(?:view|resource|download)(?:[?#]|$)/i.test(String(base || ""));
+    try { if (!baseIsProxyUrl && new URL(target).origin === sourceOrigin) continue; } catch {}
     const dynamic = type === "dynamic";
     if (dynamic && entry.glob) continue;
     const start = dynamic ? entry.start : entry.start - 1;
@@ -8318,6 +8350,7 @@ const STATUS_VAR_DEFS = [
   { group: "Frontend / CORS", key: "frontendOrigin", label: "Allowed frontend origin(s)", kind: "csv", names: ["FRONTEND_ORIGIN"], fallback: ["*"] },
   { group: "Frontend / CORS", key: "publicApiOrigin", label: "Public API origin (for rewritten pages)", kind: "string", names: ["PUBLIC_API_ORIGIN"], fallback: "" },
   { group: "Frontend / CORS", key: "userAgent", label: "Crawler user agent", kind: "string", names: ["VEYRA_USER_AGENT"], fallback: "VeyraBrowseCrawler/8.0 (+https://github.com/)" },
+  { group: "Frontend / CORS", key: "proxyHttp2", label: "Upstream HTTP/2 transport", kind: "boolean", names: ["PROXY_HTTP2"], fallback: "true" },
   { group: "Crawler concurrency", key: "logicalRobots", label: "Logical crawler robots", kind: "number", names: ["CRAWLER_ROBOTS"], fallback: 12000, min: 1, max: 20000 },
   { group: "Robot mesh", key: "robotWorksetSize", label: "Robot workset size", kind: "number", names: ["ROBOT_WORKSET_SIZE"], fallback: 10000, min: 8, max: 10000 },
   { group: "Robot mesh", key: "robotQueueCapacity", label: "Robot local queue capacity", kind: "number", names: ["ROBOT_QUEUE_CAPACITY"], fallback: 8, min: 2, max: 32 },
@@ -9033,7 +9066,7 @@ function escapedPageContext(req, { allowLegacyQuery = true } = {}) {
     || (allowLegacyQuery ? proxyRoutingPair(q.url, q.sid) : null);
 }
 // Orphaned subresources: pages loaded inside the app's sandboxed third-party
-// iframe send asset requests with an origin-only Referer and no cookies
+// iframe send asset requests with an origin-only (or missing) Referer and no cookies
 // (Chrome blocks third-party iframe cookies), so no session context can be
 // recovered from the request itself and the asset 404s — YouTube's
 // dynamically-injected chunks are the canonical case. Remember the last
@@ -9050,7 +9083,7 @@ function noteClientResolvedPage(req, pageUrl, sid) {
   // hint is enough for its cookie-less public app bundles, not its video URL.
   let url;
   try { url = new URL(pageUrl); } catch { return; }
-  if (rec.incognito || !isYoutubeHost(url.hostname)) return;
+  if (rec.incognito) return;
   clientLastResolvedPage.delete(key);
   clientLastResolvedPage.set(key, { origin: url.origin, sid, expires: Date.now() + 15_000 });
   while (clientLastResolvedPage.size > 4000) clientLastResolvedPage.delete(clientLastResolvedPage.keys().next().value);
@@ -9063,7 +9096,16 @@ function orphanedPageContext(req) {
     clientLastResolvedPage.delete(key);
     return null;
   }
-  if (!/^\/s\/(?:desktop|player)\//.test(req.path || "") || !/\.(?:m?js|css)$/i.test(req.path)) return null;
+  // Any asset request can arrive without a referer: pages that declare
+  // `referrer: origin` (chatgpt.com among them) send the proxy origin and no
+  // path, and third-party iframes have no cookies, so the chunk cannot be
+  // tied back to a page from the request alone. Only file-like paths are
+  // resolved this way, always as a cookie-less guest fetch against the
+  // origin, so nothing a session owns can leak.
+  const path = req.path || "";
+  const fileLike = /\.(?:m?js|css|wasm|json|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|mp4|webm|mp3|m4a)$/i.test(path);
+  const youtubeApp = /^\/s\/(?:desktop|player)\//.test(path);
+  if (!fileLike && !youtubeApp) return null;
   return { pageUrl: context.origin + "/", sid: "" };
 }
 // Resolve an escaped (path-based) request path onto the real site URL. The
