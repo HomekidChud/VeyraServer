@@ -691,6 +691,47 @@ function viewCachePut(key, entry) {
   }
   if (viewCacheBytes < 0) viewCacheBytes = 0;
 }
+// --- Shared guest page cache -----------------------------------------------
+// A rewritten page is mostly the same for every guest visitor; only the session
+// id embedded in it differs. The first guest to open a page pays for the fetch
+// and rewrite (seconds on a small instance), later guests get the cached copy
+// with their own session id swapped in. Only pages fetched with no cookies for
+// the site qualify, so nothing personalised is ever shared. Cookies the page
+// set for that first guest are replayed into the new session's jar so the
+// page's own resources behave the same.
+const sharedViewCache = new Map();
+let sharedViewCacheBytes = 0;
+// Guest sessions are private by design (no caching of their traffic), so the
+// shared tier serves signed-in sessions unless the operator opts guests in.
+const SHARED_VIEW_GUESTS = boolEnv("VIEW_SHARED_GUESTS", false);
+const SHARED_VIEW_TTL_MS = 120000;
+const SHARED_VIEW_MAX_ENTRIES = 24;
+const SHARED_VIEW_MAX_BYTES = 24 * 1024 * 1024;
+function sharedViewKey(req, canonical, variant) {
+  return [canonical, variant, String(req.get("User-Agent") || "").slice(0, 160), String(req.get("Accept-Language") || "").slice(0, 40)].join("|");
+}
+function sharedViewGet(key) {
+  const entry = sharedViewCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > SHARED_VIEW_TTL_MS) { sharedViewCache.delete(key); sharedViewCacheBytes -= entry.size; return null; }
+  sharedViewCache.delete(key); sharedViewCache.set(key, entry);
+  return entry;
+}
+function sharedViewPut(key, entry) {
+  if (!CFG.viewCacheEnabled || !entry.size || entry.size > CFG.viewCacheMaxBodyBytes) return;
+  const old = sharedViewCache.get(key);
+  if (old) { sharedViewCacheBytes -= old.size; sharedViewCache.delete(key); }
+  entry.at = Date.now();
+  sharedViewCache.set(key, entry);
+  sharedViewCacheBytes += entry.size;
+  while (sharedViewCache.size > SHARED_VIEW_MAX_ENTRIES || sharedViewCacheBytes > SHARED_VIEW_MAX_BYTES) {
+    const oldest = sharedViewCache.keys().next();
+    if (oldest.done) break;
+    sharedViewCacheBytes -= sharedViewCache.get(oldest.value)?.size || 0;
+    sharedViewCache.delete(oldest.value);
+  }
+  if (sharedViewCacheBytes < 0) sharedViewCacheBytes = 0;
+}
 function mutationTouchesView(req, method) {
   if (method !== "POST") return true; // PUT/PATCH/DELETE are real writes
   const dest = String(req.get("Sec-Fetch-Dest") || "").toLowerCase();
@@ -8165,6 +8206,31 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       return res.status(hit.status).send(hit.payload);
     }
   }
+  // Shared guest tier (see sharedViewCache): only for a visitor with no cookies
+  // for this site and no credentials on the request.
+  let sharedKey = "";
+  let jarBefore = null;
+  if (viewCacheUsable && !viewRevalidateOnly && !req.get("Authorization") && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS) && !cookieHeader(sid, canonical)) {
+    sharedKey = sharedViewKey(req, canonical, viewCacheVariant);
+    jarBefore = new Set(sessionManager.peek(sid)?.cookies?.keys() || []);
+    const shared = sharedViewGet(sharedKey);
+    if (shared) {
+      const t0 = performance.now();
+      const body = shared.sid === sid ? shared.text : shared.text.split(shared.sid).join(sid);
+      let out = Buffer.from(body, "utf8");
+      const session = sessionManager.peek(sid);
+      if (session) for (const [k, c] of shared.cookies) if (!session.cookies.has(k)) session.cookies.set(k, { ...c });
+      res.setHeader("X-Veyra-Cache", "view-shared");
+      for (const [k, v] of Object.entries(shared.headers)) res.setHeader(k, typeof v === "string" && shared.sid !== sid ? v.split(shared.sid).join(sid) : v);
+      res.removeHeader("content-encoding");
+      res.setHeader("X-Veyra-Session-ID", sid);
+      res.vary("Accept-Encoding");
+      const compressed = await maybeCompressProxyPayload(req, out, shared.contentType || "text/html").catch(() => null);
+      if (compressed) { out = compressed.body; res.setHeader("content-encoding", compressed.encoding); }
+      res.setHeader("Server-Timing", `shared;dur=${(performance.now() - t0).toFixed(1)}`);
+      return res.status(shared.status).send(out);
+    }
+  }
   const headers = forwardProxyBrowserHeaders(req, canonical, sourceUrl, mode, {
     accept,
     
@@ -8346,6 +8412,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     payload = result.body;
   }
   timing.rewriteEnd = performance.now();
+  timing.plain = payload;
   if (mayTransform && method === "GET" && proxyCompressibleContentType(result.contentType || (mode === "view" ? "text/html" : ""))) {
     res.vary("Accept-Encoding");
     const compressed = await maybeCompressProxyPayload(req, payload, result.contentType || (mode === "view" ? "text/html" : "")).catch(() => null);
@@ -8400,6 +8467,16 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       if (v !== undefined && v !== null) stored[k] = v;
     }
     viewCachePut(viewCacheStoreKey, { status: result.status, payload, headers: stored, size: payload.length });
+    if (sharedKey && timing.plain && !res.getHeader("set-cookie") && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS)) {
+      const session = sessionManager.peek(sid);
+      const gained = new Map();
+      if (session?.cookies) for (const [k, c] of session.cookies) if (!jarBefore?.has(k)) gained.set(k, { ...c });
+      const text = timing.plain.toString("utf8");
+      if (gained.size <= 20 && text.includes(sid)) {
+        delete stored["content-encoding"];
+        sharedViewPut(sharedKey, { status: result.status, text, sid, headers: stored, cookies: gained, contentType: result.contentType, size: text.length });
+      }
+    }
   }
   res.status(result.status).send(payload);
   if (mode === "view" && !req.veyraPrivateTraffic && CFG.sessionCacheEnabled && !result.truncated && !result.tooLarge && /html|xhtml|^$/i.test(result.contentType || "")) {
