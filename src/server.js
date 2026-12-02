@@ -2925,6 +2925,10 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
     else start();
   })();
+  // Tell the app the DOM is parsed so it can drop its loading screen without
+  // waiting for the load event (all images, video and trackers).
+  (function(){var sent=false;function ready(){if(sent)return;sent=true;topPost({type:'veyra:dom-ready',sessionId:SESSION_ID})}
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ready,{once:true});else ready();})();
   function emit(source,url,extra){if(!url)return;topPost({type:'veyra:navigate',url,source,sessionId:SESSION_ID,...extra})}
   let netSeq=0;
   function hdrObj(h){const o={};try{if(!h)return o;if(typeof h.forEach==='function'&&!Array.isArray(h)){h.forEach((v,k)=>{o[k]=String(v).slice(0,2000)});return o}if(Array.isArray(h)){for(const [k,v] of h)o[String(k).toLowerCase()]=String(v).slice(0,2000);return o}for(const k of Object.keys(h))o[k.toLowerCase()]=String(h[k]).slice(0,2000)}catch{}return o}
