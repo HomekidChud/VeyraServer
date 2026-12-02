@@ -725,9 +725,32 @@ class BrowserEngine {
       session.screenshotAt = Date.now();
       return session.screenshot;
     } catch (e) {
-      session.error = e.message;
-      return null;
+      // Chat apps keep webfonts pending forever, which blocks Playwright's
+      // screenshot forever. Grab the compositor's own frame instead.
+      try {
+        const cdp = await this.pageCdp(session);
+        const shot = await this.withDeadline(
+          cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 80 }),
+          6000,
+          'Chromium capture'
+        );
+        session.screenshot = Buffer.from(shot.data, 'base64');
+        session.screenshotAt = Date.now();
+        session.error = '';
+        return session.screenshot;
+      } catch {
+        session.error = e.message;
+        return null;
+      }
     }
+  }
+
+  async pageCdp(session) {
+    if (session.cdp && session.cdpPage === session.page) return session.cdp;
+    const cdp = await session.page.context().newCDPSession(session.page);
+    session.cdp = cdp;
+    session.cdpPage = session.page;
+    return cdp;
   }
 
   async input(sid, action, { interactive = false } = {}) {
