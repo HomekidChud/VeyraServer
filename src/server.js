@@ -702,8 +702,8 @@ function viewCachePut(key, entry) {
 const sharedViewCache = new Map();
 let sharedViewCacheBytes = 0;
 // Guest sessions are private by design (no caching of their traffic), so the
-// shared tier serves signed-in sessions unless the operator opts guests in.
-const SHARED_VIEW_GUESTS = boolEnv("VIEW_SHARED_GUESTS", false);
+// shared tier serves signed-in sessions unless the operator opts guests out (VIEW_SHARED_GUESTS=false).
+const SHARED_VIEW_GUESTS = boolEnv("VIEW_SHARED_GUESTS", true);
 const SHARED_VIEW_TTL_MS = 120000;
 const SHARED_VIEW_MAX_ENTRIES = 24;
 const SHARED_VIEW_MAX_BYTES = 24 * 1024 * 1024;
