@@ -36,16 +36,21 @@ function sanitizeRequestWarmHeaders(headers = {}) {
   return out;
 }
 
+const chromiumExecutableCache = new Map();
+
 // Chromium can arrive as Playwright's own download, a distro/system build, or
 // a build installed by a different Playwright version (which puts the binary
 // in a differently numbered folder). Any of those can open a page, so accept
 // them all instead of failing on a revision mismatch.
 function resolveChromiumExecutable(playwright) {
   const explicit = String(process.env.BROWSER_EXECUTABLE_PATH || "").trim();
+  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright"), path.join(__dirname, "..", "..", "node_modules", ".local-browsers")].filter(Boolean);
+  const cacheKey = [explicit, ...roots].join("\0");
+  const cached = chromiumExecutableCache.get(cacheKey);
+  if (cached) return cached;
   const candidates = [explicit];
   try { candidates.push(playwright.chromium.executablePath()); } catch {}
   candidates.push("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome");
-  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright"), path.join(__dirname, "..", "..", "node_modules", ".local-browsers")].filter(Boolean);
   for (const root of roots) {
     try {
       for (const name of fs.readdirSync(root)) {
@@ -58,7 +63,12 @@ function resolveChromiumExecutable(playwright) {
     } catch {}
   }
   for (const candidate of candidates) {
-    try { if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate; } catch {}
+    try {
+      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        chromiumExecutableCache.set(cacheKey, candidate);
+        return candidate;
+      }
+    } catch {}
   }
   return "";
 }
@@ -76,6 +86,7 @@ class BrowserEngine {
     this.sessions = new Map();
     this.startPromise = null;
     this.creatingSessions = 0;
+    this.browserMajor = undefined;
     
     this.onCrash = null;        
     this.onStorageState = null; 
@@ -172,12 +183,14 @@ class BrowserEngine {
       });
       this.browser = browser;
       this.backend = 'remote-cdp';
+      this.browserMajor = undefined;
       const disconnected = browser;
       disconnected.on?.('disconnected', () => {
         if (this.browser !== disconnected) return;
         const lost = [...this.sessions.values()];
         this.browser = null;
         this.playwright = null;
+        this.browserMajor = undefined;
         this.sessions.clear();
         for (const session of lost) {
           session.status = 'ERROR';
@@ -204,6 +217,7 @@ class BrowserEngine {
       // "Target page, context or browser has been closed".
       this.browser = null;
       this.playwright = null;
+      this.browserMajor = undefined;
       this.sessions.clear();
     }
     if (this.browser) return this.browser;
@@ -272,6 +286,7 @@ class BrowserEngine {
           const lost = [...this.sessions.values()];
           this.browser = null;
           this.playwright = null;
+          this.browserMajor = undefined;
           this.sessions.clear();
           for (const session of lost) {
             session.status = 'ERROR';
@@ -390,12 +405,15 @@ class BrowserEngine {
       // redirect to sign-in walls. Present the real desktop Chrome identity
       // (version taken from the launched browser) so streamed pages behave like
       // a normal visitor.
-      let major = '';
-      try {
-        const version = (await browser.version()) || '';
-        major = /^(\d+)/.exec(version)?.[1] || '';
-        if (major) contextOptions.userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-      } catch {}
+      let major = this.browserMajor;
+      if (major === undefined) {
+        try {
+          const version = (await browser.version()) || '';
+          major = /^(\d+)/.exec(version)?.[1] || '';
+        } catch { major = ''; }
+        this.browserMajor = major;
+      }
+      if (major) contextOptions.userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
       contextOptions.locale = contextOptions.locale || 'en-US';
       // Client Hints travel on the request too; server-side bot rules compare
       // them with the UA, so advertise the same Chrome build there.
@@ -681,7 +699,7 @@ class BrowserEngine {
     await session.page.waitForLoadState('load', { timeout: options.fast ? 1800 : Math.min(4000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
     session.canonicalUrl = safeUrl(session.page.url()) || url;
     session.title = await this.withDeadline(session.page.title(), 4000, 'Reading the page title').catch(() => session.title || '');
-    const challenge = await this.withDeadline(this.detectVerification(session.page), 6000, 'Detecting a security check').catch(() => null);
+    const challenge = await this.withDeadline(this.detectVerification(session.page, session.title), 6000, 'Detecting a security check').catch(() => null);
     if (challenge) {
       session.status = 'VERIFICATION_REQUIRED';
       session.verification = challenge;
@@ -706,10 +724,10 @@ class BrowserEngine {
     return { html: String(html || ''), url: safeUrl(s.page.url()) || s.canonicalUrl, title: await s.page.title().catch(() => s.title || '') };
   }
 
-  async detectVerification(page) {
+  async detectVerification(page, knownTitle = null) {
     try {
       const url = page.url();
-      const title = await page.title().catch(() => '');
+      const title = knownTitle == null ? await page.title().catch(() => '') : String(knownTitle);
       const text = await page.locator('body').innerText({ timeout: 1500 }).catch(() => '');
       const signal = /captcha|verify you are human|security verification|attention required|just a moment|checking your browser|challenge|robot check failed|couldn['’]t confirm.{0,80}robot|session wasn['’]t started/i;
       if (signal.test(url) || signal.test(title) || signal.test(text.slice(0, 12000))) return { url, title: String(title).slice(0, 200) };

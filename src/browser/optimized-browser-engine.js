@@ -492,11 +492,9 @@ class OptimizedBrowserEngine {
       await session.page.waitForLoadState('load', { timeout: options.fast ? 1500 : Math.min(3000, this.cfg.browserPageTimeoutMs) }).catch(() => {});
 
       
-      await new Promise(r => setTimeout(r, options.fast ? 100 : 300));
-
       session.canonicalUrl = safeUrl(session.page.url()) || url;
       session.title = await session.page.title().catch(() => '');
-      const challenge = await this.detectVerification(session.page);
+      const challenge = await this.detectVerification(session.page, session.title);
       if (challenge) {
         session.status = 'VERIFICATION_REQUIRED';
         session.verification = challenge;
@@ -505,7 +503,7 @@ class OptimizedBrowserEngine {
       }
       if (response && response.status() >= 400 && !challenge) session.error = `HTTP ${response.status()}`;
       
-      await this.capture(session, true);
+      await this.capture(session);
       return this.public(session);
     } catch (e) {
       session.status = 'ERROR';
@@ -529,10 +527,10 @@ class OptimizedBrowserEngine {
     return { html: String(html || ''), url: safeUrl(s.page.url()) || s.canonicalUrl, title: await s.page.title().catch(() => s.title || '') };
   }
 
-  async detectVerification(page) {
+  async detectVerification(page, knownTitle = null) {
     try {
       const url = page.url();
-      const title = await page.title().catch(() => '');
+      const title = knownTitle == null ? await page.title().catch(() => '') : String(knownTitle);
       const text = await page.locator('body').innerText({ timeout: 1500 }).catch(() => '');
       const signal = /captcha|verify you are human|security verification|attention required|just a moment|checking your browser|challenge|robot check failed|couldn['’]t confirm.{0,80}robot|session wasn['’]t started/i;
       if (signal.test(url) || signal.test(title) || signal.test(text.slice(0, 12000))) return { url, title: String(title).slice(0, 200) };
@@ -543,7 +541,7 @@ class OptimizedBrowserEngine {
   async capture(session, force = false) {
     if (!force && session.screenshot && Date.now() - session.screenshotAt < 250) return session.screenshot;
     try {
-      session.screenshot = await session.page.screenshot({ type: 'png', timeout: 3000 });
+      session.screenshot = await session.page.screenshot({ type: 'jpeg', quality: 80, timeout: 3000 });
       session.screenshotAt = Date.now();
       return session.screenshot;
     } catch (e) {

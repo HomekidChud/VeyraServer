@@ -52,13 +52,16 @@ async function serveFrames(res, session, preset, checkLive, capture) {
     if (!res.write(buffer)) blockedAt ||= performance.now();
   };
   const drain = () => { blockedAt = 0; };
-  const writeFrame = data => {
-    if (typeof data !== 'string' || data.length > Math.ceil(MAX_FRAME_BYTES / 3) * 4) return;
-    const bytes = Buffer.from(data, 'base64');
-    if (!permit(bytes.length, !!blockedAt || res.writableNeedDrain)) return;
+  const writeFrameBytes = bytes => {
+    if (!Buffer.isBuffer(bytes) || !permit(bytes.length, !!blockedAt || res.writableNeedDrain)) return;
     sentFrame = true;
     lastWrite = performance.now();
     send(frameRecord(bytes));
+  };
+  const writeFrame = data => {
+    if (typeof data !== 'string' || data.length > Math.ceil(MAX_FRAME_BYTES / 3) * 4) return;
+    const bytes = Buffer.from(data, 'base64');
+    writeFrameBytes(bytes);
   };
   const frame = ({ data, sessionId }) => {
     void cdp.send('Page.screencastFrameAck', { sessionId }).catch(stop);
@@ -103,7 +106,7 @@ async function serveFrames(res, session, preset, checkLive, capture) {
         capturing = true;
         try {
           const image = await capture(session);
-          if (image && image.length && !done) writeFrame(Buffer.from(image).toString('base64'));
+          if (image && image.length && !done) writeFrameBytes(Buffer.isBuffer(image) ? image : Buffer.from(image));
         } catch {}
         finally { capturing = false; }
       }, 350);
