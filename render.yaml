@@ -2,10 +2,10 @@
 services:
   - type: web
     name: VeyraServer
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile.browser
+    dockerContext: .
     plan: pro
-    buildCommand: npm install && node scripts/install-wireproxy.js
-    startCommand: npm start
     healthCheckPath: /health
     envVars:
       # ---------- Veyra Access Gate (8.21.0) ----------
@@ -68,9 +68,9 @@ services:
         value: "20"
       # Chromium is an explicit opt-in; normal acquisition is direct HTTP/search-first.
       - key: BROWSER_ENABLED
-        value: "false"
+        value: "true"
       - key: VEYRA_CHROMIUM_ENABLED
-        value: "false"
+        value: "true"
       - key: YT_FAST_PROXY_ONLY
         value: "false"
       # YouTube's speculative asset graph can starve foreground mobile loads.

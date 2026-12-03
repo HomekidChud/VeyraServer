@@ -208,16 +208,18 @@ const CFG = Object.freeze({
   maxSrcsetCandidates: numberEnv("MAX_SRCSET_CANDIDATES", 100, 10, 500),
   browserMaxActiveFetches: Math.min(numberEnv("BROWSER_MAX_ACTIVE_FETCHES", P.browserMaxActiveFetches, 1, 64), P.browserMaxActiveFetches),
   browserPerHostConcurrency: numberEnv("BROWSER_PER_HOST_CONCURRENCY", 8, 1, 32),
-  // The free plan is intentionally proxy-only. Keep this server-side gate so
-  // a stale dashboard env var cannot turn on Chromium until the instance is
-  // moved to a larger plan.
-  // A machine that actually has a Chromium build (or a remote CDP backend)
-  // can complete interactive human checks, so it opts in by default. The free
-  // plan stays proxy-only, and an explicit env var always wins.
-  // A remote CDP backend costs this instance almost nothing, so it is allowed
-  // even on the free plan; a local Chromium build still needs a larger plan.
-  browserEnabled: (VEYRA_CONFIG.plan.key !== "free" || String(process.env.BROWSER_BACKEND_URL || "").trim().length > 0)
-    && boolEnv("VEYRA_CHROMIUM_ENABLED", boolEnv("BROWSER_ENABLED", chromiumInstalled())),
+  // Chromium remains opt-in, but an explicit opt-in is valid on a small plan
+  // when the deployed image actually contains Chromium. This is important for
+  // game/challenge hosts such as poxel.io: the browser-enabled container has a
+  // bounded one-session lane, while the ordinary proxy image still fails
+  // closed because chromiumInstalled() is false. Remote CDP is also allowed
+  // because its CPU/RAM live outside this server.
+  browserEnabled: (() => {
+    const installed = chromiumInstalled();
+    const requested = boolEnv("VEYRA_CHROMIUM_ENABLED", boolEnv("BROWSER_ENABLED", installed));
+    const remoteConfigured = String(process.env.BROWSER_BACKEND_URL || "").trim().length > 0;
+    return requested && (VEYRA_CONFIG.plan.key !== "free" || remoteConfigured || installed);
+  })(),
   browserHeadless: boolEnv("BROWSER_HEADLESS", true),
   maxBrowserSessions: REMOTE_BROWSER ? Math.min(numberEnv("MAX_BROWSER_SESSIONS", Math.max(4, P.browserSessions), 1, 64), 64) : Math.min(numberEnv("MAX_BROWSER_SESSIONS", P.browserSessions, 1, 16), P.browserSessions),
   maxBrowserPages: REMOTE_BROWSER ? Math.min(numberEnv("MAX_BROWSER_PAGES", Math.max(8, P.browserPages), 1, 64), 64) : Math.min(numberEnv("MAX_BROWSER_PAGES", P.browserPages, 1, 32), P.browserPages),
