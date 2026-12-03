@@ -328,7 +328,7 @@ class MongoStore {
     if (!userId || !Array.isArray(cookies)) return;
     const doc = { userId: String(userId), cookies: cookies.slice(0, 2000), updatedAt: new Date(), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) };
     this.stats.writes += 1;
-    void this.withDb(db => db.collection("account_cookies").updateOne({ userId: doc.userId }, { $set: doc }, { upsert: true }));
+    return this.withDb(db => db.collection("account_cookies").updateOne({ userId: doc.userId }, { $set: doc }, { upsert: true }));
   }
   async getUserSessionCookies(userId) {
     if (!userId) return null;

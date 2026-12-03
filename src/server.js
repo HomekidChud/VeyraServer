@@ -1481,9 +1481,16 @@ function cookiePathMatches(pathname, cookiePath) {
   const p = pathname || "/", c = cookiePath || "/";
   return p === c || p.startsWith(c.endsWith("/") ? c : `${c}/`);
 }
-function storeSetCookies(sessionId, url, response) {
-  if (!sessionId || typeof response?.headers?.getSetCookie !== "function") return;
-  const values = response.headers.getSetCookie();
+async function storeSetCookies(sessionId, url, response) {
+  if (!sessionId || !response?.headers) return;
+  let values = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : [];
+  // Some Node/undici Headers implementations do not expose getSetCookie().
+  // Preserve the common single-cookie response instead of silently dropping
+  // consent or login state on those runtimes.
+  if (!values?.length) {
+    const combined = response.headers.get("set-cookie");
+    if (combined) values = [combined];
+  }
   if (!values?.length) return;
   if (sessionManager.checkLimit(sessionId)) return;
   const session = sessionManager.peek(sessionId);
@@ -1517,7 +1524,7 @@ function storeSetCookies(sessionId, url, response) {
     session.cookies.delete(oldest);
   }
   sessionManager.trimCookies(session);
-  if (session.userId && mongoStore.enabled) void mongoStore.putUserSessionCookies(session.userId, sessionManager.exportPlaywrightCookies(sessionId));
+  if (session.userId && mongoStore.enabled) await mongoStore.putUserSessionCookies(session.userId, sessionManager.exportPlaywrightCookies(sessionId));
 }
 function cookieHeader(sessionId, url) {
   if (!sessionId) return "";
@@ -1740,7 +1747,7 @@ async function fetchBuffer(url, opts = {}) {
         } else {
           response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
         }
-        if (sessionId) storeSetCookies(sessionId, current, response);
+        if (sessionId) await storeSetCookies(sessionId, current, response);
         clearTimeout(timer);
         if (response.status === 304) {
           if (cached) return { ...cached.response, status: cached.response.status || 200, revalidated: true, redirectChain };
