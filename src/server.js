@@ -5567,7 +5567,8 @@ const FORCE_BROWSER_HOSTS = new Set([
   "roblox.com", "www.roblox.com", "web.roblox.com", "create.roblox.com",
   "browser.lol", "www.browser.lol",
   "now.gg", "www.now.gg",
-  "geforce.com", "play.geforce.com"
+  "geforce.com", "play.geforce.com",
+  "poxel.io", "www.poxel.io"
 ]);
 function hostNeedsRealBrowser(url) {
   try {

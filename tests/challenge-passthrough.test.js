@@ -21,11 +21,15 @@
  * before the generic anchor handler so the handoff wins the click.
  */
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const serverSource = fs.readFileSync(require.resolve("../src/server"), "utf8");
 
 for (const name of ["AI_API_KEY", "AI_API_BASE_URL", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY", "BING_SEARCH_API_KEY", "GOOGLE_SEARCH_API_KEY", "MONGODB_URI"]) delete process.env[name];
 process.env.VEYRA_CHROMIUM_ENABLED = "false";
 
 const { app, injectRuntime } = require("../src/server");
+
+assert.match(serverSource, /"poxel\.io", "www\.poxel\.io"/, "poxel.io must use the Browser Lane for its verification check");
 
 // A Cloudflare-style verification page: title match + 403 + challenge signals.
 function securityVerificationHtml() {
