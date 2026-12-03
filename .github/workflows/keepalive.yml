@@ -1,7 +1,9 @@
 name: Keep Veyra backends awake
 
 # Free instances spin down after inactivity. Ping every configured backend so a
-# healthy primary and its backups are warm before a browser needs them.
+# healthy primary and its backups stay warm before a browser needs them. This is
+# a best-effort guard; an always-on Render instance is still required for a
+# hard no-sleep guarantee.
 #
 # Optional repository variables:
 #   VEYRA_BACKENDS       comma-separated backend origins
@@ -10,7 +12,7 @@ name: Keep Veyra backends awake
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -29,10 +31,12 @@ jobs:
           for raw in "${urls[@]}"; do
             url="${raw%/}"
             [ -z "$url" ] && continue
-            code=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 120 "$url/health" || true)
+            code=$(curl --silent --show-error --fail-with-body --retry 3 --retry-delay 5 --retry-all-errors \
+              -H 'Cache-Control: no-cache' -A 'Veyra-Keepalive/1.0' \
+              -o /tmp/health.json -w "%{http_code}" --connect-timeout 15 --max-time 120 "$url/health" || true)
             api=$(node -e "try{const j=require('/tmp/health.json');process.stdout.write(j.api||'')}catch{}" 2>/dev/null || true)
             echo "$url -> HTTP $code${api:+ (api=$api)}"
-            if [ "$code" != "200" ]; then
+            if [ "$code" != "200" ] || [ "$api" != "veyra" ]; then
               echo "::warning::Veyra backend $url returned $code"
               failed=$((failed + 1))
             fi
