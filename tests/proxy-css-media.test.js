@@ -101,3 +101,32 @@ test("Fast Proxy rewrites complete HLS playlists but passes byte ranges through 
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("HLS 471 fallback retries the playlist without synthetic headers", async () => {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const target = origin + "/live/rejected.m3u8?token=keep%2Bexact";
+  const observed = [];
+  let calls = 0;
+  app.locals.veyraProxyFetchBuffer = (url, opts) => fetchBuffer(url, { ...opts, upstreamFetch: async (upstream, request) => {
+    calls++;
+    observed.push({ url: upstream, referer: request.headers.get("referer"), origin: request.headers.get("origin") });
+    if (calls === 1) return new Response(null, { status: 471 });
+    return new Response("#EXTM3U\n#EXT-X-ENDLIST\n", { headers: { "content-type": "application/vnd.apple.mpegurl" } });
+  } });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${makeResourceUrl(target, "https://publisher.example/watch", sid)}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-veyra-media-retry"), "hls-471-header-policy");
+    assert.match(await response.text(), /#EXTM3U/);
+    assert.equal(calls, 2);
+    assert.equal(observed[0].url, target);
+    assert.equal(observed[1].url, target);
+    assert.ok(observed[0].referer, "the first request keeps the page referrer");
+    assert.equal(observed[1].referer, null, "the retry removes the synthetic referrer");
+    assert.equal(observed[1].origin, null, "the retry removes the synthetic origin");
+  } finally {
+    delete app.locals.veyraProxyFetchBuffer;
+    await new Promise(resolve => server.close(resolve));
+  }
+});

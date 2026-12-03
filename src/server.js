@@ -1517,6 +1517,7 @@ function storeSetCookies(sessionId, url, response) {
     session.cookies.delete(oldest);
   }
   sessionManager.trimCookies(session);
+  if (session.userId && mongoStore.enabled) void mongoStore.putUserSessionCookies(session.userId, sessionManager.exportPlaywrightCookies(sessionId));
 }
 function cookieHeader(sessionId, url) {
   if (!sessionId) return "";
@@ -5969,7 +5970,7 @@ app.put('/api/admin/session-policy', requireAdmin, (req, res) => {
     res.json({ ok: true, policy: sessionPolicySummary(), appliedExisting: applied });
   } catch (e) { respondError(res, e.status || 400, e.message, e.code || 'SESSION_POLICY_INVALID'); }
 });
-app.post('/api/session', (req, res) => {
+app.post('/api/session', async (req, res) => {
   const user = authStore.userFromRequest(req);
   const sid = crypto.randomUUID().replaceAll("-", "");
   const isAdmin = !!(user && authStore.roleFor(user.email) === "admin");
@@ -5977,8 +5978,14 @@ app.post('/api/session', (req, res) => {
   const rec = sessionManager.create(sid, { timeLimitMs: limit });
   rec.userId = user?.id || null;
   rec.role = isAdmin ? "admin" : "user";
-  
+
   rec.incognito = req.body?.incognito === true;
+  if (rec.userId && !rec.incognito && mongoStore.enabled) {
+    try {
+      const cookies = await mongoStore.getUserSessionCookies(rec.userId);
+      if (cookies) sessionManager.importPlaywrightCookies(sid, cookies);
+    } catch {}
+  }
   res.status(201).json({ ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null });
 });
 // (Removed) /api/handoff/login, /api/handoff/return and
@@ -6018,6 +6025,7 @@ app.delete('/api/session/:sid/cookies', (req, res) => {
   const name = String(req.query.name || ""), domain = String(req.query.domain || "").replace(/^\./, "").toLowerCase();
   let n = 0;
   for (const [k, c] of [...rec.cookies]) if ((!name || c.name === name) && (!domain || c.domain.replace(/^\./, "") === domain)) { rec.cookies.delete(k); n += 1; }
+  if (rec.userId && mongoStore.enabled) void mongoStore.putUserSessionCookies(rec.userId, sessionManager.exportPlaywrightCookies(rec.id));
   res.json({ ok: true, deleted: n });
 });
 app.post('/api/session/:sid/prefs', (req, res) => {
@@ -8325,13 +8333,36 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const effectiveUserAgent = mobileYoutubeRequest ? "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" : (sessionManager.chromiumUaFor(sid, canonical) || requestUserAgent);
     const hasAuthorization = hasCredentialRequestHeaders(headers);
     const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : CFG.bodyTimeoutMs;
-    const result = await browserScheduler.request(null, () => {
+    let result = await browserScheduler.request(null, () => {
       if (record.abort.signal.aborted || sessionManager.checkLimit(sid)) throw Object.assign(new Error("Session deleted."), { code: "SESSION_EXPIRED" });
       return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : CFG.requestTimeoutMs, bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download });
     }, { priority: browserPriority + (mediaRequest ? 30 : 0), host: hostOf(canonical), signal: record.abort.signal });
-  
-  
-  
+  // Some HLS CDNs reject synthetic page headers with a non-standard 471 and
+  // an empty body. Retry only an un-ranged playlist once without referrer and
+  // origin; never alter the signed URL or relax segment/range handling.
+  let media471Fallback = false;
+  const hls471 = mediaRequest && result.status === 471 && !req.get("Range")
+    && (isHlsPlaylistType(result.contentType) || /\.m3u8(?:$|[?#])/i.test(canonical))
+    && !signedYoutubeMedia && (method === "GET" || method === "HEAD");
+  if (hls471) {
+    const retryHeaders = new Headers(headers);
+    retryHeaders.delete("referer");
+    retryHeaders.delete("origin");
+    const retryResult = await browserScheduler.request(null, () => fetchCached(canonical, {
+      method, headers: retryHeaders, body, referrer: "", preserveQuery, sessionId: sid, requestId: req.veyraRequestId,
+      userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries: 0, limitForContentType,
+      noCache: true, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : CFG.requestTimeoutMs, bodyTimeoutMs,
+      streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary,
+      passthroughEventStream: mode === "resource" && !download
+    }), { priority: browserPriority + 31, host: hostOf(canonical), signal: record.abort.signal });
+    if (retryResult.status >= 200 && retryResult.status < 300 && (retryResult.body?.length || retryResult.status === 204)) {
+      result = retryResult;
+      media471Fallback = true;
+    }
+  }
+
+
+
   timing.upstream = performance.now();
   const streamable = mode === "resource" || !/html|xhtml/i.test(String(result.contentType || ""));
   // Stream binary resources straight through — no full-resource buffering.
@@ -8484,6 +8515,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   res.setHeader("X-Veyra-Session-ID", sid);
   res.setHeader("X-Veyra-Content-Type", result.contentType || "application/octet-stream");
   res.setHeader("X-Veyra-Proxy-Mode", mode);
+  if (media471Fallback) res.setHeader("X-Veyra-Media-Retry", "hls-471-header-policy");
   if (fullPageEnhanced) res.setHeader("X-Veyra-Full-Page", "1");
   if (result.etag) res.setHeader("ETag", result.etag);
   if (result.lastModified) res.setHeader("Last-Modified", result.lastModified);

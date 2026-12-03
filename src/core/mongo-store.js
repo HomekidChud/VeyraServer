@@ -54,6 +54,8 @@ class MongoStore {
           this.db.collection("snapshots").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {}),
           this.db.collection("session_cookies").createIndex({ sid: 1 }, { unique: true }).catch(() => {}),
           this.db.collection("session_cookies").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {}),
+          this.db.collection("account_cookies").createIndex({ userId: 1 }, { unique: true }).catch(() => {}),
+          this.db.collection("account_cookies").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {}),
           this.db.collection("neural_feedback").createIndex({ id: 1 }, { unique: true }).catch(() => {}),
           this.db.collection("neural_feedback").createIndex({ status: 1, createdAt: 1 }).catch(() => {}),
           this.db.collection("neural_feedback").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {}),
@@ -321,6 +323,20 @@ class MongoStore {
     if (!sid) return;
     this.stats.writes += 1;
     return this.withDb(db => db.collection("session_cookies").deleteOne({ sid }));
+  }
+  async putUserSessionCookies(userId, cookies) {
+    if (!userId || !Array.isArray(cookies)) return;
+    const doc = { userId: String(userId), cookies: cookies.slice(0, 2000), updatedAt: new Date(), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) };
+    this.stats.writes += 1;
+    void this.withDb(db => db.collection("account_cookies").updateOne({ userId: doc.userId }, { $set: doc }, { upsert: true }));
+  }
+  async getUserSessionCookies(userId) {
+    if (!userId) return null;
+    this.stats.reads += 1;
+    const doc = await this.withDb(db => db.collection("account_cookies").findOne({ userId: String(userId) }, { projection: { _id: 0 } }));
+    if (!doc?.cookies || (doc.expiresAt && Date.parse(doc.expiresAt) <= Date.now())) return null;
+    this.stats.hits += 1;
+    return doc.cookies;
   }
   async deleteSessionSnapshots(sid) {
     if (!sid) return;
