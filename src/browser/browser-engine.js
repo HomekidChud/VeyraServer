@@ -87,6 +87,12 @@ class BrowserEngine {
     this.startPromise = null;
     this.creatingSessions = 0;
     this.browserMajor = undefined;
+    this.metrics = {
+      created: 0, heartbeats: 0, leaseRenewals: 0, stopped: 0,
+      stoppedExplicit: 0, stoppedLeaseExpired: 0, stoppedProxyExpired: 0,
+      stoppedCapacity: 0, stoppedPressure: 0, stoppedSleep: 0, stoppedSessionExpired: 0,
+      stoppedShutdown: 0, browserDisconnects: 0, pageCrashes: 0
+    };
     
     this.onCrash = null;        
     this.onStorageState = null; 
@@ -333,6 +339,18 @@ class BrowserEngine {
     return s;
   }
 
+  renewLease(sid, reason = 'heartbeat') {
+    const s = this.get(sid);
+    const nowMs = Date.now();
+    const leaseMs = Math.max(30000, Number(this.cfg.browserLeaseMs) || 90000);
+    s.leaseLastSeen = nowMs;
+    s.leaseExpiresAt = nowMs + leaseMs;
+    s.leaseReason = String(reason || 'activity').slice(0, 40);
+    this.metrics.heartbeats += reason === 'heartbeat' ? 1 : 0;
+    this.metrics.leaseRenewals += 1;
+    return s;
+  }
+
   getByTabId(tabId) {
     const needle = String(tabId || '');
     if (!needle) return null;
@@ -494,6 +512,10 @@ class BrowserEngine {
         page,
         createdAt: Date.now(),
         lastUsed: Date.now(),
+        leaseLastSeen: Date.now(),
+        leaseExpiresAt: Date.now() + Math.max(30000, Number(this.cfg.browserLeaseMs) || 90000),
+        leaseReason: 'create',
+        stopReason: '',
         canonicalUrl: url,
         title: '',
         status: 'LOADING',
@@ -511,6 +533,7 @@ class BrowserEngine {
         screenshotAt: 0
       };
       this.sessions.set(sid, session);
+      this.metrics.created += 1;
       this.attachPage(session, page);
       const finishNavigation = async () => {
         try {
@@ -544,6 +567,7 @@ class BrowserEngine {
     page.on('console', msg => this.pushConsole(session, msg.type(), msg.text()));
     page.on('pageerror', err => this.pushConsole(session, 'error', err?.message || String(err)));
     page.on?.('crash', () => {
+      this.metrics.pageCrashes += 1;
       session.status = 'ERROR';
       session.error = 'Chromium page crashed.';
       session.screenshot = null;
@@ -857,11 +881,15 @@ class BrowserEngine {
     return this.public(s);
   }
 
-  async stop(sid) {
+  async stop(sid, reason = 'explicit') {
     const s = this.get(sid);
     
     await this.#exportSessionState(s);
     s.status = 'CLOSED';
+    s.stopReason = String(reason || 'explicit').slice(0, 40);
+    this.metrics.stopped += 1;
+    const metricKey = `stopped${s.stopReason[0]?.toUpperCase() || ''}${s.stopReason.slice(1)}`;
+    if (Object.hasOwn(this.metrics, metricKey)) this.metrics[metricKey] += 1;
     clearTimeout(s.browserPoll);
     await s.context.close().catch(() => {});
     this.sessions.delete(String(sid));
@@ -887,15 +915,15 @@ class BrowserEngine {
   
   async stopForProxySession(proxySid) {
     let n = 0;
-    for (const [sid, s] of this.sessions) if (proxySid && s.proxySessionId === proxySid) { await this.stop(sid).catch(() => {}); n += 1; }
+    for (const [sid, s] of this.sessions) if (proxySid && s.proxySessionId === proxySid) { await this.stop(sid, 'proxyExpired').catch(() => {}); n += 1; }
     return n;
   }
 
   
-  async shedIdle(minIdleMs = 30000) {
+  async shedIdle(minIdleMs = 30000, reason = 'pressure') {
     let n = 0;
     const cutoff = Date.now() - minIdleMs;
-    for (const [sid, s] of this.sessions) if (!s.navigationActive && s.lastUsed < cutoff) { await this.stop(sid).catch(() => {}); n += 1; }
+    for (const [sid, s] of this.sessions) if (!s.navigationActive && s.lastUsed < cutoff && s.leaseExpiresAt <= Date.now()) { await this.stop(sid, reason).catch(() => {}); n += 1; }
     return n;
   }
 
@@ -908,18 +936,21 @@ class BrowserEngine {
       this.browser = null; this.playwright = null;
       this.log('info', 'BROWSER', 'Chromium stopped after staying idle (BROWSER_WARM_IDLE_MS).');
     }
-    const idleCutoff = nowMs - this.cfg.browserIdleTimeoutMs;
     const ttlCutoff = nowMs - this.cfg.browserSessionTtlMs;
     const stuckCutoff = nowMs - Math.max(45000, this.cfg.browserNavigationTimeoutMs * 3);
     for (const [sid, s] of this.sessions) {
       // A wedged page can keep navigationActive=true forever; without this the
       // stuck tab blocks every later handoff on a single-session instance.
-      if (s.navigationActive && (s.navigationStartedAt || s.lastUsed) < stuckCutoff) {
+      if (s.navigationActive && (s.navigationStartedAt || s.lastUsed) < stuckCutoff && s.leaseExpiresAt <= nowMs) {
         this.log('warn', 'BROWSER', `Reaping ${sid}: navigation stuck for ${Math.round((nowMs - (s.navigationStartedAt || s.lastUsed)) / 1000)}s.`);
-        await this.stop(sid).catch(() => {});
+        await this.stop(sid, 'leaseExpired').catch(() => {});
         continue;
       }
-      if (!s.navigationActive && (s.lastUsed < idleCutoff || s.createdAt < ttlCutoff)) await this.stop(sid).catch(() => {});
+      if (!s.navigationActive && s.createdAt < ttlCutoff) {
+        await this.stop(sid, 'sessionExpired').catch(() => {});
+        continue;
+      }
+      if (!s.navigationActive && s.leaseExpiresAt <= nowMs) await this.stop(sid, 'leaseExpired').catch(() => {});
     }
   }
 
@@ -966,7 +997,10 @@ class BrowserEngine {
       downloads: s.downloads.slice(0, 50),
       vpnProfileId: s.vpnProfileId || null,
       capacity: this.capacity(),
-      proxySessionId: s.proxySessionId || null
+      proxySessionId: s.proxySessionId || null,
+      leaseLastSeen: new Date(s.leaseLastSeen || s.lastUsed).toISOString(),
+      leaseExpiresAt: new Date(s.leaseExpiresAt || s.lastUsed).toISOString(),
+      stopReason: s.stopReason || null
     };
   }
 
@@ -980,7 +1014,10 @@ class BrowserEngine {
       sessionList: [...this.sessions.values()].map(s => ({
         id: s.id, tabId: s.tabId, proxySessionId: s.proxySessionId ? `${s.proxySessionId.slice(0, 6)}…` : null, url: safeUrl(s.page?.url()) || s.canonicalUrl,
         status: s.status, navigationActive: !!s.navigationActive, lastUsed: s.lastUsed
-      }))
+        , leaseLastSeen: s.leaseLastSeen, leaseExpiresAt: s.leaseExpiresAt, stopReason: s.stopReason || null
+      })),
+      metrics: { ...this.metrics },
+      leaseMs: Math.max(30000, Number(this.cfg.browserLeaseMs) || 90000)
     };
   }
 }

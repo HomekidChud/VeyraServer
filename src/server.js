@@ -397,6 +397,7 @@ const CFG = Object.freeze({
   sessionMaxCookieBytes: numberEnv("SESSION_MAX_COOKIE_BYTES", 128 * 1024, 4 * 1024, 4 * 1024 * 1024),
   serverIdleSleepMs: numberEnv("SERVER_IDLE_SLEEP_MS", 10 * 60 * 1000, 0, 24 * 60 * 60 * 1000),
   browserWarmIdleMs: numberEnv("BROWSER_WARM_IDLE_MS", 15 * 60 * 1000, 0, 24 * 60 * 60 * 1000),
+  browserLeaseMs: numberEnv("BROWSER_LEASE_MS", 10 * 60 * 1000, 30 * 1000, 24 * 60 * 60 * 1000),
   devConfigApi: boolEnv("VEYRA_DEV_CONFIG_API", VEYRA_CONFIG.envName === "development"),
   adminToken: process.env.VEYRA_ADMIN_TOKEN || "",
   gateEnabled: boolEnv("GATE_ENABLED", /^(production|prod)$/i.test(String(process.env.VEYRA_ENV || process.env.NODE_ENV || "").trim())),
@@ -894,6 +895,35 @@ const browserEngineTimer = IS_THREAD_WORKER ? null : setInterval(() => {
   }
 }, 30000);
 browserEngineTimer?.unref?.();
+// Small, bounded history for the admin graph. Values are aggregates only: no
+// URLs, cookies, tokens, request bodies, or user identifiers are retained.
+const metricsHistory = [];
+let metricsLast = { requests: 0, errors: 0, at: Date.now() };
+function metricsSample() {
+  const mem = process.memoryUsage();
+  const browser = browserEngine.status();
+  const requests = requestLog.length ? requestLog[requestLog.length - 1].id || requestLog.length : 0;
+  const errors = serverLogs.reduce((n, x) => n + (x.level === 'error' ? 1 : 0), 0);
+  const at = Date.now();
+  const seconds = Math.max(1, (at - metricsLast.at) / 1000);
+  const row = {
+    at: new Date(at).toISOString(), uptimeSec: Math.round(process.uptime()),
+    rssMb: Math.round(mem.rss / 1048576), heapUsedMb: Math.round(mem.heapUsed / 1048576), heapTotalMb: Math.round(mem.heapTotal / 1048576), externalMb: Math.round(mem.external / 1048576),
+    proxySessions: sessionManager.sessions.size, browserSessions: browser.sessions, browserCreating: browser.creating,
+    browserMaxSessions: browser.maxSessions, browserPages: browser.pages, browserMaxPages: browser.maxPages,
+    browserLeaseMs: browser.leaseMs, browserLeaseExpiring: browser.sessionList.filter(x => x.leaseExpiresAt && x.leaseExpiresAt - at < browser.leaseMs * 0.25).length,
+    requestsPerSec: Math.max(0, Math.round(((requests - metricsLast.requests) / seconds) * 10) / 10), errorsPerSec: Math.max(0, Math.round(((errors - metricsLast.errors) / seconds) * 10) / 10),
+    activeCrawls: activeCrawlCount(), queueDepth: crawlQueue.length, vpnConnections: vpnManager.status().connections || 0,
+    runtimePressure: !!runtimeGuard.pressure, runtimeCritical: !!runtimeGuard.critical,
+    browserMetrics: { ...browser.metrics }
+  };
+  metricsLast = { requests, errors, at };
+  metricsHistory.push(row);
+  while (metricsHistory.length > 720) metricsHistory.shift();
+  return row;
+}
+const metricsTimer = IS_THREAD_WORKER ? null : setInterval(metricsSample, 10000);
+metricsTimer?.unref?.();
 const runtimeMemoryLimitBytes = MEMORY_LIMIT_MB ? MEMORY_LIMIT_MB * 1024 * 1024 : 0;
 const memoryGuardTimer = IS_THREAD_WORKER ? null : setInterval(() => {
   try {
@@ -5937,7 +5967,7 @@ function sessionInfo(sid, rec) {
     idleExpiresInMs: Math.max(0, sessionManager.idleTtlMs - (Date.now() - rec.lastUsed)), cookies: rec.cookies.size, requests: rec.requests,
     serverTime: new Date().toISOString(), guest: !rec.userId, incognito: !!rec.incognito, vpn: vpnManager.sessionInfo?.(sid) || null };
 }
-app.get('/api/sessions', requireAdmin, (req, res) => res.json({ ok: true, ...sessionManager.report(), vpnConnections: vpnManager.status().connections, browser: { sessions: browserEngine.sessions.size, running: !!browserEngine.browser }, failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null }));
+app.get('/api/sessions', requireAdmin, (req, res) => res.json({ ok: true, ...sessionManager.report(), vpnConnections: vpnManager.status().connections, browser: browserEngine.status(), failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null }));
 function sessionPolicySummary() {
   return {
     ...runtimeSessionPolicy,
@@ -6016,7 +6046,10 @@ app.post('/api/session/:sid/heartbeat', (req, res) => {
   const sid = String(req.params.sid);
   if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired due to inactivity or its time limit.", "SESSION_EXPIRED");
   let rec; try { rec = sessionManager.touch(sid); } catch (e) { return respondError(res, e.status || 400, e.message, e.code || "SESSION_ERROR"); }
-  res.json({ ok: true, ...sessionInfo(sid, rec) });
+  for (const browserSid of rec.browserSessions || []) {
+    try { browserEngine.renewLease(browserSid, 'heartbeat'); } catch {}
+  }
+  res.json({ ok: true, ...sessionInfo(sid, rec), browserLeaseRenewed: (rec.browserSessions || []).length });
 });
 
 app.get('/api/session/:sid/cookies', (req, res) => {
@@ -6703,7 +6736,10 @@ async function browserVpnProfileForSession(sid) {
 function browserSessionOrThrow(browserSid) {
   const s = browserEngine.sessions.get(String(browserSid || ""));
   if (!s) throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
-  if (s.proxySessionId) requireLiveProxySession(s.proxySessionId);
+  if (s.proxySessionId) {
+    requireLiveProxySession(s.proxySessionId);
+    browserEngine.renewLease(s.id, 'api');
+  }
   return s;
 }
 
@@ -6800,6 +6836,13 @@ app.get('/api/browser/session/:sid', async (req, res) => {
   }
   catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_SESSION_NOT_FOUND"); }
 });
+app.post('/api/browser/session/:sid/heartbeat', async (req, res) => {
+  try {
+    const s = browserSessionOrThrow(req.params.sid);
+    const renewed = browserEngine.renewLease(s.id, 'heartbeat');
+    res.json({ ok: true, sessionId: s.id, leaseLastSeen: new Date(renewed.leaseLastSeen).toISOString(), leaseExpiresAt: new Date(renewed.leaseExpiresAt).toISOString() });
+  } catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_HEARTBEAT_ERROR"); }
+});
 app.post('/api/browser/session/:sid/navigate', async (req, res) => {
   try {
     const s = browserSessionOrThrow(req.params.sid);
@@ -6874,6 +6917,7 @@ app.get('/api/browser/session/:sid/frames', async (req, res) => {
     if (!session.proxySessionId || req.get('x-veyra-proxy-session') !== session.proxySessionId) {
       throw Object.assign(new Error('Browser session not found.'), { code: 'BROWSER_SESSION_NOT_FOUND', status: 404 });
     }
+    browserEngine.renewLease(session.id, 'stream');
     return session;
   };
   try {
@@ -9185,6 +9229,13 @@ app.get("/api/debug/jobs", requireAdmin, (req, res) => {
 app.get("/api/debug/requests", requireAdmin, (req, res) => {
   const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 120));
   res.json({ ok: true, requests: requestLog.slice(-limit).reverse() });
+});
+app.get("/api/debug/metrics-history", requireAdmin, (req, res) => {
+  const requested = Math.min(720, Math.max(1, Number(req.query.limit) || 180));
+  const since = Number(req.query.since);
+  const rows = metricsHistory.filter(x => !Number.isFinite(since) || Date.parse(x.at) >= since).slice(-requested);
+  const recentErrors = serverLogs.filter(x => x.level === 'error').slice(-40).map(x => ({ at: x.time, source: x.source, message: String(x.message || '').slice(0, 240) }));
+  res.json({ ok: true, intervalMs: 10000, samples: rows, current: rows.at(-1) || metricsSample(), issues: { pressure: !!runtimeGuard.pressure, critical: !!runtimeGuard.critical, recentErrors } });
 });
 app.get("/api/debug/logs", requireAdmin, (req, res) => {
   const level = String(req.query.level || "").toLowerCase();
