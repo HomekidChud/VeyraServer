@@ -3043,7 +3043,13 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   let netSeq=0;
   function hdrObj(h){const o={};try{if(!h)return o;if(typeof h.forEach==='function'&&!Array.isArray(h)){h.forEach((v,k)=>{o[k]=String(v).slice(0,2000)});return o}if(Array.isArray(h)){for(const [k,v] of h)o[String(k).toLowerCase()]=String(v).slice(0,2000);return o}for(const k of Object.keys(h))o[k.toLowerCase()]=String(h[k]).slice(0,2000)}catch{}return o}
   function xhrHeaders(x){const o={};try{for(const line of String(x.getAllResponseHeaders()||'').split(/\\r?\\n/)){const i=line.indexOf(':');if(i>0)o[line.slice(0,i).trim().toLowerCase()]=line.slice(i+1).trim().slice(0,2000)}}catch{}return o}
+  // A blocked *asset* (the site's bot protection answering a proxied file with
+  // its block page) leaves the page silently half-loaded. Report it once per
+  // page so the app can explain the refusal instead of showing a dead spinner.
+  var blockedResourceSeen={};
+  function reportBlockedResource(headers){try{var flag=String((headers&&headers['x-veyra-challenge'])||'');if(flag!=='resource-blocked')return;if(blockedResourceSeen[CANONICAL])return;blockedResourceSeen[CANONICAL]=1;topPost({type:'veyra:challenge-page',url:CANONICAL,kind:'blocked',resource:true,sessionId:SESSION_ID})}catch(e){}}
   function net(method,url,status,ms,ok,resp,extra){const id=SESSION_ID.slice(0,6)+'-'+(++netSeq);let responseHeaders={},size=0,mime='';try{if(resp&&typeof resp.getAllResponseHeaders==='function'){responseHeaders=xhrHeaders(resp);try{size=resp.responseType===''||resp.responseType==='text'?String(resp.responseText||'').length:(resp.response&&resp.response.byteLength)||0}catch{}}else if(resp&&resp.headers){responseHeaders=hdrObj(resp.headers)}mime=responseHeaders['x-veyra-content-type']||responseHeaders['content-type']||'';if(!size)size=Number(responseHeaders['content-length']||0)||0;const b=window.__veyraDevtools;if(b&&b.captureBodies&&resp&&resp.headers&&typeof resp.clone==='function')b.recordBody(id,resp);if(b&&b.captureBodies&&resp&&typeof resp.getAllResponseHeaders==='function'){try{const t=resp.responseType===''||resp.responseType==='text'?String(resp.responseText||''):null;if(t!=null)b.recordBody(id,{headers:{get:k=>responseHeaders[String(k).toLowerCase()]||''},clone:()=>({text:()=>Promise.resolve(t)})})}catch{}}}catch{}
+    reportBlockedResource(responseHeaders);
     topPost({type:'veyra:browser-network',id,sessionId:SESSION_ID,pageUrl:virtualUrl,method:String(method||'GET').toUpperCase(),url:String(url||''),status:status||0,duration:Math.round(ms||0),ok:!!ok,startedAt:Date.now()-Math.round(ms||0),mime,size,responseHeaders,blocked:responseHeaders['x-veyra-blocked']||'',...(extra||{})})}
   function canonicalizeMaybeProxy(href){try{const raw=unwrap(href);if(!raw)return null;const u=toVirtual(raw);if(!/^https?:$/.test(u.protocol))return null;return u.href}catch{return null}}
   const HP=(typeof History!=='undefined'&&History.prototype)||null;
@@ -8509,6 +8515,16 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       return res.status(200).type("html").send(challengeFallbackHtml(canonical, challenge, sid, requestOrigin(req)));
     }
     res.setHeader("X-Veyra-Challenge", String(challenge.type || "security-verification"));
+  }
+  // A site's bot protection can also answer a proxied *asset* with its block
+  // page instead of the file (poxel.io's Unity payload is the canonical case:
+  // the page paints, the game data 403s, and the page silently stalls at
+  // "93%"). Nothing here can fetch that file — the refusal is made on this
+  // network address — so flag it and let the frame tell the app to explain it.
+  if (mode === "resource" && !download && (result.status === 403 || result.status === 503) &&
+      /html/i.test(result.contentType || "")) {
+    res.setHeader("X-Veyra-Challenge", "resource-blocked");
+    res.setHeader("X-Veyra-Canonical-URL", canonical);
   }
   if (mode === "view" && mayTransform && /html/i.test(result.contentType) && googleProxySearchQuery(canonical) &&
       googleProxySearchQuery(result.finalUrl || canonical) &&
