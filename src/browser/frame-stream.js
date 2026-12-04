@@ -35,6 +35,18 @@ function framePacer(preset, clock = () => performance.now()) {
   };
 }
 
+// CDP setup on a CPU-starved lane can hang without ever rejecting. Bound it so
+// a stalled attach cannot hold the per-session frame lease forever.
+function withSetupDeadline(promise, ms, label) {
+  let timer;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out.`), { code: 'FRAME_STREAM_SETUP_TIMEOUT' })), Math.max(250, Number(ms) || 6000));
+    // Keep the guard referenced: an unref'd timer can let the process (or a
+    // test runner) treat a pending CDP attach as idle and exit early.
+  });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+
 async function serveFrames(res, session, preset, checkLive, capture, onFirstFrame = null) {
   if (session.frameLease) throw Object.assign(new Error('A frame stream is already attached.'), { status: 409, code: 'FRAME_STREAM_BUSY' });
   const lease = {};
@@ -80,13 +92,17 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
   res.once('close', stop);
   res.on('drain', drain);
   try {
-    cdp = await page.context().newCDPSession(page);
+    cdp = await withSetupDeadline(page.context().newCDPSession(page), 6000, 'Attaching the Chromium stream');
     if (done || res.destroyed) return;
     checkLive();
     cdp.on('Page.screencastFrame', frame);
     page.once('close', stop);
     started = true;
-    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: preset.quality, maxWidth: preset.width, maxHeight: preset.height, everyNthFrame: Math.max(1, Math.ceil(60 / preset.fps)) });
+    await withSetupDeadline(
+      cdp.send('Page.startScreencast', { format: 'jpeg', quality: preset.quality, maxWidth: preset.width, maxHeight: preset.height, everyNthFrame: Math.max(1, Math.ceil(60 / preset.fps)) }),
+      6000,
+      'Starting the Chromium screencast'
+    );
     if (done || res.destroyed) return;
     checkLive();
     res.set({
@@ -150,4 +166,4 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
   }
 }
 
-module.exports = { MEDIA_TYPE, MAX_FRAME_BYTES, framePreset, frameRecord, framePacer, serveFrames };
+module.exports = { MEDIA_TYPE, MAX_FRAME_BYTES, framePreset, frameRecord, framePacer, serveFrames, withSetupDeadline };
