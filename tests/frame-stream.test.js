@@ -46,6 +46,15 @@ test('512 MB config defaults disable warm Chromium and honor explicit overrides'
   }
 });
 
+test('browser session summaries expose navigation readiness for safe cookie handoff', () => {
+  const browser = new BrowserEngine({}, async () => {});
+  const summary = browser.summary({ id: 'handoff', page: null, canonicalUrl: 'https://chatgpt.com/', title: 'ChatGPT', status: 'NORMAL', navigationActive: true });
+  assert.equal(summary.status, 'NORMAL');
+  assert.equal(summary.navigationActive, true);
+  const ready = browser.summary({ id: 'handoff', page: null, canonicalUrl: 'https://chatgpt.com/', title: 'ChatGPT', status: 'NORMAL', navigationActive: false });
+  assert.equal(ready.navigationActive, false);
+});
+
 test('stream accepts the first frame during CDP startup and releases a per-session lease', async () => {
   const bytes = Buffer.from([255, 216, 255, 217]);
   const cdp = new EventEmitter();
