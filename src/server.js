@@ -6922,7 +6922,18 @@ app.get('/api/browser/session/:sid/frames', async (req, res) => {
   };
   try {
     if (!CFG.browserEnabled) return respondError(res, 503, 'Chromium streaming is disabled.', 'BROWSER_ENGINE_UNAVAILABLE');
-    await serveFrames(res, checkLive(), framePreset(req.query.quality), checkLive, session => browserEngine.capture(session, false));
+    await serveFrames(
+      res,
+      checkLive(),
+      framePreset(req.query.quality),
+      checkLive,
+      session => browserEngine.capture(session, false),
+      firstFrameMs => {
+        browserEngine.metrics.frameStreams += 1;
+        browserEngine.metrics.frameFirstTotalMs += firstFrameMs;
+        browserEngine.metrics.lastFrameFirstMs = firstFrameMs;
+      }
+    );
   } catch (e) {
     if (!res.headersSent && !res.destroyed) respondError(res, e.status || 503, 'Chromium frame stream unavailable.', e.code || 'FRAME_STREAM_UNAVAILABLE');
   }
@@ -8922,7 +8933,7 @@ const STATUS_VAR_DEFS = [
   { group: "Browser engine", key: "browserPageTimeoutMs", label: "Browser page timeout (ms)", kind: "number", names: ["BROWSER_PAGE_TIMEOUT_MS"], fallback: 30000, min: 5000, max: 120000 },
   { group: "Browser engine", key: "browserEvictIdleOnCapacity", label: "Evict idle browser session on capacity", kind: "bool", names: ["BROWSER_EVICT_IDLE_ON_CAPACITY"], fallback: true },
   { group: "Browser engine", key: "browserEvictMinIdleMs", label: "Minimum idle before eviction (ms)", kind: "number", names: ["BROWSER_EVICT_MIN_IDLE_MS"], fallback: 60000, min: 10000, max: 86400000 },
-  { group: "Browser engine", key: "browserKeepWarm", label: "Keep Chromium warm", kind: "bool", names: ["BROWSER_KEEP_WARM"], fallback: false },
+  { group: "Browser engine", key: "browserKeepWarm", label: "Keep Chromium warm", kind: "bool", names: ["BROWSER_KEEP_WARM"], fallback: true },
   { group: "Browser engine", key: "playwrightBrowsersPath", label: "Playwright browsers path", kind: "string", names: ["PLAYWRIGHT_BROWSERS_PATH"], fallback: "0" },
   { group: "Security / DNS", key: "dnsCacheTtlMs", label: "DNS public-result cache TTL (ms)", kind: "number", names: ["DNS_CACHE_TTL_MS"], fallback: 5000, min: 0, max: 60000 },
   { group: "Crawl limits", key: "maxActiveJobs", label: "Max active jobs", kind: "number", names: ["MAX_ACTIVE_JOBS"], fallback: 3, min: 1, max: 20 },
@@ -9002,7 +9013,7 @@ const STATUS_VAR_DEFS = [
   { group: "Browser engine", key: "browserSessionTtlMs", label: "Browser session TTL (ms)", kind: "number", names: ["BROWSER_SESSION_TTL_MS"], fallback: 1800000, min: 60000, max: 86400000 },
   { group: "Browser engine", key: "browserNavigationTimeoutMs", label: "Browser navigation timeout (ms)", kind: "number", names: ["BROWSER_NAVIGATION_TIMEOUT_MS"], fallback: 30000, min: 5000, max: 120000 },
   { group: "Browser engine", key: "browserPageTimeoutMs", label: "Browser page timeout (ms)", kind: "number", names: ["BROWSER_PAGE_TIMEOUT_MS"], fallback: 30000, min: 5000, max: 120000 },
-  { group: "Browser engine", key: "browserKeepWarm", label: "Keep Chromium warm", kind: "bool", names: ["BROWSER_KEEP_WARM"], fallback: false },
+  { group: "Browser engine", key: "browserKeepWarm", label: "Keep Chromium warm", kind: "bool", names: ["BROWSER_KEEP_WARM"], fallback: true },
   { group: "Browser engine", key: "playwrightBrowsersPath", label: "Playwright browsers path", kind: "string", names: ["PLAYWRIGHT_BROWSERS_PATH"], fallback: "0" },
   { group: "Plan / config", key: "veyraPlan", label: "Render plan (VEYRA_PLAN)", kind: "string", names: ["VEYRA_PLAN"], fallback: "auto", note: "free, starter, standard, pro, pro_plus, pro_max, pro_ultra or a new slug like 2c-8g. Overrides veyra.config.json." },
   { group: "Plan / config", key: "renderPlan", label: "Render plan (alias)", kind: "string", names: ["RENDER_PLAN"], fallback: "" },

@@ -35,7 +35,7 @@ function framePacer(preset, clock = () => performance.now()) {
   };
 }
 
-async function serveFrames(res, session, preset, checkLive, capture) {
+async function serveFrames(res, session, preset, checkLive, capture, onFirstFrame = null) {
   if (session.frameLease) throw Object.assign(new Error('A frame stream is already attached.'), { status: 409, code: 'FRAME_STREAM_BUSY' });
   const lease = {};
   session.frameLease = lease;
@@ -43,6 +43,7 @@ async function serveFrames(res, session, preset, checkLive, capture) {
   try { res.socket?.setNoDelay?.(true); } catch {}
   let cdp, pulse, fallback, started = false, subscribed = false, done = false, sentFrame = false, blockedAt = 0, first;
   let lastNative = 0, lastWrite = 0, capturing = false;
+  const streamStartedAt = performance.now();
   let finish;
   const finished = new Promise(resolve => { finish = resolve; });
   const stop = () => { done = true; lease.active = false; finish(); };
@@ -56,6 +57,11 @@ async function serveFrames(res, session, preset, checkLive, capture) {
     if (!Buffer.isBuffer(bytes) || !permit(bytes.length, !!blockedAt || res.writableNeedDrain)) return;
     sentFrame = true;
     lastWrite = performance.now();
+    if (!session.frameFirstFrameMs) {
+      session.frameFirstFrameMs = Math.round(lastWrite - streamStartedAt);
+      session.frameFirstFrameAt = Date.now();
+      try { onFirstFrame?.(session.frameFirstFrameMs, session); } catch {}
+    }
     send(frameRecord(bytes));
   };
   const writeFrame = data => {

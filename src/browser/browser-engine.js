@@ -91,7 +91,10 @@ class BrowserEngine {
       created: 0, heartbeats: 0, leaseRenewals: 0, stopped: 0,
       stoppedExplicit: 0, stoppedLeaseExpired: 0, stoppedProxyExpired: 0,
       stoppedCapacity: 0, stoppedPressure: 0, stoppedSleep: 0, stoppedSessionExpired: 0,
-      stoppedShutdown: 0, browserDisconnects: 0, pageCrashes: 0
+      stoppedShutdown: 0, browserDisconnects: 0, pageCrashes: 0,
+      browserStarts: 0, browserStartTotalMs: 0, lastBrowserStartMs: 0,
+      navigations: 0, navigationTotalMs: 0, lastNavigationMs: 0, navigationErrors: 0,
+      frameStreams: 0, frameFirstTotalMs: 0, lastFrameFirstMs: 0
     };
     
     this.onCrash = null;        
@@ -228,6 +231,7 @@ class BrowserEngine {
     }
     if (this.browser) return this.browser;
     if (this.startPromise) return this.startPromise;
+    const startAt = Date.now();
     this.startPromise = (async () => {
       try {
         if (this.cfg.playwrightBrowsersPath != null) process.env.PLAYWRIGHT_BROWSERS_PATH = String(this.cfg.playwrightBrowsersPath);
@@ -307,7 +311,11 @@ class BrowserEngine {
           }
           if (lost.length) this.log('warn', 'BROWSER', `Chromium disconnected unexpectedly; cleared ${lost.length} browser session(s).`);
         });
-        this.log('info', 'BROWSER', 'Chromium browser engine started.');
+        const elapsed = Date.now() - startAt;
+        this.metrics.browserStarts += 1;
+        this.metrics.browserStartTotalMs += elapsed;
+        this.metrics.lastBrowserStartMs = elapsed;
+        this.log('info', 'BROWSER', `Chromium browser engine started in ${elapsed}ms.`);
         return this.browser;
       } catch (e) {
         this.log('warn', 'BROWSER', `Chromium unavailable: ${e.message}`);
@@ -674,9 +682,16 @@ class BrowserEngine {
     session.verification = null;
     session.screenshot = null;
     session.lastUsed = Date.now();
+    const navigationStartedAt = Date.now();
     try {
-      return await this.withDeadline(this.performNavigation(session, url, options), options.fast ? 30000 : 50000, 'Chromium navigation');
+      const result = await this.withDeadline(this.performNavigation(session, url, options), options.fast ? 30000 : 50000, 'Chromium navigation');
+      const elapsed = Date.now() - navigationStartedAt;
+      this.metrics.navigations += 1;
+      this.metrics.navigationTotalMs += elapsed;
+      this.metrics.lastNavigationMs = elapsed;
+      return result;
     } catch (e) {
+      this.metrics.navigationErrors += 1;
       if (e?.code === 'BROWSER_STEP_TIMEOUT') {
         // Something on the page is still fetching slowly. Keep whatever was
         // captured so the tab shows real content instead of an error card.
@@ -835,7 +850,10 @@ class BrowserEngine {
     
     
     
-    await new Promise(r => setTimeout(r, 200));
+    // Input events already reach Chromium synchronously. A short settling
+    // window is enough for SPA click handlers and avoids adding 200ms to
+    // every keyboard/click request when the live stream is unavailable.
+    await new Promise(r => setTimeout(r, 50));
     s.canonicalUrl = safeUrl(p.url()) || s.canonicalUrl;
     s.title = await p.title().catch(() => s.title || '');
     const challenge = await this.detectVerification(p);
@@ -1000,7 +1018,8 @@ class BrowserEngine {
       proxySessionId: s.proxySessionId || null,
       leaseLastSeen: new Date(s.leaseLastSeen || s.lastUsed).toISOString(),
       leaseExpiresAt: new Date(s.leaseExpiresAt || s.lastUsed).toISOString(),
-      stopReason: s.stopReason || null
+      stopReason: s.stopReason || null,
+      frameFirstFrameMs: Number.isFinite(s.frameFirstFrameMs) ? s.frameFirstFrameMs : null
     };
   }
 
@@ -1013,10 +1032,16 @@ class BrowserEngine {
       ...this.capacity(),
       sessionList: [...this.sessions.values()].map(s => ({
         id: s.id, tabId: s.tabId, proxySessionId: s.proxySessionId ? `${s.proxySessionId.slice(0, 6)}…` : null, url: safeUrl(s.page?.url()) || s.canonicalUrl,
-        status: s.status, navigationActive: !!s.navigationActive, lastUsed: s.lastUsed
+        status: s.status, navigationActive: !!s.navigationActive, lastUsed: s.lastUsed,
+        frameFirstFrameMs: Number.isFinite(s.frameFirstFrameMs) ? s.frameFirstFrameMs : null
         , leaseLastSeen: s.leaseLastSeen, leaseExpiresAt: s.leaseExpiresAt, stopReason: s.stopReason || null
       })),
       metrics: { ...this.metrics },
+      timing: {
+        averageBrowserStartMs: this.metrics.browserStarts ? Math.round(this.metrics.browserStartTotalMs / this.metrics.browserStarts) : null,
+        averageNavigationMs: this.metrics.navigations ? Math.round(this.metrics.navigationTotalMs / this.metrics.navigations) : null,
+        averageFirstFrameMs: this.metrics.frameStreams ? Math.round(this.metrics.frameFirstTotalMs / this.metrics.frameStreams) : null
+      },
       leaseMs: Math.max(30000, Number(this.cfg.browserLeaseMs) || 90000)
     };
   }
