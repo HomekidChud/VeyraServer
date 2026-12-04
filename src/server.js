@@ -1454,6 +1454,11 @@ function crawlOriginAllowed(job, url) {
   try { return job.crawlOrigins?.has(new URL(url).origin) || false; } catch { return false; }
 }
 function hostOf(url) { try { return new URL(url).hostname.toLowerCase(); } catch { return ""; } }
+function isChatGPTFlowHost(value) {
+  const raw = String(value || "");
+  const host = hostOf(raw.includes("://") ? raw : `https://${raw}`);
+  return /(^|\.)(?:chatgpt\.com|chat\.openai\.com|auth\.openai\.com|chatgpt\.site)$/i.test(host);
+}
 function pathOf(url) { try { const u = new URL(url); return `${u.pathname || "/"}${u.search || ""}`; } catch { return String(url || ""); } }
 function linkKey(type, url) { return `${type}|${url}`; }
 
@@ -1627,7 +1632,7 @@ async function proxyViewGet(req, res) {
     // used to skip this last retry after following /api/view's redirect.
     const retryable = error?.code !== "VPN_KILL_SWITCH" && (error?.code === "UPSTREAM_NETWORK_ERROR"
       ? isRetryableNetworkError({ code: error.upstreamCode }) : isRetryableNetworkError(error));
-    if (!retryable || req.aborted || res.destroyed || res.headersSent) throw error;
+    if (req.veyraChatGptFlow || !retryable || req.aborted || res.destroyed || res.headersSent) throw error;
     await new Promise(resolve => setTimeout(resolve, 350));
     if (req.aborted || res.destroyed || res.headersSent) throw error;
     return proxyRequest(req, res, "view");
@@ -3032,7 +3037,7 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   })();
   // Tell the app the DOM is parsed so it can drop its loading screen without
   // waiting for the load event (all images, video and trackers).
-  (function(){var sent=false;function ready(){if(sent)return;sent=true;topPost({type:'veyra:dom-ready',sessionId:SESSION_ID})}
+  (function(){var sent=false;function ready(){if(sent)return;sent=true;topPost({type:'veyra:dom-ready',sessionId:SESSION_ID,pageUrl:virtualUrl})}
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ready,{once:true});else ready();})();
   function emit(source,url,extra){if(!url)return;topPost({type:'veyra:navigate',url,source,sessionId:SESSION_ID,...extra})}
   let netSeq=0;
@@ -8221,6 +8226,8 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   await assertPublicUrl(canonical);
   const accept = proxyAcceptForResource(req, mode);
   const method = req.method.toUpperCase();
+  const chatGPTView = mode === "view" && isChatGPTFlowHost(canonical);
+  if (chatGPTView) req.veyraChatGptFlow = true;
   const mediaRequest = mode === "resource" && (
     !!req.get("Range") || /video|audio|mpegurl/i.test(accept) || /^(?:video|audio)$/i.test(req.get("Sec-Fetch-Dest") || "")
     || /\.m3u8(?:$|[?#])/i.test(canonical) || /googlevideo\.com/i.test(canonical) || /videoplayback/i.test(canonical)
@@ -8397,7 +8404,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     // googlevideo URLs are signed and commonly IP-bound. Retrying a 403
     // cannot change that decision and only doubles queue pressure.
     const signedYoutubeMedia = mediaRequest && /(?:googlevideo\.com|videoplayback)/i.test(canonical);
-    const retries = signedYoutubeMedia || !["GET", "HEAD", "OPTIONS"].includes(method) ? 0 : (mediaRequest ? 1 : (looksLikeApiResource(canonical, accept, method) || isNextRsc ? CFG.proxyApiRetries : CFG.maxRetries));
+    const retries = chatGPTView || signedYoutubeMedia || !["GET", "HEAD", "OPTIONS"].includes(method) ? 0 : (mediaRequest ? 1 : (looksLikeApiResource(canonical, accept, method) || isNextRsc ? CFG.proxyApiRetries : CFG.maxRetries));
     const requestUserAgent = (req.get("User-Agent") ? String(req.get("User-Agent")).slice(0, 2000) : "");
     // m.youtube.com must be fetched with a mobile UA. Otherwise YouTube serves the
     // desktop build, its client JS sees the mobile URL + desktop build mismatch and
@@ -8406,10 +8413,10 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const mobileYoutubeRequest = (() => { try { return /^m\.youtube\.com$/i.test(new URL(canonical).hostname); } catch { return false; } })();
     const effectiveUserAgent = mobileYoutubeRequest ? "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" : (sessionManager.chromiumUaFor(sid, canonical) || requestUserAgent);
     const hasAuthorization = hasCredentialRequestHeaders(headers);
-    const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : CFG.bodyTimeoutMs;
+    const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : (chatGPTView ? Math.min(CFG.bodyTimeoutMs, 8000) : CFG.bodyTimeoutMs);
     let result = await browserScheduler.request(null, () => {
       if (record.abort.signal.aborted || sessionManager.checkLimit(sid)) throw Object.assign(new Error("Session deleted."), { code: "SESSION_EXPIRED" });
-      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : CFG.requestTimeoutMs, bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download });
+      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download });
     }, { priority: browserPriority + (mediaRequest ? 30 : 0), host: hostOf(canonical), signal: record.abort.signal });
   // Some HLS CDNs reject synthetic page headers with a non-standard 471 and
   // an empty body. Retry only an un-ranged playlist once without referrer and

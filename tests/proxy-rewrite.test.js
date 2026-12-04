@@ -190,4 +190,9 @@ assert.doesNotMatch(inlineGeoFs, /data\.geo-fs\.com%2Fosm%2F%7Bz%7D/);
   assert.doesNotMatch(nonCesium, /window\.CESIUM_BASE_URL/);
 }
 
+{
+  const ready = rewriteHtml('<html><body><main>ChatGPT</main></body></html>', 'https://chatgpt.com/', 'dom-ready-session');
+  assert.match(ready, /type:'veyra:dom-ready',sessionId:SESSION_ID,pageUrl:virtualUrl/);
+}
+
 console.log('Proxy rewrite regression tests passed');
