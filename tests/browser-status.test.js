@@ -2,11 +2,12 @@
 const assert = require("node:assert/strict");
 
 process.env.VEYRA_CHROMIUM_ENABLED = "true";
+process.env.SESSION_TIME_LIMIT_MS = "300000";
 const { app, CFG } = require("../src/server");
 
 (async () => {
   assert.equal(CFG.browserEnabled, true, "the Chromium opt-in should be read from the environment");
-  assert.equal(CFG.sessionTimeLimitMs, 0, "guest sessions must not have an unexpected five-minute fixed expiry");
+  assert.equal(CFG.sessionTimeLimitMs, 0, "the legacy five-minute Render default must migrate to no fixed expiry");
   const server = app.listen(0, "127.0.0.1");
   try {
     await new Promise((resolve, reject) => {

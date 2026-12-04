@@ -384,8 +384,12 @@ const CFG = Object.freeze({
   // A fixed five-minute guest limit deleted active tabs while users were
   // still browsing (especially streamed ChatGPT/Chromium pages). Keep the
   // fixed limit opt-in; the normal safety boundaries remain the 30-minute
-  // inactivity TTL and 24-hour hard session age below.
-  sessionTimeLimitMs: numberEnv("SESSION_TIME_LIMIT_MS", 0, 0, 7 * 24 * 60 * 60 * 1000),
+  // inactivity TTL and 24-hour hard session age below. The exact 300000 value
+  // was the old repository/Render default, so migrate stale dashboard env
+  // values too; other explicit limits remain honored.
+  sessionTimeLimitMs: String(process.env.SESSION_TIME_LIMIT_MS || "").trim() === "300000"
+    ? 0
+    : numberEnv("SESSION_TIME_LIMIT_MS", 0, 0, 7 * 24 * 60 * 60 * 1000),
   
   adminSessionTimeLimitMs: 10 * 60 * 1000,
   authSecret: process.env.VEYRA_AUTH_SECRET || "",
