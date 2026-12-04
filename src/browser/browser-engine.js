@@ -386,7 +386,7 @@ class BrowserEngine {
         // the old one behind made the stream 404 forever ("Starting Chromium…").
         if (extra.proxySessionId) existing.proxySessionId = String(extra.proxySessionId);
         if (existing.status === 'ERROR') { existing.status = 'NORMAL'; existing.error = ''; }
-        const navigation = this.navigateSession(existing, url, { fast: !!extra.fastStart });
+        const navigation = this.navigateSession(existing, url, { fast: !!extra.fastStart, capture: extra.captureOnNavigate });
         // A reused tab must not hold the POST open either. A Cloudflare hold on
         // the new URL used to stall the response for the whole navigation
         // budget, so the caller timed out and deleted a perfectly good session.
@@ -545,7 +545,7 @@ class BrowserEngine {
       this.attachPage(session, page);
       const finishNavigation = async () => {
         try {
-          await this.navigateSession(session, url, { fast: !!extra.fastStart });
+          await this.navigateSession(session, url, { fast: !!extra.fastStart, capture: extra.captureOnNavigate });
           return this.public(session);
         } catch (e) {
           session.navigationActive = false;
@@ -683,13 +683,22 @@ class BrowserEngine {
     session.screenshot = null;
     session.lastUsed = Date.now();
     const navigationStartedAt = Date.now();
+    // Handing back a snapshot taken before the finally block cleared
+    // navigationActive made callers see "still navigating" for a settled page
+    // (and vice versa on deferred creates), so settle explicitly instead.
+    const settled = () => {
+      session.navigationActive = false;
+      session.navigationStartedAt = 0;
+      session.lastUsed = Date.now();
+      return this.public(session);
+    };
     try {
-      const result = await this.withDeadline(this.performNavigation(session, url, options), options.fast ? 30000 : 50000, 'Chromium navigation');
+      await this.withDeadline(this.performNavigation(session, url, options), options.fast ? 30000 : 50000, 'Chromium navigation');
       const elapsed = Date.now() - navigationStartedAt;
       this.metrics.navigations += 1;
       this.metrics.navigationTotalMs += elapsed;
       this.metrics.lastNavigationMs = elapsed;
-      return result;
+      return settled();
     } catch (e) {
       this.metrics.navigationErrors += 1;
       if (e?.code === 'BROWSER_STEP_TIMEOUT') {
@@ -698,7 +707,7 @@ class BrowserEngine {
         session.status = 'NORMAL';
         session.error = 'Page is still loading slowly; some resources have not finished.';
         this.pushConsole(session, 'warn', session.error);
-        return this.public(session);
+        return settled();
       }
       session.status = 'ERROR';
       session.error = e?.message || 'Chromium navigation failed.';
@@ -747,7 +756,11 @@ class BrowserEngine {
       session.status = 'NORMAL';
     }
     if (response && response.status() >= 400 && !challenge) session.error = `HTTP ${response.status()}`;
-    await this.capture(session, true);
+    // Bootstrap-only sessions exist to establish cookies and hand the tab to
+    // the fast proxy. A JPEG encode on a 0.15-CPU lane costs seconds and can
+    // time out twice over (Playwright then CDP), which held navigationActive
+    // true for ~30s and blocked the handoff entirely.
+    if (options.capture !== false) await this.capture(session, true);
     await this.#exportSessionState(session);
     return this.public(session);
   }
@@ -995,7 +1008,16 @@ class BrowserEngine {
   }
 
   summary(s) {
-    return { id: s.id, canonicalUrl: safeUrl(s.page?.url()) || s.canonicalUrl, title: s.title || '', status: s.status, navigationActive: !!s.navigationActive, lastError: s.error || '' };
+    return {
+      id: s.id,
+      canonicalUrl: safeUrl(s.page?.url()) || s.canonicalUrl,
+      title: s.title || '',
+      status: s.status,
+      navigationActive: !!s.navigationActive,
+      navigationFailed: s.status === 'ERROR',
+      readyForHandoff: s.status === 'NORMAL' && !s.navigationActive,
+      lastError: s.error || ''
+    };
   }
 
   public(s) {
@@ -1019,7 +1041,12 @@ class BrowserEngine {
       leaseLastSeen: new Date(s.leaseLastSeen || s.lastUsed).toISOString(),
       leaseExpiresAt: new Date(s.leaseExpiresAt || s.lastUsed).toISOString(),
       stopReason: s.stopReason || null,
-      frameFirstFrameMs: Number.isFinite(s.frameFirstFrameMs) ? s.frameFirstFrameMs : null
+      frameFirstFrameMs: Number.isFinite(s.frameFirstFrameMs) ? s.frameFirstFrameMs : null,
+      // Readiness contract for callers that must not hand a tab to the proxy
+      // (or read its cookies) until the Chromium side has settled.
+      navigationActive: !!s.navigationActive,
+      navigationFailed: s.status === 'ERROR',
+      readyForHandoff: s.status === 'NORMAL' && !s.navigationActive && !s.navigationFailed
     };
   }
 

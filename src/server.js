@@ -6789,7 +6789,15 @@ app.post('/api/browser/session', async (req, res) => {
     // navigation finish in the background. Waiting on it here meant a slow
     // cold start or a Cloudflare hold blocked this request past the client's
     // timeout, orphaning the session and wedging the engine slot.
-    const createOptions = { proxySessionId, fastStart: !!req.body?.fastStart, storageState, awaitNavigation: req.body?.awaitNavigation === true };
+    const createOptions = {
+      proxySessionId,
+      fastStart: !!req.body?.fastStart,
+      storageState,
+      awaitNavigation: req.body?.awaitNavigation === true,
+      // Callers that only need Chromium to clear a challenge and export
+      // cookies can skip the JPEG encode on the navigation path.
+      captureOnNavigate: req.body?.captureOnNavigate !== false
+    };
     let session;
     try {
       session = await browserEngine.create(tabId, url, jobId, vpnProfile, createOptions);
@@ -6878,7 +6886,7 @@ app.post('/api/browser/session/:sid/navigate', async (req, res) => {
     }
     const url = normalizeUrl(rawTarget);
     if (!url) throw Object.assign(new Error("Invalid browser URL."), { code: "INVALID_URL", status: 400 });
-    await browserEngine.navigateSession(s, url, { fast: !!req.body?.fastStart });
+    await browserEngine.navigateSession(s, url, { fast: !!req.body?.fastStart, capture: req.body?.captureOnNavigate });
     
     if (snapshotStore && CFG.sessionCacheEnabled && canCacheSession(sessionManager.peek(s.proxySessionId))) {
       try {
@@ -6936,9 +6944,16 @@ app.get('/api/browser/session/:sid/frames', async (req, res) => {
   };
   try {
     if (!CFG.browserEnabled) return respondError(res, 503, 'Chromium streaming is disabled.', 'BROWSER_ENGINE_UNAVAILABLE');
+    // An ERROR session has no usable page: attaching a stream used to burn a
+    // lease and ~9s of CPU before timing out with zero frames, which looked
+    // like a blank tab. Fail fast so the client can retry or hand off.
+    const session = checkLive();
+    if (session.status === 'ERROR') {
+      return respondError(res, 409, 'The Chromium page failed to load; no frames are available.', 'BROWSER_SESSION_ERROR');
+    }
     await serveFrames(
       res,
-      checkLive(),
+      session,
       framePreset(req.query.quality),
       checkLive,
       session => browserEngine.capture(session, false),

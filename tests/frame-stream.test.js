@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { once, EventEmitter } = require('node:events');
 const { createServer } = require('node:http');
 const { loadConfig, applyToProcessEnv } = require('../src/config');
-const { MEDIA_TYPE, framePreset, framePacer, frameRecord, serveFrames } = require('../src/browser/frame-stream');
+const { MEDIA_TYPE, framePreset, framePacer, frameRecord, serveFrames, withSetupDeadline } = require('../src/browser/frame-stream');
 const { BrowserEngine } = require('../src/browser/browser-engine');
 
 test('frame packets and bitrate reject malformed presets, byte bursts, and queued writes', () => {
@@ -53,6 +53,56 @@ test('browser session summaries expose navigation readiness for safe cookie hand
   assert.equal(summary.navigationActive, true);
   const ready = browser.summary({ id: 'handoff', page: null, canonicalUrl: 'https://chatgpt.com/', title: 'ChatGPT', status: 'NORMAL', navigationActive: false });
   assert.equal(ready.navigationActive, false);
+});
+
+test('bootstrap sessions skip the navigation screenshot and report a handoff-ready contract', async () => {
+  const browser = new BrowserEngine({ browserNavigationTimeoutMs: 1000, browserPageTimeoutMs: 100 }, async () => {});
+  browser.assertPublicUrl = async () => {};
+  browser.detectVerification = async () => null;
+  let captures = 0;
+  browser.capture = async () => { captures += 1; };
+  const makeSession = () => {
+    const page = { url: () => 'https://chatgpt.com/', goto: async () => ({ status: () => 200 }), waitForLoadState: async () => {}, title: async () => 'ChatGPT' };
+    const session = {
+      id: 'bootstrap', page, status: 'LOADING', navigationActive: false, console: [], network: [], downloads: [],
+      pages: new Set([page]), canonicalUrl: '', title: '', error: '', screenshot: null, screenshotAt: 0,
+      createdAt: Date.now(), lastUsed: Date.now(), vpnProfileId: null, proxySessionId: ''
+    };
+    browser.sessions.set('bootstrap', session);
+    return session;
+  };
+
+  const skipped = await browser.navigateSession(makeSession(), 'https://chatgpt.com/', { capture: false });
+  assert.equal(captures, 0, 'a bootstrap session must not pay for a JPEG encode');
+  assert.equal(skipped.navigationActive, false);
+  assert.equal(skipped.navigationFailed, false);
+  assert.equal(skipped.readyForHandoff, true);
+
+  const captured = await browser.navigateSession(makeSession(), 'https://chatgpt.com/', {});
+  assert.equal(captures, 1, 'ordinary navigations still capture a screenshot');
+  assert.equal(captured.readyForHandoff, true);
+
+  const failed = browser.public({ id: 'x', page: null, status: 'ERROR', error: 'net::ERR', console: [], network: [], downloads: [], navigationActive: false, createdAt: Date.now(), lastUsed: Date.now() });
+  assert.equal(failed.navigationFailed, true);
+  assert.equal(failed.readyForHandoff, false);
+  const summary = browser.summary({ id: 'x', page: null, status: 'LOADING', navigationActive: true });
+  assert.equal(summary.navigationActive, true);
+  assert.equal(summary.readyForHandoff, false);
+});
+
+test('a stalled CDP attach is bounded and a failed attach releases the lease', async () => {
+  const hung = withSetupDeadline(new Promise(() => {}), 20, 'Attaching the Chromium stream');
+  await assert.rejects(hung, { code: 'FRAME_STREAM_SETUP_TIMEOUT' });
+  const page = new EventEmitter();
+  page.context = () => ({ newCDPSession: async () => { throw new Error('Target closed'); } });
+  const res = new EventEmitter();
+  res.set = () => {};
+  res.flushHeaders = () => { res.headersSent = true; };
+  res.write = () => true;
+  res.end = () => { res.writableEnded = true; };
+  const session = { page };
+  await assert.rejects(serveFrames(res, session, framePreset('adaptive'), () => {}));
+  assert.equal(session.frameLease, null, 'a failed attach must not keep the frame lease');
 });
 
 test('stream accepts the first frame during CDP startup and releases a per-session lease', async () => {
