@@ -1233,6 +1233,47 @@ function respondError(res, status, message, code, extra = {}) {
   res.status(status).json({ error: String(message), code: String(code), ...extra });
 }
 
+// A frame navigation that fails must never leave an empty document behind: the
+// browser shows a coded page instead of a blank tab, and the client (when it is
+// Veyra) learns the code and can render its own error screen.
+const NETWORK_FAILURE_TITLES = {
+  DNS_FAILURE: "This site's address could not be found",
+  TLS_FAILURE: "This site's certificate could not be verified",
+  TIMEOUT: "This site took too long to answer",
+  SITE_UNREACHABLE: "This site could not be reached",
+  TOO_MANY_REDIRECTS: "This site redirected too many times",
+  SITE_ERROR: "This site could not be loaded"
+};
+function networkFailureClass(code) {
+  const c = String(code || "").toUpperCase();
+  if (/ENOTFOUND|EAI_AGAIN|DNS/.test(c)) return "DNS_FAILURE";
+  if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(c)) return "TLS_FAILURE";
+  if (/TIMEOUT|ETIMEDOUT|TIMEDOUT/.test(c)) return "TIMEOUT";
+  if (/REDIRECT/.test(c)) return "TOO_MANY_REDIRECTS";
+  if (/ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE|SOCKET/.test(c)) return "SITE_UNREACHABLE";
+  return "SITE_ERROR";
+}
+function wantsHtmlDocument(req) {
+  if (req.method !== "GET") return false;
+  if (String(req.get("sec-fetch-dest") || "").toLowerCase() === "iframe") return true;
+  if (String(req.get("sec-fetch-mode") || "").toLowerCase() === "navigate") return true;
+  return /text\/html/.test(String(req.get("Accept") || ""));
+}
+function sendViewFailurePage(req, res, { status, message, publicCode, upstreamCode, requestId }) {
+  const kind = networkFailureClass(upstreamCode);
+  const title = NETWORK_FAILURE_TITLES[kind] || NETWORK_FAILURE_TITLES.SITE_ERROR;
+  const target = String(req.query?.url || "");
+  const payload = { type: "veyra:proxy-status", kind: "network", status, code: publicCode, upstreamCode, networkCode: kind, requestId, message, pageUrl: target };
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Veyra-Request-ID", String(requestId || ""));
+  res.setHeader("X-Veyra-Error-Code", String(kind));
+  if (upstreamCode) res.setHeader("X-Veyra-Upstream-Code", String(upstreamCode));
+  res.status(status).type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
+<style>:root{color-scheme:dark light;font:1rem/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center}main{width:min(100%,36rem);padding:clamp(1rem,6vw,2rem);overflow-wrap:anywhere}h1{font-size:clamp(1.35rem,5vw,1.75rem);line-height:1.2;margin:0 0 .75rem}p{margin:.5rem 0}.code{display:inline-flex;align-items:center;gap:.4rem;margin:0 0 .6rem;padding:.2rem .55rem;border:1px solid color-mix(in srgb,CanvasText 30%,Canvas);border-radius:.35rem;font:600 .8125rem/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.02em}small{font:.8125rem/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;opacity:.75}</style>
+</head><body><main><h1>${escapeHtml(title)}</h1><p class="code" data-veyra-code="${escapeHtml(kind)}">${escapeHtml(kind)}</p><p>${escapeHtml(message)}</p>${target ? `<small>${escapeHtml(target)}</small>` : ""}</main>
+<script>(function(){var m=${JSON.stringify(payload).replace(/</g, "\\u003c")};try{parent.postMessage(m,"*")}catch(e){}try{window.top.postMessage(m,"*")}catch(e){}})();<\/script></body></html>`);
+}
+
 const TRACKER_HOSTS = new Set(("doubleclick.net googlesyndication.com googleadservices.com google-analytics.com googletagservices.com adservice.google.com " +
   "pagead2.googlesyndication.com analytics.google.com stats.g.doubleclick.net adnxs.com adsrvr.org amazon-adsystem.com criteo.com criteo.net " +
   "taboola.com outbrain.com scorecardresearch.com quantserve.com hotjar.com hotjar.io mouseflow.com fullstory.com clarity.ms " +
@@ -8720,7 +8761,9 @@ app.get("/api/view", async (req, res) => { try { await proxyViewGet(req, res); }
   const upstreamCode = e.upstreamCode || networkErrorCode(e) || null;
   const publicCode = e.code === "VPN_KILL_SWITCH" ? "VPN_KILL_SWITCH" : /^UPSTREAM_[A-Z0-9_]+$/.test(String(e.code || "")) ? e.code : "PROXY_VIEW_ERROR";
   if (!req.veyraPrivateTraffic) serverLog("warn", "PROXY", `View failed for ${sanitizeLogUrl(req.query?.url || "")} — ${message}`, { requestId: req.veyraRequestId, code: publicCode, upstreamCode, upstreamPhase: e.upstreamPhase || null, targetHost: e.upstreamHost || hostOf(req.query?.url || "") });
-  respondError(res, e.code === "VPN_KILL_SWITCH" ? 503 : 502, `Veyra could not load this page: ${message}`, publicCode, { requestId: req.veyraRequestId, legacyCode: "PROXY_VIEW_ERROR", upstreamCode, upstreamPhase: e.upstreamPhase || null });
+  const failure = { status: e.code === "VPN_KILL_SWITCH" ? 503 : 502, message: `Veyra could not load this page: ${message}`, publicCode, upstreamCode, requestId: req.veyraRequestId };
+  if (wantsHtmlDocument(req)) return sendViewFailurePage(req, res, failure);
+  respondError(res, failure.status, failure.message, publicCode, { requestId: req.veyraRequestId, legacyCode: "PROXY_VIEW_ERROR", upstreamCode, upstreamPhase: e.upstreamPhase || null });
 } });
 // A proxied page can issue any normal HTTP request through fetch/XHR. Keep the
 // view and resource lanes method-complete so direct API callers and browser
