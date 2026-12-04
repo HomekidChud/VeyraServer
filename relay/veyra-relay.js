@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * Veyra Relay — run this on your own computer.
+ *
+ * Some sites refuse Veyra because they do not like the address it fetches
+ * from. Veyra Relay asks nothing of your network except the requests you were
+ * already making: it holds a quiet connection open, and when a site has just
+ * refused Veyra, the proxy sends that one request here so it leaves from your
+ * own connection instead.
+ *
+ * Usage:
+ *   node veyra-relay.js --code <CODE>
+ *   node veyra-relay.js --code <CODE> --server https://veyraserver-xscy.onrender.com
+ *
+ * Press Ctrl+C to stop. Nothing runs in the background once it exits.
+ * Requires Node 18 or newer (no dependencies).
+ */
+
+const os = require("node:os");
+
+const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
+const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 6);
+const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
+const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
+
+function arg(name, fallback = "") {
+  const index = process.argv.indexOf(`--${name}`);
+  if (index >= 0 && process.argv[index + 1]) return String(process.argv[index + 1]).trim();
+  const inline = process.argv.find(value => value.startsWith(`--${name}=`));
+  return inline ? inline.slice(name.length + 3).trim() : fallback;
+}
+
+const code = arg("code", process.env.VEYRA_RELAY_CODE || "");
+const server = arg("server", process.env.VEYRA_RELAY_SERVER || DEFAULT_SERVER).replace(/\/+$/, "");
+
+function say(line) {
+  process.stdout.write(`${new Date().toLocaleTimeString()}  ${line}\n`);
+}
+
+function isPrivate(host) {
+  const name = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!name) return true;
+  if (name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".internal")) return true;
+  if (/^127\./.test(name) || /^10\./.test(name) || /^192\.168\./.test(name) || /^169\.254\./.test(name)) return true;
+  if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(name)) return true;
+  if (/^0\./.test(name)) return true;
+  if (name === "::1" || /^(?:fc|fd|fe80)/.test(name)) return true;
+  return false;
+}
+
+function allowedTarget(raw) {
+  let url;
+  try { url = new URL(String(raw || "")); } catch { return null; }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  if (url.username || url.password) return null;
+  if (isPrivate(url.hostname)) return null;
+  return url;
+}
+
+async function runJob(job) {
+  const target = allowedTarget(job.url);
+  if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const started = Date.now();
+  try {
+    const response = await fetch(target.href, {
+      method: job.method || "GET",
+      headers: job.headers || {},
+      body: job.body ? Buffer.from(job.body, "base64") : undefined,
+      redirect: "manual",
+      signal: controller.signal
+    });
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX_BODY_BYTES) return { id: job.id, error: "That page is too large to relay.", errorCode: "DEVICE_RESPONSE_TOO_LARGE" };
+    const headers = {};
+    response.headers.forEach((value, name) => {
+      const lower = String(name).toLowerCase();
+      if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) return;
+      headers[lower] = value;
+    });
+    respond(job.url, response.status, buffer.length, Date.now() - started);
+    return { id: job.id, status: response.status, statusText: response.statusText, headers, bodyB64: buffer.toString("base64") };
+  } catch (error) {
+    const reason = controller.signal.aborted ? "timed out" : String(error && error.message || error);
+    say(`!   ${target.hostname} — ${reason}`);
+    return { id: job.id, error: reason, errorCode: controller.signal.aborted ? "DEVICE_RELAY_TIMEOUT" : "DEVICE_RELAY_ERROR" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function respond(url, status, bytes, ms) {
+  let host = url;
+  try { host = new URL(url).host + new URL(url).pathname; } catch {}
+  say(`→   ${status}  ${host}  ${(bytes / 1024).toFixed(1)} kB  ${ms} ms`);
+}
+
+async function pollOnce() {
+  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000`;
+  const response = await fetch(url, { headers: { accept: "application/json" } });
+  if (response.status === 204) return null;
+  if (!response.ok) throw new Error(`Server answered ${response.status}`);
+  const payload = await response.json().catch(() => null);
+  return payload && payload.job ? payload.job : null;
+}
+
+async function answer(job, result) {
+  const response = await fetch(`${server}/api/relay/result?code=${encodeURIComponent(code)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(result)
+  });
+  if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
+}
+
+async function poller(index) {
+  while (true) {
+    try {
+      const job = await pollOnce();
+      if (!job) continue;
+      const result = await runJob(job);
+      await answer(job, result);
+    } catch (error) {
+      say(`!   relay connection problem (${error && error.message || error}) — retrying`);
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+}
+
+async function main() {
+  if (!/^[A-Za-z0-9_-]{12,64}$/.test(code)) {
+    process.stderr.write([
+      "",
+      "  Veyra Relay needs the pairing code from your browser.",
+      "",
+      "  In Veyra: Settings → Your network → copy the code, then run",
+      "    node veyra-relay.js --code <CODE>",
+      "",
+      "  You can also pass --server if you run your own VeyraServer.",
+      ""
+    ].join("\n"));
+    process.exit(1);
+  }
+  say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
+  say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
+  const health = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } })
+    .then(r => r.ok ? r.json() : null).catch(() => null);
+  if (!health) {
+    say("!   cannot reach the server — check your connection, but I will keep trying");
+  } else {
+    say("ready — sites that refused Veyra will now come through your connection");
+  }
+  await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i)));
+}
+
+main().catch(error => {
+  process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
+  process.exit(1);
+});
