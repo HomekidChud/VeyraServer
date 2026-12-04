@@ -49,6 +49,7 @@ const { isChallengePage, detectChallengeType } = require("./browser/challenge-de
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
 const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
+const { relayJoinPage } = require("./relay-page");
 const deviceEgress = new DeviceEgress();
 const { AIAnswerEngine } = require("./services/ai-answer");
 const { discoverAnswerSources, STRATEGY: answerDiscoveryStrategy, SHORTLIST: answerDiscoveryShortlist } = require("./services/answer-discovery");
@@ -537,6 +538,15 @@ app.get('/api/relay/poll', async (req, res) => {
 app.get('/api/relay/status', (req, res) => {
   res.setHeader('cache-control', 'no-store');
   res.json(deviceEgress.status(req.query.code));
+});
+
+// The relay prints this link once it is running so a second computer can join
+// the same session without typing the code. The code travels in the fragment,
+// which never reaches the server, and the page only renders local commands.
+app.get(["/relay", "/relay/"], (req, res) => {
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.type("html").send(relayJoinPage());
 });
 app.use(express.json({ limit: "256kb" }));
 app.use(express.urlencoded({ extended: false, limit: CFG.maxFormBodyBytes }));
