@@ -48,6 +48,8 @@ const { createPublicCrawlTrainer, trainingUrl } = require("./services/neural-tra
 const { isChallengePage, detectChallengeType } = require("./browser/challenge-detector");
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
+const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
+const deviceEgress = new DeviceEgress();
 const { AIAnswerEngine } = require("./services/ai-answer");
 const { discoverAnswerSources, STRATEGY: answerDiscoveryStrategy, SHORTLIST: answerDiscoveryShortlist } = require("./services/answer-discovery");
 const { createVenueSearch } = require("./services/venue-search");
@@ -507,6 +509,35 @@ installBrandRoutes(app, { frontendUrl: () => CFG.frontendUrl, version: VEYRA_VER
 
 
 app.use(["/api/resource", "/api/view"], express.raw({ type: () => true, limit: CFG.maxProxyBodyBytes, inflate: true }));
+// ----- Veyra Relay: device egress ------------------------------------------
+// A visitor can run relay/veyra-relay.js on their own machine and pair it with
+// a code from the browser. Requests a site refused come back through that
+// machine, so the site sees a network address it already trusts. The answer
+// body can be a whole page, so this route parses its own body ahead of the
+// global 256 kB JSON limit.
+app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req, res) => {
+  const code = normalizeRelayCode(req.query.code);
+  if (!code) return res.status(400).json({ error: 'Missing relay code.' });
+  let payload = null;
+  try { payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '')); } catch { payload = null; }
+  if (!payload || !payload.id) return res.status(400).json({ error: 'Malformed relay answer.' });
+  const accepted = deviceEgress.complete(code, payload.id, payload);
+  res.json({ ok: accepted });
+});
+
+app.get('/api/relay/poll', async (req, res) => {
+  const code = normalizeRelayCode(req.query.code);
+  if (!code) return res.status(400).json({ error: 'Missing relay code.' });
+  res.setHeader('cache-control', 'no-store');
+  const job = await deviceEgress.poll(code, req.query.wait);
+  if (!job) return res.status(204).end();
+  res.json({ job });
+});
+
+app.get('/api/relay/status', (req, res) => {
+  res.setHeader('cache-control', 'no-store');
+  res.json(deviceEgress.status(req.query.code));
+});
 app.use(express.json({ limit: "256kb" }));
 app.use(express.urlencoded({ extended: false, limit: CFG.maxFormBodyBytes }));
 app.use(["/api/session", "/api/browser/session", "/api/search"], (req, res, next) => {
@@ -2354,14 +2385,47 @@ async function fetchCached(url, opts = {}) {
     // Local injection point for tests: mock the upstream fetch without touching network.
     const upstreamFetchBuffer = app.locals.veyraProxyFetchBuffer || null;
     const signal = rec ? (opts.signal ? AbortSignal.any([rec.abort.signal, opts.signal]) : rec.abort.signal) : opts.signal;
-    const result = await (upstreamFetchBuffer || fetchBuffer)(url, { ...opts, signal, cached: cachedEntry });
+    // Device egress: a host that already refused this session goes straight
+    // through the visitor's paired relay, so it is fetched from an address the
+    // host trusts instead of being refused again from Veyra's.
+    // The session id is the pairing code: a relay can only ever serve the one
+    // browser that generated it, and a visitor opts in by running the relay
+    // for their own code. No extra parameter has to reach every frame URL.
+    const relayCode = sid ? deviceEgress.codeForSession(sid) || sid : "";
+    const relayReady = !!relayCode && deviceEgress.connected(relayCode);
+    const deviceFirst = relayReady && method === "GET" && !!sid && deviceEgress.hostMarked(sid, hostOf(normalized));
+    const result = await (upstreamFetchBuffer || fetchBuffer)(url, {
+      ...opts, signal, cached: cachedEntry,
+      ...(deviceFirst ? { upstreamFetch: deviceEgress.fetchFor(relayCode), noCache: true } : {})
+    });
+    if (deviceFirst) result.viaDevice = true;
+    // First refusal for this host: retry that one request through the relay.
+    // Everything downstream (rewriting, cookies, error codes, cache) is the
+    // same pipeline, because only the upstream transport changed.
+    if (relayReady && !deviceFirst && method === "GET" && sid && deviceRefused(result)) {
+      try {
+        const relayed = await fetchBuffer(url, {
+          ...opts, signal, cached: null, noCache: true,
+          upstreamFetch: deviceEgress.fetchFor(relayCode)
+        });
+        relayed.viaDevice = true;
+        relayed.relayCode = relayCode;
+        if (![403, 429, 451].includes(Number(relayed.status || 0)) && !detectChallenge(relayed.body, relayed.contentType, relayed.status, { server: relayed.serverHeader })) {
+          deviceEgress.markHost(sid, hostOf(normalized));
+        }
+        return relayed;
+      } catch {
+        // The relay could not do better either; keep the original refusal so
+        // the visitor still sees the real answer from that host.
+      }
+    }
     if (rec && !live()) {
       result.stream?.cancel();
       checkLive();
     }
     if (sessionCache || sharedCache) {
       const bodyBytes = Buffer.byteLength(result.body || Buffer.alloc(0));
-      const responseCacheable = cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
+      const responseCacheable = !result.viaDevice && cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
         && !result.redirectChain?.length && !result.stream && bodyBytes <= CFG.maxCacheBodyBytes;
       if (sessionCache && responseCacheable) cacheSet(proxyCache, key, { response: result, etag: result.etag, lastModified: result.lastModified }, CFG.maxProxyCacheEntries);
       else if (sessionCache) proxyCache.delete(key);
@@ -2377,6 +2441,13 @@ async function fetchCached(url, opts = {}) {
   })();
   if (canCoalesce) fetchInflight.set(key, work);
   try { return await work; } finally { if (canCoalesce && fetchInflight.get(key) === work) fetchInflight.delete(key); }
+}
+/** A refusal worth re-trying from the visitor's own address. */
+function deviceRefused(result) {
+  const status = Number(result?.status || 0);
+  if (status === 403 || status === 429 || status === 451) return true;
+  if (!status || status >= 500) return false;
+  return !!detectChallenge(result?.body, result?.contentType, status, { server: result?.serverHeader || "" });
 }
 function statusRetryClass(status) {
   if (status === 429) return "throttled";
@@ -8276,6 +8347,8 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   const timing = { t0: performance.now() };
   const query = formRouting || req.query;
   const sid = normalizeSessionId(query.sid);
+  const relayCode = normalizeRelayCode(query.relay);
+  if (relayCode && sid) deviceEgress.pairSession(sid, relayCode);
   req.veyraPrivateTraffic = !canCacheSession(sessionManager.peek(sid));
   res.setHeader("Cache-Control", "no-store");
   if (sessionManager.checkLimit(sid)) return sendSessionExpired(req, res, mode, sid);
