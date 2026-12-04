@@ -16,6 +16,11 @@
  *
  * Press Ctrl+C to stop. Nothing runs in the background once it exits.
  * Requires Node 18 or newer (no dependencies).
+ *
+ * While it runs, the relay prints a pairing link. Opening that link on another
+ * computer shows the exact command to run there, so a second machine can carry
+ * requests for the same session without copying the code by hand. Treat the
+ * link as a secret: whoever holds the code can answer for that session.
  */
 
 const os = require("node:os");
@@ -146,6 +151,8 @@ async function main() {
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
   say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
+  say(`share  ${server}/relay#code=${code}`);
+  say("       open that link on another computer to run a relay for this same session");
   const health = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } })
     .then(r => r.ok ? r.json() : null).catch(() => null);
   if (!health) {
