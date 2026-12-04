@@ -17,6 +17,7 @@ assert.ok(html.includes("location.hash"), "reads the code from the fragment, whi
 assert.ok(html.includes(RELAY_SCRIPT_URL), "points at the relay script");
 assert.ok(html.includes("veyra-relay.js --code"), "shows the run command");
 assert.ok(html.includes("No dependencies"), "states the runtime requirement");
+assert.ok(html.includes("can also act as the") && html.includes("signed in"), "says the link grants the session, not only a relay");
 
 assert.equal(/<script[^>]+src=/i.test(html), false, "loads no external script");
 assert.equal(/<(?:img|iframe|link)\b/i.test(html), false, "requests no subresources");
