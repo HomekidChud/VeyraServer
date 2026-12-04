@@ -151,9 +151,10 @@ function relayJoinPage() {
     </div>
 
     <div class="warn">
-      <strong>Treat this link as a secret.</strong> It carries the pairing code for this browsing
-      session, so anyone who has it can run a relay that answers for that session. Send it only to a
-      machine you control, and close it when you are done.
+      <strong>Treat this link as a secret.</strong> The code in it is the browsing session's own id,
+      so anyone who has it can run a relay that answers for that session, and can also act as the
+      session itself — including any site you are signed in to on it. Send it only to a machine you
+      control, and stop the relay when you are done.
     </div>
   </div>
 

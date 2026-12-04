@@ -203,6 +203,7 @@ async function main() {
   say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
   say(`share  ${server}/relay#code=${code}`);
   say("       open that link on another computer to run a relay for this same session");
+  say("       the link carries this session's code — send it only to a machine you control");
   const healthResponse = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } }).catch(() => null);
   if (healthResponse && (healthResponse.status === 402 || healthResponse.status === 410)) {
     throw await refusal(healthResponse);
