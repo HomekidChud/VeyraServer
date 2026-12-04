@@ -96,9 +96,14 @@ const dnsCache = new Map([
   const sid = "escapedretryfixture1234";
   sessionManager.touch(sid);
   const callsByPath = new Map();
+  const chatGptCalls = [];
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
-  app.locals.veyraProxyFetchBuffer = async target => {
+  app.locals.veyraProxyFetchBuffer = async (target, options = {}) => {
+    if (new URL(target).hostname === "chatgpt.com") {
+      chatGptCalls.push({ retries: options.retries, timeout: options.timeout, bodyTimeoutMs: options.bodyTimeoutMs });
+      throw Object.assign(new Error("fixture upstream timeout"), { code: "UPSTREAM_NETWORK_ERROR", upstreamCode: "ETIMEDOUT", upstreamHost: "chatgpt.com" });
+    }
     const path = new URL(target).pathname;
     const count = (callsByPath.get(path) || 0) + 1;
     callsByPath.set(path, count);
@@ -134,6 +139,11 @@ const dnsCache = new Map([
     assert.equal(cert.status, 502);
     await cert.json();
     assert.equal(callsByPath.get("/certificate"), 1, "do not retry a certificate failure");
+
+    const chatGpt = await fetch(`${base}/api/view?${new URLSearchParams({ url: "https://chatgpt.com/", sid })}`, { headers });
+    assert.equal(chatGpt.status, 502);
+    await chatGpt.json();
+    assert.deepEqual(chatGptCalls, [{ retries: 0, timeout: 8000, bodyTimeoutMs: 8000 }], "ChatGPT navigation gets one bounded request/body attempt and skips the generic outer retry");
 
     const post = new URL("/submit", base);
     post.search = new URLSearchParams({ __veyra_url: "https://example.com/submit", __veyra_sid: sid });
