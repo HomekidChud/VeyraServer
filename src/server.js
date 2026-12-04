@@ -2442,12 +2442,34 @@ async function fetchCached(url, opts = {}) {
   if (canCoalesce) fetchInflight.set(key, work);
   try { return await work; } finally { if (canCoalesce && fetchInflight.get(key) === work) fetchInflight.delete(key); }
 }
-/** A refusal worth re-trying from the visitor's own address. */
+/**
+ * A refusal worth re-trying from the visitor's own address.
+ *
+ * Status codes are the honest signal, but plenty of hosts answer 200 with a
+ * small "Access denied" page of their own. Those look identical to a real page
+ * to a status check, so match the wording too — only for small HTML documents,
+ * which is what a block page always is.
+ */
+const BLOCK_PAGE_SIGNALS = [
+  /\baccess denied\b/i, /\byou have been blocked\b/i, /\byour request (?:has been|was) blocked\b/i,
+  /\brequest (?:was )?blocked\b/i, /\berror 1020\b/i, /\bnot available in your (?:country|region)\b/i,
+  /\bthis site (?:is|has been) blocked\b/i, /\bblocked by (?:the )?(?:site )?owner\b/i
+];
+function looksLikeBlockPage(result) {
+  const type = String(result?.contentType || "").toLowerCase();
+  if (!type.includes("html")) return false;
+  const body = result?.body;
+  if (!body || body.length > 96 * 1024) return false;
+  const text = body.toString("utf8", 0, 20000);
+  if (!/<html|<!doctype/i.test(text)) return false;
+  return BLOCK_PAGE_SIGNALS.some(re => re.test(text));
+}
 function deviceRefused(result) {
   const status = Number(result?.status || 0);
   if (status === 403 || status === 429 || status === 451) return true;
   if (!status || status >= 500) return false;
-  return !!detectChallenge(result?.body, result?.contentType, status, { server: result?.serverHeader || "" });
+  if (detectChallenge(result?.body, result?.contentType, status, { server: result?.serverHeader || "" })) return true;
+  return looksLikeBlockPage(result);
 }
 function statusRetryClass(status) {
   if (status === 429) return "throttled";
