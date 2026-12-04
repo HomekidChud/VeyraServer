@@ -52,6 +52,33 @@ test('stream accepts the first frame during CDP startup and releases a per-sessi
   assert.ok(calls.some(([name]) => name === 'detach'));
 });
 
+test('each new frame stream records its first frame, including reconnects on the same session', async () => {
+  const bytes = Buffer.from([255, 216, 255, 217]);
+  const cdp = new EventEmitter();
+  const page = new EventEmitter(), session = { page };
+  const callbacks = [];
+  cdp.send = async command => {
+    if (command.endsWith('startScreencast')) cdp.emit('Page.screencastFrame', { sessionId: 1, data: bytes.toString('base64') });
+  };
+  cdp.detach = async () => {};
+  page.context = () => ({ newCDPSession: async () => cdp });
+  for (let streamIndex = 0; streamIndex < 2; streamIndex++) {
+    const res = new EventEmitter();
+    res.set = () => {};
+    res.flushHeaders = () => { res.headersSent = true; };
+    res.write = () => true;
+    res.end = () => { res.writableEnded = true; };
+    const streaming = serveFrames(res, session, framePreset('adaptive'), () => {}, null, (ms, owner) => {
+      callbacks.push({ ms, owner });
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    res.emit('close');
+    await streaming;
+  }
+  assert.equal(callbacks.length, 2);
+  assert.ok(callbacks.every(item => item.owner === session && item.ms >= 0));
+});
+
 test('live input returns without a screenshot; metadata and verification are checked independently', async () => {
   const browser = new BrowserEngine({}, async () => {});
   const pressed = [];

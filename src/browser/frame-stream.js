@@ -42,7 +42,7 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
   const page = session.page;
   try { res.socket?.setNoDelay?.(true); } catch {}
   let cdp, pulse, fallback, started = false, subscribed = false, done = false, sentFrame = false, blockedAt = 0, first;
-  let lastNative = 0, lastWrite = 0, capturing = false;
+  let lastNative = 0, lastWrite = 0, capturing = false, firstFrameRecorded = false;
   const streamStartedAt = performance.now();
   let finish;
   const finished = new Promise(resolve => { finish = resolve; });
@@ -57,7 +57,8 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
     if (!Buffer.isBuffer(bytes) || !permit(bytes.length, !!blockedAt || res.writableNeedDrain)) return;
     sentFrame = true;
     lastWrite = performance.now();
-    if (!session.frameFirstFrameMs) {
+    if (!firstFrameRecorded) {
+      firstFrameRecorded = true;
       session.frameFirstFrameMs = Math.round(lastWrite - streamStartedAt);
       session.frameFirstFrameAt = Date.now();
       try { onFirstFrame?.(session.frameFirstFrameMs, session); } catch {}
