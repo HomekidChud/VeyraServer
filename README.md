@@ -341,6 +341,23 @@ The fixed session limit is disabled by default (`SESSION_TIME_LIMIT_MS=0`) so an
 
 Expired session IDs are tombstoned, so clients can't reuse them. `POST /api/session` returns `timeLimitMs` and `expiresAt`; both are `null` for the default no-fixed-limit policy.
 
+### Subscriptions and the relay paywall
+
+Veyra Relay is the only route around a site that refuses Veyra's address, so it is the priced feature. A plan bundles relay access with a session duration.
+
+| Plan | Relay | Session duration |
+| --- | --- | --- |
+| Free | No | The configured guest limit |
+| Plus | Yes | 4 hours |
+| Pro | Yes | 12 hours |
+| Max | Yes | 24 hours |
+
+- `POST /api/session` applies the plan: a paid account gets its plan's duration, a free account keeps the guest limit, and an administrator's comes from the session policy.
+- The relay endpoints answer `402 RELAY_PAYWALL` when the account that owns the pairing code is not entitled, and `410 RELAY_SESSION_GONE` when the code no longer belongs to a live session. `relay/veyra-relay.js` prints the reason and stops instead of retrying.
+- An administrator is never gated: relay always works, and `PUT /api/admin/session-policy` accepts `adminTimeLimitMs: 0`, which means no time limit at all.
+- `GET`, `PUT` and `DELETE /api/admin/subscriptions/:account` assign a plan or return an account to Free. `:account` may be a user id or the sign-in email; the body takes `{"plan":"plus"}` and an optional `"sessionMinutes"` override, where `0` means forever.
+- Assignments live in `$VEYRA_DATA_DIR/subscriptions.json` and are mirrored to MongoDB (`subscription_state`) when it is configured, so a deploy does not drop a paid plan. The session policy is saved to `session-policy.json` and restored at boot.
+
 ### Admin gating
 
 `/dev`, `/api/config` writes, the session list and console endpoints need an admin.

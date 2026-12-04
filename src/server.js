@@ -36,6 +36,7 @@ const { AccessGate } = require("./core/access-gate");
 const { AccessPolicy } = require("./core/access-policy");
 const { WorkerPool } = require("./core/worker-pool");
 const { MongoStore } = require("./core/mongo-store");
+const { SubscriptionStore, SessionPolicyFile, planList, planKey } = require("./core/subscriptions");
 const youtubeCompat = require("./browser/youtube");
 const { watchVideo, installWatchPlayer } = require("./browser/youtube-watch-player");
 const mediaErrors = require("./browser/media-errors");
@@ -516,9 +517,42 @@ app.use(["/api/resource", "/api/view"], express.raw({ type: () => true, limit: C
 // machine, so the site sees a network address it already trusts. The answer
 // body can be a whole page, so this route parses its own body ahead of the
 // global 256 kB JSON limit.
+// Relay is a paid feature. The pairing code is the browsing session's own id,
+// so the server can answer "whose relay is this" without trusting the relay:
+// the session it belongs to names the account, and the account's plan decides.
+// An administrator is never gated. A code with no live session cannot serve
+// anything anyway, so it is refused rather than queued.
+function relayAccessFor(rawCode) {
+  const code = normalizeRelayCode(rawCode);
+  if (!code) return { ok: false, status: 400, error: 'Missing relay code.', code: 'RELAY_CODE_REQUIRED' };
+  const sid = deviceEgress.sessionForCode(code);
+  const session = sessionManager.peek(sid);
+  if (!session) {
+    return {
+      ok: false, status: 410, code: 'RELAY_SESSION_GONE',
+      error: 'This pairing code does not belong to a live Veyra session. Open Veyra, copy a fresh code, and start the relay again.'
+    };
+  }
+  const user = session.userId ? authStore.userById(session.userId) : null;
+  const role = session.role === 'admin' || (user && authStore.roleFor(user.email) === 'admin') ? 'admin' : 'user';
+  const access = subscriptions.describe({ userId: session.userId || '', role });
+  if (!access.relay) {
+    return {
+      ok: false, status: 402, code: 'RELAY_PAYWALL', access,
+      error: 'Veyra Relay is part of a paid plan. Upgrade this account, then start the relay again with a fresh code.'
+    };
+  }
+  return { ok: true, code, sid, session, user, role, access };
+}
+function refuseRelay(res, verdict) {
+  res.setHeader('cache-control', 'no-store');
+  return respondError(res, verdict.status, verdict.error, verdict.code, verdict.access ? { plan: verdict.access.plan } : {});
+}
+
 app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req, res) => {
-  const code = normalizeRelayCode(req.query.code);
-  if (!code) return res.status(400).json({ error: 'Missing relay code.' });
+  const verdict = relayAccessFor(req.query.code);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  const code = verdict.code;
   let payload = null;
   try { payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '')); } catch { payload = null; }
   if (!payload || !payload.id) return res.status(400).json({ error: 'Malformed relay answer.' });
@@ -527,8 +561,9 @@ app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req,
 });
 
 app.get('/api/relay/poll', async (req, res) => {
-  const code = normalizeRelayCode(req.query.code);
-  if (!code) return res.status(400).json({ error: 'Missing relay code.' });
+  const verdict = relayAccessFor(req.query.code);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  const code = verdict.code;
   res.setHeader('cache-control', 'no-store');
   const job = await deviceEgress.poll(code, req.query.wait);
   if (!job) return res.status(204).end();
@@ -536,8 +571,10 @@ app.get('/api/relay/poll', async (req, res) => {
 });
 
 app.get('/api/relay/status', (req, res) => {
+  const verdict = relayAccessFor(req.query.code);
+  if (!verdict.ok) return refuseRelay(res, verdict);
   res.setHeader('cache-control', 'no-store');
-  res.json(deviceEgress.status(req.query.code));
+  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true });
 });
 
 // The relay prints this link once it is running so a second computer can join
@@ -570,6 +607,14 @@ const proxyCache = new Map();
 const fetchInflight = new Map();
 const revalidateInflight = new Map();
 const searchCache = new Map();
+const sessionPolicyFile = new SessionPolicyFile({
+  dataDir: CFG.authDataDir,
+  log: (level, source, message) => setImmediate(() => serverLog(level, source, message))
+});
+// An administrator who set a session duration expects it to outlive the
+// process, not just the tab. The saved policy is read once at boot and applied
+// over the defaults; anything unreadable keeps the configured value.
+const savedSessionPolicy = sessionPolicyFile.load();
 const runtimeSessionPolicy = {
   guestTimeLimitMs: CFG.sessionTimeLimitMs,
   adminTimeLimitMs: CFG.adminSessionTimeLimitMs,
@@ -577,8 +622,14 @@ const runtimeSessionPolicy = {
   maxAgeMs: CFG.sessionMaxAgeMs,
   maxSessions: CFG.maxProxySessions
 };
+if (savedSessionPolicy) {
+  for (const key of Object.keys(runtimeSessionPolicy)) {
+    const value = Number(savedSessionPolicy[key]);
+    if (Number.isFinite(value) && value >= 0) runtimeSessionPolicy[key] = value;
+  }
+}
 const sessionManager = new SessionManager({
-  maxSessions: CFG.maxProxySessions, idleTtlMs: CFG.sessionIdleTtlMs, hardTtlMs: CFG.sessionMaxAgeMs, timeLimitMs: CFG.sessionTimeLimitMs,
+  maxSessions: runtimeSessionPolicy.maxSessions, idleTtlMs: runtimeSessionPolicy.idleTtlMs, hardTtlMs: runtimeSessionPolicy.maxAgeMs, timeLimitMs: runtimeSessionPolicy.guestTimeLimitMs,
   maxCookieBytes: CFG.sessionMaxCookieBytes, serverIdleMs: CFG.serverIdleSleepMs,
   log: (level, source, message) => setImmediate(() => serverLog(level, source, message))
 });
@@ -605,6 +656,10 @@ const authStore = new AuthStore({
   dataDir: CFG.authDataDir, secret: CFG.authSecret, tokenTtlMs: CFG.authTokenTtlMs,
   adminEmails: CFG.adminEmails, allowSignup: CFG.authAllowSignup, signupKey: CFG.authSignupKey, persistence: mongoStore, testMode: CFG.testMode,
   
+  log: (level, source, message) => setImmediate(() => serverLog(level, source, message))
+});
+const subscriptions = new SubscriptionStore({
+  dataDir: CFG.authDataDir, persistence: mongoStore,
   log: (level, source, message) => setImmediate(() => serverLog(level, source, message))
 });
 const publisherMedia = createPublisherMedia({
@@ -6140,7 +6195,7 @@ function sessionPolicySummary() {
   };
 }
 app.get('/api/admin/session-policy', requireAdmin, (req, res) => res.json({ ok: true, policy: sessionPolicySummary() }));
-app.put('/api/admin/session-policy', requireAdmin, (req, res) => {
+app.put('/api/admin/session-policy', requireAdmin, async (req, res) => {
   const body = req.body || {};
   const clamp = (value, min, max, label) => {
     const n = Number(value);
@@ -6150,7 +6205,9 @@ app.put('/api/admin/session-policy', requireAdmin, (req, res) => {
   try {
     // Inputs are milliseconds so the API remains unambiguous; the panel uses minutes.
     const guest = clamp(body.guestTimeLimitMs, 0, 7 * 24 * 60 * 60 * 1000, 'Guest session limit');
-    const admin = clamp(body.adminTimeLimitMs, 0, 7 * 24 * 60 * 60 * 1000, 'Admin session limit');
+    // 0 already means "no time limit" to a session, so an administrator can hold
+    // one forever; finite values are bounded generously rather than at a week.
+    const admin = clamp(body.adminTimeLimitMs, 0, 10 * 365 * 24 * 60 * 60 * 1000, 'Admin session limit');
     const idle = clamp(body.idleTtlMs, 60 * 1000, 24 * 60 * 60 * 1000, 'Idle timeout');
     const age = clamp(body.maxAgeMs, 10 * 60 * 1000, 7 * 24 * 60 * 60 * 1000, 'Maximum age');
     const max = clamp(body.maxSessions, 10, 5000, 'Maximum sessions');
@@ -6170,18 +6227,66 @@ app.put('/api/admin/session-policy', requireAdmin, (req, res) => {
       // Do not leave sessions usable until the next sweep after shortening a policy.
       void sessionManager.sweep();
     }
-    serverLog('info', 'SESSION', `Admin updated session policy: guest=${guest}ms admin=${admin}ms idle=${idle}ms age=${age}ms max=${max}${body.applyExisting === true ? `; applied to ${applied} active session(s)` : ''}.`);
+    await sessionPolicyFile.save({ guestTimeLimitMs: guest, adminTimeLimitMs: admin, idleTtlMs: idle, maxAgeMs: age, maxSessions: max, savedBy: 'admin-api' });
+    serverLog('info', 'SESSION', `Admin updated session policy: guest=${guest}ms admin=${admin}ms idle=${idle}ms age=${age}ms max=${max}${body.applyExisting === true ? `; applied to ${applied} active session(s)` : ''}. Saved for the next restart.`);
     res.json({ ok: true, policy: sessionPolicySummary(), appliedExisting: applied });
   } catch (e) { respondError(res, e.status || 400, e.message, e.code || 'SESSION_POLICY_INVALID'); }
 });
+// ----- Subscriptions: what a plan includes -----------------------------------
+// Assigning a plan is an administrator action. The account may be named by id
+// or by the email used to sign in, because that is what an administrator has.
+function accountIdFor(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  const direct = authStore.userById(raw);
+  if (direct) return direct.id;
+  const byEmail = authStore.users.get(authStore.byEmail.get(raw.toLowerCase()));
+  return byEmail?.id || "";
+}
+app.get('/api/admin/subscriptions', requireAdmin, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ok: true, ...subscriptions.report(),
+    sessionPolicy: { adminTimeLimitMs: runtimeSessionPolicy.adminTimeLimitMs, guestTimeLimitMs: runtimeSessionPolicy.guestTimeLimitMs }
+  });
+});
+app.put('/api/admin/subscriptions/:account', requireAdmin, async (req, res) => {
+  await subscriptions.ready;
+  const accountId = accountIdFor(req.params.account);
+  if (!accountId) return respondError(res, 404, 'No account matches that id or email.', 'SUBSCRIPTION_ACCOUNT_UNKNOWN');
+  try {
+    const entry = subscriptions.assign(accountId, req.body?.plan, {
+      sessionMinutes: req.body?.sessionMinutes ?? null,
+      by: req.veyraUser?.email || 'admin-api',
+      note: req.body?.note || ''
+    });
+    res.json({ ok: true, accountId, ...entry });
+  } catch (error) {
+    respondError(res, error.status || 400, error.message, error.code || 'SUBSCRIPTION_INVALID');
+  }
+});
+app.delete('/api/admin/subscriptions/:account', requireAdmin, async (req, res) => {
+  await subscriptions.ready;
+  const accountId = accountIdFor(req.params.account);
+  if (!accountId) return respondError(res, 404, 'No account matches that id or email.', 'SUBSCRIPTION_ACCOUNT_UNKNOWN');
+  const cleared = subscriptions.clear(accountId);
+  res.json({ ok: true, accountId, cleared, plan: subscriptions.planKeyFor(accountId) });
+});
 app.post('/api/session', async (req, res) => {
+  await subscriptions.ready;
   const user = authStore.userFromRequest(req);
   const sid = crypto.randomUUID().replaceAll("-", "");
   const isAdmin = !!(user && authStore.roleFor(user.email) === "admin");
-  const limit = isAdmin ? runtimeSessionPolicy.adminTimeLimitMs : runtimeSessionPolicy.guestTimeLimitMs;
-  const rec = sessionManager.create(sid, { timeLimitMs: limit });
+  const role = isAdmin ? "admin" : "user";
+  // The subscription decides how long a session may live: an administrator's
+  // duration comes from the session policy, a paid plan from its own minutes,
+  // and a free account keeps the configured guest limit.
+  const limitInfo = subscriptions.sessionLimitMsFor({ userId: user?.id || "", role, policy: runtimeSessionPolicy });
+  const rec = sessionManager.create(sid, { timeLimitMs: limitInfo.limitMs });
   rec.userId = user?.id || null;
-  rec.role = isAdmin ? "admin" : "user";
+  rec.role = role;
+  rec.plan = limitInfo.plan;
+  rec.limitSource = limitInfo.source;
 
   rec.incognito = req.body?.incognito === true;
   if (rec.userId && !rec.incognito && mongoStore.enabled) {
@@ -6190,7 +6295,10 @@ app.post('/api/session', async (req, res) => {
       if (cookies) sessionManager.importPlaywrightCookies(sid, cookies);
     } catch {}
   }
-  res.status(201).json({ ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null });
+  res.status(201).json({
+    ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null,
+    plan: subscriptions.describe({ userId: user?.id || "", role }), sessionLimitSource: limitInfo.source
+  });
 });
 // (Removed) /api/handoff/login, /api/handoff/return and
 // /api/handoff/cookies (bookmarklet + paste cookie import). Sign-in and
@@ -6282,10 +6390,15 @@ app.post("/api/gate/admin/login", (req, res) => {
 });
 app.post('/api/auth/signup', (req, res) => { try { res.status(201).json({ ok: true, ...authStore.signup(req.body || {}, clientIp(req), { allowAdminEnrollment: accessGate.isAdminRequest(req) }) }); } catch (e) { authFail(res, e); } });
 app.post('/api/auth/login', (req, res) => { try { res.json({ ok: true, ...authStore.login(req.body || {}, clientIp(req)) }); } catch (e) { authFail(res, e); } });
-app.get('/api/auth/me', requireUser, (req, res) => {
+app.get('/api/auth/me', requireUser, async (req, res) => {
+  await subscriptions.ready;
   const user = req.veyraUser;
-  const admin = authStore.roleFor(user.email) === "admin";
-  res.json({ ok: true, user: authStore.publicUser(user), sessionTimeLimitMs: admin ? runtimeSessionPolicy.adminTimeLimitMs : runtimeSessionPolicy.guestTimeLimitMs });
+  const role = authStore.roleFor(user.email) === "admin" ? "admin" : "user";
+  const limit = subscriptions.sessionLimitMsFor({ userId: user.id, role, policy: runtimeSessionPolicy });
+  res.json({
+    ok: true, user: authStore.publicUser(user), sessionTimeLimitMs: limit.limitMs,
+    plan: subscriptions.describe({ userId: user.id, role }), sessionLimitSource: limit.source
+  });
 });
 app.patch('/api/auth/me', requireUser, (req, res) => { try { res.json({ ok: true, ...authStore.update(req.veyraUser, req.body || {}) }); } catch (e) { authFail(res, e); } });
 app.delete('/api/auth/me', requireUser, (req, res) => { try { authStore.remove(req.veyraUser, req.body?.password); res.json({ ok: true }); } catch (e) { authFail(res, e); } });

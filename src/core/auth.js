@@ -166,6 +166,10 @@ class AuthStore {
     if (email === this.testAdminEmail) return this.testMode && this.users.get(this.byEmail.get(email))?.isTestAdmin ? "admin" : "user";
     return this.adminEmails.has(email) ? "admin" : "user";
   }
+  userById(id) {
+    const user = this.users.get(String(id || ""));
+    return user || null;
+  }
   publicUser(u) {
     return { id: u.id, email: u.email, name: u.name, role: this.roleFor(u.email), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt || null };
   }

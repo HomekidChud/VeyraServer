@@ -124,6 +124,22 @@ class MongoStore {
   async loadSearchDocuments(limit = 20000) { const rows = await this.withDb(db => db.collection("search_documents").find({}, { projection: { _id: 0 } }).sort({ indexedAt: -1 }).limit(Math.max(1, Number(limit) || 1000)).toArray()); return Array.isArray(rows) ? rows : []; }
   async upsertSearchDocument(doc) { if (!doc?.url) return; const safe = { ...doc, termFreq: Object.fromEntries(doc.termFreq instanceof Map ? doc.termFreq.entries() : Object.entries(doc.termFreq || {})) }; delete safe._id; this.stats.writes += 1; void this.withDb(db => db.collection("search_documents").updateOne({ url: safe.url }, { $set: safe }, { upsert: true })); }
   async deleteSearchDocument(url) { if (!url) return; this.stats.writes += 1; void this.withDb(db => db.collection("search_documents").deleteOne({ url })); }
+  // Plan assignments are the one piece of account state a deploy must not drop:
+  // a container's filesystem is replaced, while a paid plan is not.
+  async loadSubscriptions() {
+    this.stats.reads += 1;
+    const doc = await this.withDb(db => db.collection("subscription_state").findOne({ id: "global" }, { projection: { _id: 0 } }));
+    if (!doc) return null;
+    this.stats.hits += 1;
+    return { accounts: doc.accounts || {}, updatedAt: doc.updatedAt || null };
+  }
+  async saveSubscriptions(state) {
+    if (!state || typeof state.accounts !== "object") return false;
+    const doc = { id: "global", accounts: state.accounts, updatedAt: state.updatedAt || new Date().toISOString() };
+    this.stats.writes += 1;
+    void this.withDb(db => db.collection("subscription_state").updateOne({ id: "global" }, { $set: doc }, { upsert: true }));
+    return true;
+  }
   async saveCrawlSummary(job) { if (!job?.id) return; const doc = { id: String(job.id), root: job.root, createdAt: job.createdAt, startedAt: job.startedAt || null, finishedAt: job.finishedAt || null, status: job.status, statusText: job.statusText, pageAccelerator: !!job.pageAccelerator, counts: job.counts || {}, resourceCount: job.resources?.length || 0, linkCount: job.links?.length || 0, expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) }; this.stats.writes += 1; void this.withDb(db => db.collection("crawl_runs").updateOne({ id: doc.id }, { $set: doc }, { upsert: true })); }
   async getLatestCrawlSummary(root) {
     if (!root) return null;
