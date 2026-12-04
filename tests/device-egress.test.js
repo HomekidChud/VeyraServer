@@ -85,5 +85,13 @@ const CODE = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
   now += 31 * 60_000;
   assert.equal(relay.hostMarked("sid-1", "krunker.io"), false, "host memory expires");
 
+  // The relay code names the session it answers for, which is what lets the
+  // server decide whether that session's plan includes relay.
+  relay.pairSession("session-abc", CODE);
+  assert.equal(relay.codeForSession("session-abc"), CODE, "a paired session reports its relay code");
+  assert.equal(relay.sessionForCode(CODE), "session-abc", "a paired code resolves back to its session");
+  const unpaired = "ffffffffffffffffffffffffffffffff";
+  assert.equal(relay.sessionForCode(unpaired), unpaired, "an unpaired code is its own session id");
+
   console.log("VeyraServer device egress checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

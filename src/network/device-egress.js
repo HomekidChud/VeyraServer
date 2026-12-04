@@ -139,6 +139,17 @@ class DeviceEgress {
     return entry.code;
   }
 
+  /**
+   * The session a relay code answers for. A browser that never re-paired keeps
+   * its session id as the code, so an unmatched code is its own session id.
+   */
+  sessionForCode(code) {
+    const key = normalizeRelayCode(code);
+    if (!key) return "";
+    for (const [sid, entry] of this.sessions) if (entry?.code === key) return sid;
+    return key;
+  }
+
   /** Record that this session's host was refused upstream, so later requests skip the direct attempt. */
   markHost(sessionId, host) {
     if (!sessionId || !host) return;

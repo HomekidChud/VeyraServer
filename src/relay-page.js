@@ -147,6 +147,7 @@ function relayJoinPage() {
         <button type="button" data-copy="cmd-run">Copy</button>
       </div>
       <p class="note">Leave it running while you browse. Ctrl+C stops it and leaves nothing behind.</p>
+      <p class="note">Relay is included with paid plans. If this session's account is not on one, the relay says so and stops.</p>
     </div>
 
     <div class="warn">

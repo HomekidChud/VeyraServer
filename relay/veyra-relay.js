@@ -21,6 +21,11 @@
  * computer shows the exact command to run there, so a second machine can carry
  * requests for the same session without copying the code by hand. Treat the
  * link as a secret: whoever holds the code can answer for that session.
+ *
+ * Relay is a paid feature. The server checks the plan of the account that owns
+ * the session this code belongs to, and answers 402 when that plan does not
+ * include it; the relay then explains what happened and stops instead of
+ * retrying forever. An administrator account always has it.
  */
 
 const os = require("node:os");
@@ -103,10 +108,26 @@ function respond(url, status, bytes, ms) {
   say(`→   ${status}  ${host}  ${(bytes / 1024).toFixed(1)} kB  ${ms} ms`);
 }
 
+// A refusal that waiting cannot fix: the plan does not include relay, or the
+// session behind the code is gone. Both stop the program with an explanation.
+class RelayRefused extends Error {
+  constructor(status, payload) {
+    super(String(payload?.error || `Server answered ${status}`));
+    this.status = status;
+    this.reason = String(payload?.code || "");
+  }
+}
+
+async function refusal(response) {
+  const payload = await response.json().catch(() => null);
+  return new RelayRefused(response.status, payload);
+}
+
 async function pollOnce() {
   const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000`;
   const response = await fetch(url, { headers: { accept: "application/json" } });
   if (response.status === 204) return null;
+  if (response.status === 402 || response.status === 410) throw await refusal(response);
   if (!response.ok) throw new Error(`Server answered ${response.status}`);
   const payload = await response.json().catch(() => null);
   return payload && payload.job ? payload.job : null;
@@ -129,10 +150,39 @@ async function poller(index) {
       const result = await runJob(job);
       await answer(job, result);
     } catch (error) {
+      if (error instanceof RelayRefused && !refusalPrinted) {
+        refusalPrinted = true;
+        process.stderr.write(`${refusalMessage(error)}\n`);
+        process.exit(1);
+      }
       say(`!   relay connection problem (${error && error.message || error}) — retrying`);
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
   }
+}
+
+let refusalPrinted = false;
+
+function refusalMessage(error) {
+  if (error.reason === "RELAY_SESSION_GONE") {
+    return [
+      "",
+      "  That pairing code no longer belongs to a live Veyra session.",
+      "  Open Veyra, copy a fresh code from Settings → Your network, and run the relay again.",
+      ""
+    ].join("\n");
+  }
+  return [
+    "",
+    "  Veyra Relay is part of a paid plan.",
+    "",
+    "  This session's account is on the free plan, so the server will not send it",
+    "  any requests. Upgrade the account in Veyra, then start the relay again with",
+    "  a fresh code. Administrators always have relay.",
+    "",
+    `  Server said: ${error.message}`,
+    ""
+  ].join("\n");
 }
 
 async function main() {
@@ -153,8 +203,11 @@ async function main() {
   say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
   say(`share  ${server}/relay#code=${code}`);
   say("       open that link on another computer to run a relay for this same session");
-  const health = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } })
-    .then(r => r.ok ? r.json() : null).catch(() => null);
+  const healthResponse = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } }).catch(() => null);
+  if (healthResponse && (healthResponse.status === 402 || healthResponse.status === 410)) {
+    throw await refusal(healthResponse);
+  }
+  const health = healthResponse && healthResponse.ok ? await healthResponse.json().catch(() => null) : null;
   if (!health) {
     say("!   cannot reach the server — check your connection, but I will keep trying");
   } else {
@@ -164,6 +217,10 @@ async function main() {
 }
 
 main().catch(error => {
+  if (error instanceof RelayRefused) {
+    process.stderr.write(refusalMessage(error));
+    process.exit(1);
+  }
   process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
   process.exit(1);
 });
