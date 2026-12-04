@@ -995,7 +995,7 @@ class BrowserEngine {
   }
 
   summary(s) {
-    return { id: s.id, canonicalUrl: safeUrl(s.page?.url()) || s.canonicalUrl, title: s.title || '', status: s.status, lastError: s.error || '' };
+    return { id: s.id, canonicalUrl: safeUrl(s.page?.url()) || s.canonicalUrl, title: s.title || '', status: s.status, navigationActive: !!s.navigationActive, lastError: s.error || '' };
   }
 
   public(s) {

@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { once, EventEmitter } = require('node:events');
 const { createServer } = require('node:http');
+const { loadConfig, applyToProcessEnv } = require('../src/config');
 const { MEDIA_TYPE, framePreset, framePacer, frameRecord, serveFrames } = require('../src/browser/frame-stream');
 const { BrowserEngine } = require('../src/browser/browser-engine');
 
@@ -10,7 +11,9 @@ test('frame packets and bitrate reject malformed presets, byte bursts, and queue
   assert.equal(wire.readUInt32BE(0), 3);
   assert.deepEqual([...wire.subarray(4)], [1, 2, 3]);
   assert.equal(framePreset('__proto__'), framePreset('adaptive'));
+  assert.deepEqual([framePreset('adaptive').width, framePreset('adaptive').height], [960, 576]);
   assert.ok(framePreset('sharp').width > framePreset('responsive').width);
+  assert.deepEqual([framePreset('sharp').width, framePreset('sharp').height], [1365, 820]);
   let clock = 0;
   const permit = framePacer(framePreset('responsive'), () => clock);
   assert.equal(permit(760_000), true);
@@ -20,6 +23,36 @@ test('frame packets and bitrate reject malformed presets, byte bursts, and queue
   assert.equal(permit(100_000), false);
   clock = 1000;
   assert.equal(permit(100_000), true);
+});
+
+test('512 MB config defaults disable warm Chromium and honor explicit overrides', () => {
+  const previous = process.env.MEMORY_LIMIT_MB;
+  process.env.MEMORY_LIMIT_MB = '512';
+  try {
+    const cfg = loadConfig({ env: { VEYRA_PLAN: 'free' }, file: '/nonexistent/veyra-test-config.json' });
+    assert.equal(cfg.envDefaults.BROWSER_KEEP_WARM, 'false');
+    assert.equal(cfg.envDefaults.BROWSER_WARM_IDLE_MS, '60000');
+    const overridden = applyToProcessEnv(cfg, { BROWSER_KEEP_WARM: 'true', BROWSER_WARM_IDLE_MS: '900000' });
+    assert.equal(overridden.applied.BROWSER_KEEP_WARM, undefined);
+    assert.equal(overridden.overriddenByEnv.BROWSER_KEEP_WARM, true);
+    assert.equal(overridden.overriddenByEnv.BROWSER_WARM_IDLE_MS, true);
+    const largerPlanOn512Mb = loadConfig({ env: { VEYRA_PLAN: 'standard' }, file: '/nonexistent/veyra-test-config.json' });
+    assert.equal(largerPlanOn512Mb.detected.ramMb, 512);
+    assert.equal(largerPlanOn512Mb.envDefaults.BROWSER_KEEP_WARM, 'false');
+    assert.equal(largerPlanOn512Mb.envDefaults.BROWSER_WARM_IDLE_MS, '60000');
+  } finally {
+    if (previous === undefined) delete process.env.MEMORY_LIMIT_MB;
+    else process.env.MEMORY_LIMIT_MB = previous;
+  }
+});
+
+test('browser session summaries expose navigation readiness for safe cookie handoff', () => {
+  const browser = new BrowserEngine({}, async () => {});
+  const summary = browser.summary({ id: 'handoff', page: null, canonicalUrl: 'https://chatgpt.com/', title: 'ChatGPT', status: 'NORMAL', navigationActive: true });
+  assert.equal(summary.status, 'NORMAL');
+  assert.equal(summary.navigationActive, true);
+  const ready = browser.summary({ id: 'handoff', page: null, canonicalUrl: 'https://chatgpt.com/', title: 'ChatGPT', status: 'NORMAL', navigationActive: false });
+  assert.equal(ready.navigationActive, false);
 });
 
 test('stream accepts the first frame during CDP startup and releases a per-session lease', async () => {
@@ -45,10 +78,14 @@ test('stream accepts the first frame during CDP startup and releases a per-sessi
   assert.equal(writes[0].readUInt32BE(), 0);
   assert.deepEqual(writes[1].subarray(4), bytes);
   assert.deepEqual(calls.find(([name]) => name.endsWith('Ack'))[1], { sessionId: 23 });
+  assert.deepEqual(calls.find(([name]) => name.endsWith('startScreencast'))[1], {
+    format: 'jpeg', quality: 62, maxWidth: 960, maxHeight: 576, everyNthFrame: 2
+  });
   res.emit('close');
   await streaming;
   assert.equal(session.frameLease, null);
   assert.equal(cdp.listenerCount('Page.screencastFrame'), 0);
+  assert.ok(calls.some(([name]) => name === 'Page.stopScreencast'));
   assert.ok(calls.some(([name]) => name === 'detach'));
 });
 

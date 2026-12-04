@@ -3,7 +3,7 @@ const { performance } = require('node:perf_hooks');
 const MEDIA_TYPE = 'application/vnd.veyra.jpeg-stream';
 const MAX_FRAME_BYTES = 768 * 1024;
 const PRESETS = Object.freeze({
-  adaptive: { width: 1280, height: 768, quality: 62, fps: 30, bytesPerSecond: 2_500_000 },
+  adaptive: { width: 960, height: 576, quality: 62, fps: 30, bytesPerSecond: 2_500_000 },
   responsive: { width: 960, height: 578, quality: 55, fps: 30, bytesPerSecond: 1_200_000 },
   sharp: { width: 1365, height: 820, quality: 78, fps: 30, bytesPerSecond: 4_000_000 }
 });
@@ -86,7 +86,7 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
     cdp.on('Page.screencastFrame', frame);
     page.once('close', stop);
     started = true;
-    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: preset.quality, maxWidth: preset.width, maxHeight: preset.height, everyNthFrame: 1 });
+    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: preset.quality, maxWidth: preset.width, maxHeight: preset.height, everyNthFrame: Math.max(1, Math.ceil(60 / preset.fps)) });
     if (done || res.destroyed) return;
     checkLive();
     res.set({

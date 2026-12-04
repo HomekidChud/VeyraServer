@@ -272,6 +272,13 @@ function loadConfig({ env = process.env, file = CONFIG_PATH } = {}) {
     SESSION_IDLE_TTL_MS: caps.sessionIdleMs,
     MEMORY_LIMIT_MB: detected.ramMb || plan.ramMb
   }, `plan:${plan.key}`);
+  // A Veyra plan can exceed the actual Render container (for example, a
+  // mismatched service env on a 512 MB lane). Never keep Chromium resident
+  // based on the larger declared plan when the detected cgroup is smaller.
+  const effectiveRamMb = detected.ramMb > 0 ? Math.min(detected.ramMb, plan.ramMb) : plan.ramMb;
+  if (effectiveRamMb <= 512) {
+    put({ BROWSER_KEEP_WARM: false, BROWSER_WARM_IDLE_MS: 60000 }, `plan:${plan.key}`);
+  }
   put(safe.env, "veyra.config.json env");
   put(envLayer.env, `environments.${envName}.env`);
 
