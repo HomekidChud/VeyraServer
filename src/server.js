@@ -9582,15 +9582,21 @@ async function resolveEscapedChunk(sid, relative, pageUrl) {
   const allDirs = scriptDirsBySession.get(sid) || [];
   const pool = allDirs.length ? [...allDirs, ...scriptDirsRecent] : scriptDirsRecent;
   const dirs = [...new Set([...pool.filter(dir => new URL(dir).origin === origin), ...pool.filter(dir => new URL(dir).origin !== origin)])];
-  for (const dir of dirs.slice(0, 6)) {
-    let candidate; try { candidate = normalizeUrl(new URL(relative, dir).href); } catch { continue; }
-    if (!candidate) continue;
-    try {
-      const probe = await fetchCached(candidate, { method: "HEAD", sessionId: sid, retries: 0, limit: 0, timeout: Math.min(CFG.requestTimeoutMs, 6000), noCache: true });
-      if (probe.status < 400) return candidate;
-    } catch {}
-  }
-  return null;
+  const candidates = dirs.slice(0, 6).map(dir => {
+    try { return normalizeUrl(new URL(relative, dir).href); } catch { return null; }
+  }).filter(Boolean);
+  // A sequential probe made a missing ChatGPT/module chunk wait up to six
+  // upstream timeouts. Probe the small candidate set concurrently and cap each
+  // request; the first valid response wins, otherwise normal fallback proceeds.
+  const probes = candidates.map(async candidate => {
+    const probe = await fetchCached(candidate, {
+      method: "HEAD", sessionId: sid, retries: 0, limit: 0,
+      timeout: Math.min(CFG.requestTimeoutMs, 1800), noCache: true
+    });
+    if (probe.status >= 400) throw new Error("Escaped chunk candidate not found");
+    return candidate;
+  });
+  try { return await Promise.any(probes); } catch { return null; }
 }
 // Multiple tabs can share a session. Recover only complete routing pairs
 // from this request or its own referer, never another tab's last page.
