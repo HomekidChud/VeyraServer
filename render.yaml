@@ -88,10 +88,10 @@ services:
         value: "false"
       - key: YT_MAX_HEIGHT
         value: "360"
-      # Five minutes gives the mobile page enough time to initialize and
-      # prevents the old two-minute hard expiry during normal browsing.
+      # Keep the fixed session limit disabled by default. Sessions are still
+      # bounded by the inactivity and hard-age safety policies.
       - key: SESSION_TIME_LIMIT_MS
-        value: "300000"
+        value: "0"
       # Keep in sync with `plan:` above (npm run config -- plan <name> does both).
       # "auto" also works: Veyra detects the instance's RAM/CPU from cgroups.
       - key: VEYRA_ENV

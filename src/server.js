@@ -381,9 +381,11 @@ const CFG = Object.freeze({
   
   
   adminGate: boolEnv("VEYRA_ADMIN_GATE", true),
-  // Two minutes is shorter than a normal mobile browsing interaction and
-  // caused an otherwise healthy YouTube tab to become unusable mid-load.
-  sessionTimeLimitMs: numberEnv("SESSION_TIME_LIMIT_MS", 5 * 60 * 1000, 0, 7 * 24 * 60 * 60 * 1000),
+  // A fixed five-minute guest limit deleted active tabs while users were
+  // still browsing (especially streamed ChatGPT/Chromium pages). Keep the
+  // fixed limit opt-in; the normal safety boundaries remain the 30-minute
+  // inactivity TTL and 24-hour hard session age below.
+  sessionTimeLimitMs: numberEnv("SESSION_TIME_LIMIT_MS", 0, 0, 7 * 24 * 60 * 60 * 1000),
   
   adminSessionTimeLimitMs: 10 * 60 * 1000,
   authSecret: process.env.VEYRA_AUTH_SECRET || "",
@@ -1244,9 +1246,12 @@ function sendSessionExpired(req, res, mode, sid) {
   res.setHeader("Cache-Control", "no-store");
   if (mode !== "view") return respondError(res, 410, "This Veyra session reached its time limit and was deleted.", "SESSION_EXPIRED", { sessionId: sid });
   const limit = Math.round(CFG.sessionTimeLimitMs / 1000);
+  const policyText = limit > 0
+    ? `Veyra sessions last ${limit >= 60 ? `${Math.round(limit / 60)} minute${limit >= 120 ? "s" : ""}` : `${limit} seconds`}.`
+    : "This Veyra session was deleted after reaching an inactivity or maximum-age safety limit.";
   res.status(410).type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Session ended</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1014;color:#e8eaee;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:32px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{color:#9aa1ad;margin:0}</style></head>
-<body><main><h1>Session ended</h1><p>Veyra sessions last ${limit >= 60 ? `${Math.round(limit / 60)} minute${limit >= 120 ? "s" : ""}` : `${limit} seconds`}. This one has been deleted along with its cookies and history. Start a new session to keep browsing.</p></main>
+<body><main><h1>Session ended</h1><p>${policyText} This one has been deleted along with its cookies and history. Start a new session to keep browsing.</p></main>
 <script>try{top.postMessage({type:"veyra:session-expired",sessionId:${JSON.stringify(sid)}},"*")}catch(e){}</script></body></html>`);
 }
 function safeMethod(method) { return ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"].includes(String(method || "").toUpperCase()); }

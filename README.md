@@ -333,13 +333,13 @@ These are the `/api/auth/*` endpoints: signup, login, me, logout-all and sync.
 
 ### Session time limit
 
-Every session is hard-deleted after `SESSION_TIME_LIMIT_MS`, which defaults to 300000 (5 minutes). Deletion covers:
+The fixed session limit is disabled by default (`SESSION_TIME_LIMIT_MS=0`) so an active browsing session is not deleted after five minutes. Sessions are still protected by the 30-minute inactivity TTL and 24-hour hard-age limit. If a fixed limit is configured, deletion covers:
 
 - cookies
 - the Chromium context
 - the VPN tunnel
 
-Expired session IDs are tombstoned, so clients can't reuse them. `POST /api/session` returns `timeLimitMs` and `expiresAt`.
+Expired session IDs are tombstoned, so clients can't reuse them. `POST /api/session` returns `timeLimitMs` and `expiresAt`; both are `null` for the default no-fixed-limit policy.
 
 ### Admin gating
 
@@ -377,7 +377,7 @@ The browser admin panel manages a single server's access policy. The policy endp
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SESSION_TIME_LIMIT_MS` | `300000` | Max session lifetime before auto-delete |
+| `SESSION_TIME_LIMIT_MS` | `0` | Optional fixed session lifetime before auto-delete; `0` disables the fixed limit |
 | `VEYRA_AUTH_SECRET` | random per boot | Token signing key. **Set this**, or everyone is signed out on restart |
 | `VEYRA_DATA_DIR` | `./data` | Where `users.json` is stored. Point it at a Render persistent disk |
 | `VEYRA_ALLOW_SIGNUP` | `true` | Set `false` to close registration |
