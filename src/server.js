@@ -611,8 +611,14 @@ function relayAppUrl() {
   // VEYRA_FRONTEND_URL may already point at the app directory, so joining a
   // second /web/ produced /web/web/ and led nowhere.
   const base = String(CFG.frontendUrl || "").replace(/\/+$/, "");
-  if (!base) return "https://homekidchud.github.io/VeyraBrowser/web/";
-  return /\/web$/i.test(base) ? `${base}/` : `${base}/web/`;
+  const appRoot = !base
+    ? "https://homekidchud.github.io/VeyraBrowser/web"
+    : (/\/web$/i.test(base) ? base : `${base}/web`);
+  // A pairing link has to open the browser, not the app's landing page. The
+  // router serves "/" as marketing copy, so a #relay fragment there is read
+  // and then dropped when the visitor never enters the browser — the link
+  // looked like it did nothing and the session kept its own unused relay code.
+  return `${appRoot}/browse`;
 }
 app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
   // Keep the exact bytes for versioned request signatures (v3). Bounded by the
@@ -620,22 +626,6 @@ app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
   if (buf && buf.length) req.rawBody = buf;
 } }));
 app.use(express.urlencoded({ extended: false, limit: CFG.maxFormBodyBytes }));
-// A pairing link carries the code and secret of a relay that is already
-// running. The app hands them back here, so its own session uses that relay
-// instead of the visitor repeating the code by hand. Holding both values is the
-// same access the link already grants; the plan is checked against the session
-// that owns the code, not the caller.
-app.post('/api/session/:sid/relay/pair', (req, res) => {
-  const sid = normalizeSessionId(req.params.sid);
-  if (!sid || !sessionManager.peek(sid)) {
-    return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
-  }
-  const verdict = relayAccessFor(req.body?.code, req);
-  if (!verdict.ok) return refuseRelay(res, verdict);
-  deviceEgress.pairSession(sid, verdict.code);
-  res.setHeader('cache-control', 'no-store');
-  res.json({ ok: true, code: verdict.code, paired: true, status: deviceEgress.status(verdict.code) });
-});
 
 // ---------- Versioned API surface ----------
 // /api/v1 is the public platform API (API keys). The browsing API is versioned
@@ -686,6 +676,28 @@ app.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
   req.url = "/api" + suffix + query;
   return enforceVersionAuth(req, res, next);
+});
+// A pairing link carries the code and secret of a relay that is already
+// running. The app hands them back here, so its own session uses that relay
+// instead of the visitor repeating the code by hand. Holding both values is the
+// same access the link already grants; the plan is checked against the session
+// that owns the code, not the caller.
+// This route must be registered after the version router above: Express
+// continues from the next layer after a rewrite, so a handler declared before
+// it can never match /api/v2/session/:sid/relay/pair. That is the endpoint the
+// app calls (it upgrades every session route once it holds the secret), and
+// registering the handler earlier made pairing answer "Unknown Veyra API
+// route" and left the session on its own unused relay code.
+app.post('/api/session/:sid/relay/pair', (req, res) => {
+  const sid = normalizeSessionId(req.params.sid);
+  if (!sid || !sessionManager.peek(sid)) {
+    return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  }
+  const verdict = relayAccessFor(req.body?.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  deviceEgress.pairSession(sid, verdict.code);
+  res.setHeader('cache-control', 'no-store');
+  res.json({ ok: true, code: verdict.code, paired: true, status: deviceEgress.status(verdict.code) });
 });
 // Legacy (unversioned) session routes still work, but only with the session
 // secret. A session id alone must never read a cookie jar or drive a session.

@@ -52,7 +52,7 @@ Object.assign(process.env, {
     // The pairing page hands the fragment to the app instead of printing commands.
     const [pageStatus, page] = await request("/relay");
     assert.equal(pageStatus, 200);
-    assert.ok(String(page).includes("https://app.example.test/web/"), "the page targets the app");
+    assert.ok(String(page).includes("https://app.example.test/web/browse"), "the page targets the browser, not the app's landing page");
     assert.equal(String(page).includes("/web/web/"), false, "the app path is joined once, not twice");
     assert.ok(String(page).includes("#relay="), "the pairing is carried in the fragment the app reads");
     assert.equal(/veyra-relay\.js --code/.test(String(page)), false, "the page no longer prints the run command");
@@ -85,6 +85,17 @@ Object.assign(process.env, {
     assert.equal(pairedStatus, 200, "the pairing link pairs the new session");
     assert.equal(paired.paired, true);
     assert.equal(paired.code, own.relay.code);
+
+    // The app upgrades session routes to /api/v2 once it holds the secret, so
+    // the versioned spelling is the one a pairing link actually calls. It used
+    // to miss the route and answer "Unknown Veyra API route".
+    const [versionedStatus, versioned] = await request(`/api/v2/session/${target.sessionId}/relay/pair`, {
+      ...auth, json: { code: own.relay.code },
+      "X-Veyra-Relay-Secret": own.relay.secret,
+      "X-Veyra-Session-Secret": target.sessionSecret
+    });
+    assert.equal(versionedStatus, 200, "the versioned pairing route the app calls resolves");
+    assert.equal(versioned.paired, true);
 
     const [statusCode, status] = await request(`/api/relay/status?code=${encodeURIComponent(own.relay.code)}&secret=${encodeURIComponent(own.relay.secret)}`);
     assert.equal(statusCode, 200, "the paired relay answers for the code");
