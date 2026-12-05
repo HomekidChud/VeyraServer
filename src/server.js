@@ -599,18 +599,40 @@ app.get('/api/relay/status', (req, res) => {
 
 // The relay prints this link once it is running so a second computer can join
 // the same session without typing the code. The code travels in the fragment,
-// which never reaches the server, and the page only renders local commands.
+// which never reaches the server, so the page hands it to the app in the
+// browser: the app opens with the pairing already attached and browses through
+// the relay that is already running.
 app.get(["/relay", "/relay/"], (req, res) => {
   res.setHeader("cache-control", "no-store");
   res.setHeader("referrer-policy", "no-referrer");
-  res.type("html").send(relayJoinPage());
+  res.type("html").send(relayJoinPage({ appUrl: relayAppUrl() }));
 });
+function relayAppUrl() {
+  return `${String(CFG.frontendUrl || "").replace(/\/+$/, "")}/web/`;
+}
 app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
   // Keep the exact bytes for versioned request signatures (v3). Bounded by the
   // same 256 kB parser limit, so this is not an unbounded body copy.
   if (buf && buf.length) req.rawBody = buf;
 } }));
 app.use(express.urlencoded({ extended: false, limit: CFG.maxFormBodyBytes }));
+// A pairing link carries the code and secret of a relay that is already
+// running. The app hands them back here, so its own session uses that relay
+// instead of the visitor repeating the code by hand. Holding both values is the
+// same access the link already grants; the plan is checked against the session
+// that owns the code, not the caller.
+app.post('/api/session/:sid/relay/pair', (req, res) => {
+  const sid = normalizeSessionId(req.params.sid);
+  if (!sid || !sessionManager.peek(sid)) {
+    return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  }
+  const verdict = relayAccessFor(req.body?.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  deviceEgress.pairSession(sid, verdict.code);
+  res.setHeader('cache-control', 'no-store');
+  res.json({ ok: true, code: verdict.code, paired: true, status: deviceEgress.status(verdict.code) });
+});
+
 // ---------- Versioned API surface ----------
 // /api/v1 is the public platform API (API keys). The browsing API is versioned
 // separately: v2 proves the caller holds the session secret, v3 signs each
