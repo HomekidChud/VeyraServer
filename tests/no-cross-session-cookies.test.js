@@ -49,7 +49,9 @@ const { app, sessionManager } = require("../src/server");
     }
 
     // 2: the challenge card must not offer the bookmarklet or the paste form.
-    const sid = sessionManager.create({ incognito: false });
+    const sid = require("node:crypto").randomUUID().replaceAll("-", "");
+    sessionManager.create(sid);
+    const secret = { "x-veyra-session-secret": sessionManager.peek(sid).secret };
     const card = await fetch(`${base}/api/view?url=${encodeURIComponent("https://blocked.example/")}&sid=${sid}`, {
       headers: { "accept": "text/html" }
     });
@@ -61,11 +63,11 @@ const { app, sessionManager } = require("../src/server");
     assert.ok(!/Import session/.test(body), "the cookie paste form must be gone");
 
     // 3: the session's own cookie API still works (display + clear only).
-    let r = await fetch(`${base}/api/session/${sid}/cookies?host=github.com`);
+    let r = await fetch(`${base}/api/session/${sid}/cookies?host=github.com`, { headers: secret });
     assert.equal(r.status, 200, "the session cookie listing endpoint must keep working");
     const j = await r.json();
     assert.ok(Array.isArray(j.cookies), "cookie listing must return an array");
-    r = await fetch(`${base}/api/session/${sid}/cookies?host=github.com`, { method: "DELETE" });
+    r = await fetch(`${base}/api/session/${sid}/cookies?host=github.com`, { method: "DELETE", headers: secret });
     assert.equal(r.status, 200, "the session cookie clearing endpoint must keep working");
 
     console.log("no-cross-session-cookies regression tests passed");
