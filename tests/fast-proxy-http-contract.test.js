@@ -95,7 +95,7 @@ async function upstreamContract() {
 
 async function routeContract() {
   const sid = "http-contract-fixture-01";
-  sessionManager.touch(sid);
+  if (!sessionManager.peek(sid)) sessionManager.create(sid);
   const calls = [];
   const css = "body{background:url('/image.svg')}".repeat(80);
   let eventSource;

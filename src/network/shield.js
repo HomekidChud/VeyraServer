@@ -14,11 +14,11 @@ const TRAVERSAL_RE = /(?:\.\.[\\/]|%2e%2e(?:%2f|%5c|\/)|%252e%252e|\x00|%00)/i;
 const PREVIEW_BOT_RE = /(?:facebookexternalhit|facebot|twitterbot|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|linkedinbot|skypeuripreview|redditbot|embedly|pinterestbot|vkshare|iframely|mastodon|bluesky|cardyb|applebot|googlebot|bingbot|duckduckbot|yandexbot|baiduspider|petalbot|google-inspectiontool|snapchat|viber|line-poker|kakaotalk-scrap|zoominfobot|opengraph|metainspector)/i;
 
 function clientIp(req) {
-  
-  const edge = String(req.get?.("cf-connecting-ip") || req.get?.("true-client-ip") || "").trim();
-  if (edge) return edge.replace(/^::ffff:/, "").slice(0, 64);
-  const xff = String(req.get?.("x-forwarded-for") || req.headers?.["x-forwarded-for"] || "").split(",")[0].trim();
-  return (xff || String(req.socket?.remoteAddress || "")).replace(/^::ffff:/, "").slice(0, 64) || "unknown";
+  // req.ip is resolved by Express with an explicit one-hop trust setting, so a
+  // client-supplied X-Forwarded-For / CF-Connecting-IP cannot choose its own
+  // bucket. Reading those headers directly made every per-IP limit optional.
+  const ip = String(req.ip || req.socket?.remoteAddress || "").trim();
+  return ip.replace(/^::ffff:/, "").slice(0, 64) || "unknown";
 }
 function isPreviewBot(ua) { return PREVIEW_BOT_RE.test(String(ua || "")); }
 

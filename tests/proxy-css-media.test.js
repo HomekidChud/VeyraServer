@@ -6,7 +6,7 @@ const { test } = require("node:test");
 process.env.GATE_ENABLED = "false";
 process.env.PROXY_PASSTHROUGH_BINARY = "true";
 process.env.VEYRA_CHROMIUM_ENABLED = "false";
-const { app, fetchBuffer, rewriteCssText, rewriteHtml, makeResourceUrl } = require("../src/server");
+const { app, fetchBuffer, rewriteCssText, rewriteHtml, makeResourceUrl, sessionManager } = require("../src/server");
 const origin = "https://93.184.216.34";
 const sid = "cssmediafixturetest12345";
 
@@ -39,6 +39,8 @@ test("initial video and nested source URLs are routed without changing signed qu
   assert.equal($("#blob").attr("src"), "blob:https://93.184.216.34/fixture");
   assert.equal($("#empty").attr("src"), "");
 });
+
+if (!sessionManager.peek(sid)) sessionManager.create(sid);
 
 test("Fast Proxy rewrites complete HLS playlists but passes byte ranges through unchanged", async () => {
   const server = app.listen(0, "127.0.0.1");

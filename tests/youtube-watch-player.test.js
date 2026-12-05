@@ -27,8 +27,8 @@ function route({ target = url, session = sid, enabled = true } = {}) {
   return `${base}/api/view?url=${encodeURIComponent(target)}&sid=${session}${enabled ? "&__veyra_youtube_inline=1" : ""}`;
 }
 before(async () => {
-  sessionManager.touch(sid);
-  sessionManager.touch(privateSid).incognito = true;
+  sessionManager.create(sid);
+  sessionManager.create(privateSid).incognito = true;
   app.locals.veyraYoutubeWatchEligibility = async () => { calls++; return state; };
   app.locals.veyraProxyFetchBuffer = async target => {
     requested = target;

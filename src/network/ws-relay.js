@@ -87,6 +87,15 @@ function parseWsTarget(raw) {
  */
 async function openUpstreamSocket({ vpnManager, sid, host, port, secure, connectTimeoutMs, allowLoopback = false }) {
   let sock;
+  // Resolve and validate before any dial, including the VPN route: the old
+  // order let a VPN-bound session reach loopback/metadata unvalidated.
+  let pinned = null;
+  if (!allowLoopback) {
+    const addrs = await dns.promises.lookup(host, { all: true, verbatim: true });
+    if (!addrs.length) throw Object.assign(new Error("Target did not resolve."), { code: "WS_TARGET_UNRESOLVED" });
+    for (const a of addrs) if (!isPublicIp(a.address)) throw Object.assign(new Error("WebSocket target resolved to a private or reserved address."), { code: "SSRF_BLOCKED" });
+    pinned = addrs[0];
+  }
   const route = vpnManager?.route?.(sid, host) || null;
   if (route) {
     sock = await vpnManager.openTunnel(route.profile, host, port, route.conn);
@@ -98,12 +107,11 @@ async function openUpstreamSocket({ vpnManager, sid, host, port, secure, connect
       s2.once("error", e => { clearTimeout(t); rej(e); });
     });
   } else {
-    // Direct connect with socket-time DNS protection (reject private/reserved targets).
-    const addrs = await dns.promises.lookup(host, { all: true, verbatim: true });
-    if (!addrs.length) throw Object.assign(new Error("Target did not resolve."), { code: "WS_TARGET_UNRESOLVED" });
-    for (const a of addrs) if (!isPublicIp(a.address)) throw Object.assign(new Error("WebSocket target resolved to a private or reserved address."), { code: "SSRF_BLOCKED" });
+    // Dial the address that was validated. net.connect({ host }) would resolve
+    // again, so a TTL-0 record could answer public on the check and loopback
+    // on the connect (DNS rebinding).
     sock = await new Promise((res, rej) => {
-      const s2 = net.connect({ host, port });
+      const s2 = net.connect({ host: pinned.address, port });
       const t = setTimeout(() => { s2.destroy(); rej(Object.assign(new Error(`Timed out connecting to ${host}:${port}`), { code: "WS_CONNECT_TIMEOUT" })); }, connectTimeoutMs);
       s2.once("connect", () => { clearTimeout(t); res(s2); });
       s2.once("error", e => { clearTimeout(t); rej(e); });
@@ -173,7 +181,7 @@ class WsRelay {
     if (!sid) return finish(4001, "Missing session");
     if (!this.sessionManager) return finish(500, "Session manager not configured");
     if (this.sessionManager.checkLimit?.(sid)) return finish(4008, "Session expired");
-    try { this.sessionManager.touch?.(sid); } catch (e) { return finish(500, `Session lookup failed: ${e.message}`); }
+    try { this.sessionManager.touch?.(sid); } catch (e) { return finish(e.code === "SESSION_NOT_FOUND" ? 4008 : 500, e.code === "SESSION_NOT_FOUND" ? "Session not found" : `Session lookup failed: ${e.message}`); }
 
     // -- target validation ------------------------------------------------
     let target;

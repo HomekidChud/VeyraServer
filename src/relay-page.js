@@ -3,7 +3,8 @@
 /**
  * Veyra Relay — pairing link page.
  *
- * The relay prints a link like `<server>/relay#code=<CODE>` once it is running,
+ * The relay prints a link like `<server>/relay#code=<CODE>&secret=<SECRET>`
+ * once it is running,
  * so a second computer can join the same session without copying a code by
  * hand. The code lives in the URL fragment: fragments are never sent to the
  * server, never appear in access logs and are not passed in a Referer header,
@@ -151,10 +152,10 @@ function relayJoinPage() {
     </div>
 
     <div class="warn">
-      <strong>Treat this link as a secret.</strong> The code in it is the browsing session's own id,
-      so anyone who has it can run a relay that answers for that session, and can also act as the
-      session itself — including any site you are signed in to on it. Send it only to a machine you
-      control, and stop the relay when you are done.
+      <strong>Treat this link as a secret.</strong> It carries this session's relay credential, so
+      anyone who has it can answer for that session's refused requests. It does not carry the
+      browsing session id, and it cannot be used to act as the session. Send it only to a machine
+      you control, and stop the relay when you are done.
     </div>
   </div>
 
@@ -170,16 +171,17 @@ function relayJoinPage() {
 (function () {
   var SCRIPT = ${JSON.stringify(RELAY_SCRIPT_URL)};
   var hash = String(location.hash || "").replace(/^#/, "");
-  var code = "";
+  var code = "", secret = "";
   hash.split("&").forEach(function (part) {
     var eq = part.indexOf("=");
     var key = eq < 0 ? part : part.slice(0, eq);
-    if (key !== "code" && key !== "c") return;
-    try { code = decodeURIComponent(eq < 0 ? "" : part.slice(eq + 1)); } catch (e) { code = ""; }
+    if (key !== "code" && key !== "c" && key !== "secret" && key !== "s") return;
+    var value = "";
+    try { value = decodeURIComponent(eq < 0 ? "" : part.slice(eq + 1)); } catch (e) { value = ""; }
+    if (key === "secret" || key === "s") secret = value.trim(); else code = value.trim();
   });
-  code = code.trim();
 
-  var valid = /^[A-Za-z0-9_-]{12,64}$/.test(code);
+  var valid = /^[A-Za-z0-9_-]{12,64}$/.test(code) && secret.length >= 16;
   var ready = document.getElementById("ready");
   var missing = document.getElementById("missing");
 
@@ -187,12 +189,12 @@ function relayJoinPage() {
     ready.classList.add("hidden");
     missing.classList.remove("hidden");
     document.getElementById("title").textContent = "This pairing link is incomplete";
-    document.getElementById("lede").textContent = "A pairing link needs the session code the relay printed.";
+    document.getElementById("lede").textContent = "A pairing link needs both the code and the secret the relay printed.";
     return;
   }
 
   document.getElementById("cmd-download").textContent = "curl -fsSL -o veyra-relay.js " + SCRIPT;
-  document.getElementById("cmd-run").textContent = "node veyra-relay.js --code " + code;
+  document.getElementById("cmd-run").textContent = "node veyra-relay.js --code " + code + " --secret " + secret;
 
   document.querySelectorAll("button[data-copy]").forEach(function (button) {
     button.addEventListener("click", function () {

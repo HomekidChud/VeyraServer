@@ -59,6 +59,20 @@ const { browserEngine } = require("../src/server");
     const debugBody = await debugResponse.json();
     assert.equal(debugBody.code, "ADMIN_REQUIRED");
 
+    // 0b. The relay must not accept the session id as its pairing code, and
+    // must require the secret issued with the real code.
+    assert.ok(session.relay && session.relay.code && session.relay.secret, "session creation issues a relay code and secret");
+    assert.notEqual(session.relay.code, session.sessionId, "relay code must differ from the session id");
+    const sidAsCode = await fetch(`${base}/api/relay/status?code=${session.sessionId}`, { headers: { "x-veyra-relay-secret": session.relay.secret } });
+    assert.equal(sidAsCode.status, 410, "a session id must not work as a relay code");
+    const noSecret = await fetch(`${base}/api/relay/status?code=${session.relay.code}`);
+    assert.equal(noSecret.status, 401, "a relay code without its secret must be refused");
+    assert.equal((await noSecret.json()).code, "RELAY_SECRET_REQUIRED");
+    const paidGate = await fetch(`${base}/api/relay/status?code=${session.relay.code}`, { headers: { "x-veyra-relay-secret": session.relay.secret } });
+    // A guest is on the free plan, so identity passes and the paywall answers.
+    assert.equal(paidGate.status, 402);
+    assert.equal((await paidGate.json()).code, "RELAY_PAYWALL");
+
     // 1. The public status endpoint must not name the tab.
     const statusResponse = await fetch(`${base}/api/browser/status`);
     assert.equal(statusResponse.status, 200);
