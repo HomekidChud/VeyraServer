@@ -11,8 +11,13 @@
  * own connection instead.
  *
  * Usage:
- *   node veyra-relay.js --code <CODE>
- *   node veyra-relay.js --code <CODE> --server https://veyraserver-xscy.onrender.com
+ *   node veyra-relay.js --code <CODE> --secret <SECRET>
+ *   node veyra-relay.js --code <CODE> --secret <SECRET> --server https://veyraserver-xscy.onrender.com
+ *
+ * Copy the whole command from Veyra: Settings → Veyra VPN → Veyra Relay →
+ * Copy command. It already carries this session's code and secret, which is
+ * why both flags are required — the code alone names a session but proves
+ * nothing.
  *
  * Press Ctrl+C to stop. Nothing runs in the background once it exits.
  * Requires Node 18 or newer (no dependencies).
@@ -182,7 +187,7 @@ function refusalMessage(error) {
     return [
       "",
       "  That pairing code no longer belongs to a live Veyra session.",
-      "  Open Veyra, copy a fresh code from Settings → Your network, and run the relay again.",
+      "  Open Veyra, copy a fresh relay command from Settings → Veyra VPN, and run the relay again.",
       ""
     ].join("\n");
   }
@@ -205,7 +210,7 @@ async function main() {
       "",
       "  Veyra Relay needs the pairing code and secret from your browser.",
       "",
-      "  In Veyra: Settings → Your network → copy the command, then run it.",
+      "  In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command, then run it.",
       "    node veyra-relay.js --code <CODE> --secret <SECRET>",
       "",
       "  You can also pass --server if you run your own VeyraServer.",
