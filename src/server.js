@@ -608,7 +608,11 @@ app.get(["/relay", "/relay/"], (req, res) => {
   res.type("html").send(relayJoinPage({ appUrl: relayAppUrl() }));
 });
 function relayAppUrl() {
-  return `${String(CFG.frontendUrl || "").replace(/\/+$/, "")}/web/`;
+  // VEYRA_FRONTEND_URL may already point at the app directory, so joining a
+  // second /web/ produced /web/web/ and led nowhere.
+  const base = String(CFG.frontendUrl || "").replace(/\/+$/, "");
+  if (!base) return "https://homekidchud.github.io/VeyraBrowser/web/";
+  return /\/web$/i.test(base) ? `${base}/` : `${base}/web/`;
 }
 app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
   // Keep the exact bytes for versioned request signatures (v3). Bounded by the
