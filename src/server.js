@@ -318,6 +318,9 @@ const CFG = Object.freeze({
   
   
   frontendUrl: process.env.VEYRA_FRONTEND_URL || "https://homekidchud.github.io/VeyraBrowser/",
+  // Canonical origin for redirects and rewritten page URLs. Without this the
+  // config option was parsed but never reachable from CFG.
+  publicApiOrigin: String(process.env.PUBLIC_API_ORIGIN || "").replace(/\/+$/, ""),
   searchProvider: enumEnv("SEARCH_PROVIDER", "local", ["auto", "local", "brave", "bing", "custom", "none"]),
   searchEndpoint: process.env.SEARCH_ENDPOINT || "",
   searchApiKey: process.env.SEARCH_API_KEY || "",
@@ -1655,7 +1658,10 @@ function requestOrigin(req) {
   // to CFG.frontendUrl sent escaped-path navigations (any site that keeps its own
   // paths) to the browser app's origin, where /view_video.php 404s and the tab
   // lands on Veyra's landing page instead of the proxied site.
-  const proto = String(req.get("X-Forwarded-Proto") || req.protocol || "https").split(",")[0].trim() || "https";
+  const rawProto = String(req.get("X-Forwarded-Proto") || req.protocol || "https").split(",")[0].trim().toLowerCase();
+  // Only http/https may reach Location: a value like "https://evil.example"
+  // would otherwise build a redirect we do not control.
+  const proto = rawProto === "http" || rawProto === "https" ? rawProto : "https";
   const host = String(req.get("host") || "").slice(0, 200).toLowerCase();
   const aliases = [];
   for (const raw of [CFG.publicApiOrigin, process.env.RENDER_EXTERNAL_URL, ...(Array.isArray(CFG.n) ? CFG.n : [])]) {
@@ -6349,12 +6355,15 @@ const SESSION_CAPABILITY_SCOPES = Object.freeze(["session:read", "session:write"
 const seenSignatures = new Map();
 
 function requestSessionSid(req) {
-  const m = String(req.path || "").match(/^\/(?:api\/)?session\/([^/?#]+)/);
+  // Express routes case-insensitively, so these patterns must be too: a
+  // mixed-case /api/SESSION/<sid>/cookies otherwise reached the handler with no
+  // secret check at all.
+  const m = String(req.path || "").match(/^\/(?:api\/)?session\/([^/?#]+)/i);
   if (m) return normalizeSessionId(decodeURIComponent(m[1]));
   // Only these surfaces take a session id in the body or query. A proxied
   // page carries ?sid= so it can use the session's cookie jar; requiring a
   // secret there would break ordinary browsing, and a frame cannot send one.
-  if (!/^\/(?:api\/)?(?:vpn|cast|browser)\//.test(String(req.path || ""))) return "";
+  if (!/^\/(?:api\/)?(?:vpn|cast|browser)\//i.test(String(req.path || ""))) return "";
   const candidate = req.body?.sessionId || req.body?.sid || req.query?.sid || req.query?.sessionId || req.get?.("x-veyra-proxy-session") || "";
   return normalizeSessionId(candidate);
 }
@@ -8940,8 +8949,9 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       const t0 = performance.now();
       const body = shared.sid === sid ? shared.text : shared.text.split(shared.sid).join(sid);
       let out = Buffer.from(body, "utf8");
-      const session = sessionManager.peek(sid);
-      if (session) for (const [k, c] of shared.cookies) if (!session.cookies.has(k)) session.cookies.set(k, { ...c });
+      // Shared entries carry no cookies (see the store guard). Earlier builds
+      // stored some, so ignore any that remain rather than seeding this
+      // visitor's jar from another visitor's upstream session.
       res.setHeader("X-Veyra-Cache", "view-shared");
       for (const [k, v] of Object.entries(shared.headers)) res.setHeader(k, typeof v === "string" && shared.sid !== sid ? v.split(shared.sid).join(sid) : v);
       res.removeHeader("content-encoding");
@@ -9223,19 +9233,23 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       if (v !== undefined && v !== null) stored[k] = v;
     }
     viewCachePut(viewCacheStoreKey, { status: result.status, payload, headers: stored, size: payload.length });
-    if (sharedKey && timing.plain && !res.getHeader("set-cookie") && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS)) {
+    if (sharedKey && timing.plain && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS)) {
       const session = sessionManager.peek(sid);
       const gained = new Map();
       if (session?.cookies) for (const [k, c] of session.cookies) if (!jarBefore?.has(k)) gained.set(k, { ...c });
       const text = timing.plain.toString("utf8");
-      if (gained.size <= 20 && text.includes(sid)) {
+      // Upstream Set-Cookie never reaches `res`, so checking that header was
+      // always true. A response that established upstream state (cart, token in
+      // the HTML) must not be shared: one visitor's session would be grafted
+      // onto the next.
+      if (gained.size === 0 && text.includes(sid)) {
         // The shared copy stores plain text, so drop content-encoding from its
         // header set only. Deleting it from `stored` in place also stripped the
         // header from the per-session view cache entry, whose payload stays
         // gzipped — every cache hit then shipped gzip bytes labelled text/html.
         const sharedHeaders = { ...stored };
         for (const k of Object.keys(sharedHeaders)) if (k.toLowerCase() === "content-encoding") delete sharedHeaders[k];
-        sharedViewPut(sharedKey, { status: result.status, text, sid, headers: sharedHeaders, cookies: gained, contentType: result.contentType, size: text.length });
+        sharedViewPut(sharedKey, { status: result.status, text, sid, headers: sharedHeaders, cookies: new Map(), contentType: result.contentType, size: text.length });
       }
     }
   }
