@@ -5021,13 +5021,18 @@ function discoverMediaManifest(job, text, base) {
 function isHlsPlaylistType(contentType) {
   return /^(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:\s*;|$)/i.test(String(contentType || "").trim());
 }
-function rewriteMediaManifest(text, base, sid='') {
+function rewriteMediaManifest(text, base, sid='', referrer='') {
   const src=String(text||'');
+  // Child playlists and segments belong to the page that embedded the player,
+  // not to the manifest. CDNs with hotlink protection (phncdn among them) 404 a
+  // segment whose Referer is the manifest host, so keep the page's URL as the
+  // referer while still resolving relative URIs against `base`.
+  const ref = (() => { try { const u = new URL(String(referrer || "")); return /^https?:$/.test(u.protocol) ? u.href : ""; } catch { return ""; } })();
   if (/^\uFEFF?#EXTM3U(?:\r?\n|$)/.test(src)) {
     const proxyUri = raw => {
       if (/\{\$[A-Za-z0-9_-]+\}/.test(raw)) return raw;
       const url = resolveResource(raw, base);
-      return url ? makeResourceUrl(url, base, sid) : raw;
+      return url ? makeResourceUrl(url, ref || base, sid) : raw;
     };
     return src.split(/(\r?\n)/).map((line, i) => {
       if (i % 2) return line;
@@ -5043,7 +5048,7 @@ function rewriteMediaManifest(text, base, sid='') {
           name === "URI" && /^"[^"]*"$/.test(value) ? `${separator}URI="${proxyUri(value.slice(1, -1))}"` : attr));
     }).join("");
   }
-  if(/<MPD[\s>]/i.test(src)||/dash\+xml|\.mpd(?:$|[?#])/i.test(base)){const $=cheerio.load(src,{decodeEntities:false,xmlMode:true});$('[media],[initialization],[sourceURL],[href],BaseURL').each((_,el)=>{if(String(el.tagName||'').toLowerCase()==='baseurl'){const raw=$(el).text().trim();const u=resolveResource(raw,base);if(u)$(el).text(makeResourceUrl(u,base,sid));return;}for(const attr of ['media','initialization','sourceURL','href']){const raw=$(el).attr(attr);if(raw){const u=resolveResource(raw,base);if(u)$(el).attr(attr,makeResourceUrl(u,base,sid));}}});return $.xml();}
+  if(/<MPD[\s>]/i.test(src)||/dash\+xml|\.mpd(?:$|[?#])/i.test(base)){const $=cheerio.load(src,{decodeEntities:false,xmlMode:true});$('[media],[initialization],[sourceURL],[href],BaseURL').each((_,el)=>{if(String(el.tagName||'').toLowerCase()==='baseurl'){const raw=$(el).text().trim();const u=resolveResource(raw,base);if(u)$(el).text(makeResourceUrl(u,ref||base,sid));return;}for(const attr of ['media','initialization','sourceURL','href']){const raw=$(el).attr(attr);if(raw){const u=resolveResource(raw,base);if(u)$(el).attr(attr,makeResourceUrl(u,ref||base,sid));}}});return $.xml();}
   return src;
 }
 
@@ -9166,7 +9171,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     }
     else if (mayTransform && method === "GET" && mode === "resource" && result.status === 200
       && (isHlsPlaylistType(result.contentType) || /dash\+xml/i.test(result.contentType))) {
-      payload = Buffer.from(rewriteMediaManifest(payload.toString("utf8"), result.finalUrl || canonical, sid), "utf8");
+      payload = Buffer.from(await rewriteOffThread("rewriteMedia", payload.toString("utf8"), [result.finalUrl || canonical, sid, sourceUrl], rewriteMediaManifest), "utf8");
     }
   } catch (rewriteErr) {
     
@@ -10578,6 +10583,7 @@ const __workerOps = {
   rewriteHtml: (text, base, sid, watchPlayer) => rewriteHtml(text, base, sid, watchPlayer),
   rewriteCss: (text, base, sid) => rewriteCssText(text, base, sid),
   rewriteJs: (text, base, sid) => rewriteJsText(text, base, sid),
+  rewriteMedia: (text, base, sid, from) => rewriteMediaManifest(text, base, sid, from),
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
