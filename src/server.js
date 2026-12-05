@@ -3683,6 +3683,29 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     VeyraWorker.prototype=NativeWorker.prototype;
     window.Worker=VeyraWorker;
   })()}catch{}
+  // Webpack-style chunk loaders (aiptag on poxel.io) read their own address
+  // back from document.currentScript.src and build every lazy chunk URL from
+  // its directory. The proxy rewrites that tag to /api/resource?url=..., so the
+  // loader derived its base from the proxy URL and requested chunks the site
+  // never serves (poxel.io/455.tag.min.js instead of
+  // api.adinplay.com/.../455.tag.min.js) — a burst of 404s and a stalled app.
+  // Report the site's own URL to page code; the element still loads through the
+  // proxy, because only the getter changes.
+  try{(function(){
+    var scriptProto=window.HTMLScriptElement&&HTMLScriptElement.prototype;
+    if(!scriptProto)return;
+    var desc=Object.getOwnPropertyDescriptor(scriptProto,'src');
+    if(!desc||!desc.get||!desc.set)return;
+    var nativeGet=desc.get,nativeSet=desc.set;
+    Object.defineProperty(scriptProto,'src',{configurable:true,enumerable:desc.enumerable,
+      get:function(){
+        var value=nativeGet.call(this);
+        try{var real=unwrap(value);if(real&&real!==value)return real}catch(e){}
+        return value;
+      },
+      set:function(value){return nativeSet.call(this,value)}
+    });
+  })()}catch{}
   // Runtime-created <script> and <iframe> elements (webpack/rspack lazy chunks,
   // JSONP, OAuth silent-auth frames) bypass the HTML rewriting, so cross-origin
   // URLs hit the origin directly. CDNs like assets.msn.com restrict CORS to the

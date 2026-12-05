@@ -116,3 +116,13 @@ assert.match(out, /u=fixDerivedHost\(u\);\s*\n\s*if\(VAPI\.test\(u\.pathname\)\)
 }
 
 console.log('runtime patch regression checks passed');
+
+// Webpack-style chunk loaders derive their public path from
+// document.currentScript.src. The rewritten tag points at
+// /api/resource?url=..., so reading it back handed the loader a proxy URL and
+// every lazy chunk was requested from the wrong base (poxel.io/455.tag.min.js
+// instead of api.adinplay.com/.../455.tag.min.js) and 404'd. The getter must
+// unwrap proxy URLs while the setter keeps loading through the proxy.
+assert.match(out, /var scriptProto=window\.HTMLScriptElement&&HTMLScriptElement\.prototype;/);
+assert.match(out, /get:function\(\)\{\s*var value=nativeGet\.call\(this\);\s*try\{var real=unwrap\(value\);if\(real&&real!==value\)return real\}catch\(e\)\{\}/);
+assert.match(out, /set:function\(value\)\{return nativeSet\.call\(this,value\)\}/);
