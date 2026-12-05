@@ -59,8 +59,12 @@ class SessionManager {
     }
   }
 
-  
-  touch(sid) {
+  /**
+   * Read or refresh a session. A session is only ever minted by create():
+   * minting one here let any anonymous caller invent ids, and the cap then
+   * evicted real visitors' sessions (cookie jars and logged-in state).
+   */
+  touch(sid, { create = false } = {}) {
     const t = this.now();
     let rec = this.sessions.get(sid);
     
@@ -75,6 +79,7 @@ class SessionManager {
       rec = null;
     }
     if (!rec) {
+      if (!create) throw Object.assign(new Error("Veyra session not found. Start a new session."), { code: "SESSION_NOT_FOUND", status: 404 });
       if (this.isTerminated(sid)) {
         const err = new Error("This Veyra session reached its time limit and was deleted. Start a new session.");
         err.code = "SESSION_EXPIRED"; err.status = 410;
@@ -101,7 +106,7 @@ class SessionManager {
   
   create(sid, { timeLimitMs = null } = {}) {
     if (this.sessions.has(sid) || this.isTerminated(sid)) throw Object.assign(new Error("Session id already used."), { code: "SESSION_EXISTS", status: 409 });
-    const rec = this.touch(sid);
+    const rec = this.touch(sid, { create: true });
     rec.timeLimitMs = timeLimitMs == null ? this.timeLimitMs : Math.max(0, Number(timeLimitMs) || 0);
     rec.requests = 0;
     return rec;
@@ -149,10 +154,21 @@ class SessionManager {
   get size() { return this.sessions.size; }
 
   enforceCap() {
+    // Evict anonymous sessions first and never touch a signed-in visitor's
+    // session while an anonymous one is available: guest sessions are
+    // disposable, account sessions carry imported cookies.
     while (this.sessions.size > this.maxSessions) {
-      const oldest = this.sessions.keys().next().value;
-      if (!oldest) break;
-      this.expire(oldest, "cap");
+      let victim = null;
+      for (const [id, rec] of this.sessions) {
+        if (rec.userId) continue;
+        if (!victim) victim = id;
+      }
+      if (!victim) {
+        const oldest = this.sessions.keys().next().value;
+        if (!oldest) break;
+        victim = oldest;
+      }
+      this.expire(victim, "cap");
     }
   }
 

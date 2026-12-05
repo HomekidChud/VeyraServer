@@ -474,7 +474,9 @@ const shield = createShield(process.env, { lean: CFG.leanMode, log: (level, sour
 // VPN profile discovery can log while the server module is still initializing.
 const serverLogs = [];
 let logSeq = 0;
-app.set("trust proxy", true);
+// Trust exactly one proxy hop (Render's edge). "true" trusted every hop, so
+// any caller could rotate X-Forwarded-For and reset every per-IP limiter.
+app.set("trust proxy", 1);
 app.disable("x-powered-by");
 app.use(shield.middleware);
 // Veyra Access Gate: initialized below and applied after CORS, so a denied
@@ -522,16 +524,31 @@ app.use(["/api/resource", "/api/view"], express.raw({ type: () => true, limit: C
 // the session it belongs to names the account, and the account's plan decides.
 // An administrator is never gated. A code with no live session cannot serve
 // anything anyway, so it is refused rather than queued.
-function relayAccessFor(rawCode) {
+function relayAccessFor(rawCode, req) {
   const code = normalizeRelayCode(rawCode);
   if (!code) return { ok: false, status: 400, error: 'Missing relay code.', code: 'RELAY_CODE_REQUIRED' };
-  const sid = deviceEgress.sessionForCode(code);
-  const session = sessionManager.peek(sid);
+  // The pairing code is minted per session and is not the session id. A
+  // session id is a browsing capability and leaks in URLs; if it also served
+  // as the relay code, anyone holding it could run (or hijack) that session's
+  // relay and receive its Cookie header. The secret is issued once, with the
+  // code, and never appears in a URL.
+  let sid = '';
+  let session = null;
+  for (const [id, rec] of sessionManager.sessions) {
+    if (rec.relayCode && rec.relayCode === code) { sid = id; session = rec; break; }
+  }
   if (!session) {
     return {
       ok: false, status: 410, code: 'RELAY_SESSION_GONE',
       error: 'This pairing code does not belong to a live Veyra session. Open Veyra, copy a fresh code, and start the relay again.'
     };
+  }
+  const secret = String(req?.get('x-veyra-relay-secret') || req?.query?.secret || '');
+  const expected = String(session.relaySecret || '');
+  const secretOk = !!expected && secret.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(expected));
+  if (!secretOk) {
+    return { ok: false, status: 401, code: 'RELAY_SECRET_REQUIRED', error: 'This relay needs the secret that was issued with its pairing code. Copy the whole command from Veyra again.' };
   }
   const user = session.userId ? authStore.userById(session.userId) : null;
   const role = session.role === 'admin' || (user && authStore.roleFor(user.email) === 'admin') ? 'admin' : 'user';
@@ -550,7 +567,7 @@ function refuseRelay(res, verdict) {
 }
 
 app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req, res) => {
-  const verdict = relayAccessFor(req.query.code);
+  const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
   let payload = null;
@@ -561,7 +578,7 @@ app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req,
 });
 
 app.get('/api/relay/poll', async (req, res) => {
-  const verdict = relayAccessFor(req.query.code);
+  const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
   res.setHeader('cache-control', 'no-store');
@@ -571,7 +588,7 @@ app.get('/api/relay/poll', async (req, res) => {
 });
 
 app.get('/api/relay/status', (req, res) => {
-  const verdict = relayAccessFor(req.query.code);
+  const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   res.setHeader('cache-control', 'no-store');
   res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true });
@@ -1543,9 +1560,21 @@ function markEscapedNavigation(req, res, url, sid) {
 // (This block intentionally left without endpoints; see the runtime's
 // sign-in interception below and the popup relay further down.)
 function requestOrigin(req) {
+  // Never build a redirect target from an unvalidated Host header: a proxy that
+  // forwards a hostile Host would turn /api/view into an open redirect.
   const proto = String(req.get("X-Forwarded-Proto") || req.protocol || "https").split(",")[0].trim() || "https";
-  const host = String(req.get("host") || "").slice(0, 200);
-  return host ? `${proto}://${host}` : String(CFG.frontendUrl || "https://veyraserver-xscy.onrender.com");
+  const host = String(req.get("host") || "").slice(0, 200).toLowerCase();
+  const fallback = String(CFG.frontendUrl || "https://veyraserver-xscy.onrender.com").replace(/\/+$/, "");
+  if (!host) return fallback;
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host)) return `${proto}://${host}`;
+  let fallbackHost = "";
+  try { fallbackHost = new URL(fallback).host.toLowerCase(); } catch {}
+  if (host === fallbackHost) return `${proto}://${host}`;
+  const origins = Array.isArray(CFG.n) ? CFG.n : [];
+  for (const candidate of origins) {
+    try { if (new URL(candidate).host.toLowerCase() === host) return `${proto}://${host}`; } catch {}
+  }
+  return fallback;
 }
 // (Removed) the direct-login handoff: HANDOFF_LOGIN_PAGES,
 // AUTH_PAGE_PATH and handoffLoginRedirect computed where the user's own
@@ -1629,7 +1658,7 @@ async function withTimeout(promise, ms, message) {
 async function assertPublicUrl(url, cache = dnsPublicCache) {
   const u = new URL(url);
   if (!['http:', 'https:'].includes(u.protocol)) throw new Error("Only HTTP(S) URLs are allowed.");
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host === "metadata.google.internal") {
     throw new Error("Private/local destinations are blocked.");
   }
@@ -1649,7 +1678,10 @@ async function assertPublicUrl(url, cache = dnsPublicCache) {
 
 function normalizeSessionId(value) {
   const sid = String(value || "").trim();
-  return /^[A-Za-z0-9_-]{16,80}$/.test(sid) ? sid : crypto.randomUUID().replaceAll("-", "");
+  // Invalid input stays invalid. Substituting a fresh random id here turned a
+  // client bug (or a forged id) into a brand new session, which the cap could
+  // then use to evict real ones.
+  return /^[A-Za-z0-9_-]{16,80}$/.test(sid) ? sid : "";
 }
 function sessionRecord(sid) {
   
@@ -2453,10 +2485,9 @@ async function fetchCached(url, opts = {}) {
     // Device egress: a host that already refused this session goes straight
     // through the visitor's paired relay, so it is fetched from an address the
     // host trusts instead of being refused again from Veyra's.
-    // The session id is the pairing code: a relay can only ever serve the one
-    // browser that generated it, and a visitor opts in by running the relay
-    // for their own code. No extra parameter has to reach every frame URL.
-    const relayCode = sid ? deviceEgress.codeForSession(sid) || sid : "";
+    // The relay code is minted with the session and is distinct from the
+    // session id, so a leaked sid cannot be used to join or displace a relay.
+    const relayCode = sid ? (deviceEgress.codeForSession(sid) || rec?.relayCode || "") : "";
     const relayReady = !!relayCode && deviceEgress.connected(relayCode);
     const deviceFirst = relayReady && method === "GET" && !!sid && deviceEgress.hostMarked(sid, hostOf(normalized));
     const result = await (upstreamFetchBuffer || fetchBuffer)(url, {
@@ -6054,22 +6085,28 @@ app.get('/api/vpn/status', async (req, res) => {
   res.set("Cache-Control", "no-store").json({ ok: true, ...vpnManager.status() });
 });
 app.get('/api/vpn/profiles', async (req, res) => {
+  // Public catalog: the guest VPN picker needs it, so expose only what the
+  // picker shows — never the exit address or credentials.
+  const publicCatalog = () => vpnManager.list().map(p => ({ id: p.id, name: p.name, type: p.type, region: p.region, group: p.group, source: p.source }));
   await loadConfiguredVpnProfiles().catch(() => {});
-  res.set("Cache-Control", "no-store").json({ ok: true, enabled: vpnManager.enabled, profiles: vpnManager.list(), defaultProfile: vpnManager.defaultProfileId || null });
+  res.set("Cache-Control", "no-store").json({ ok: true, enabled: vpnManager.enabled, profiles: publicCatalog(), defaultProfile: vpnManager.defaultProfileId || null });
 });
-app.post('/api/vpn/test', async (req, res) => {
+app.post('/api/vpn/test', async (req, res, next) => {
+  if (!requireUserGuard(req, res, next)) return;
   try {
     const result = await vpnManager.test(String(req.body?.profileId || ''));
     res.json({ ok:true, ...result });
   } catch (e) { respondError(res, vpnErrStatus(e.code), e.message, e.code || 'VPN_TEST_ERROR', { profile: e.profile }); }
 });
-app.post('/api/vpn/health', async (req, res) => {
+app.post('/api/vpn/health', async (req, res, next) => {
+  if (!requireUserGuard(req, res, next)) return;
   if (!vpnManager.enabled) return respondError(res, 503, 'Veyra VPN is disabled on this server.', 'VPN_DISABLED');
   res.json({ ok: true, results: await vpnManager.checkAll(), profiles: vpnManager.list() });
 });
 app.post('/api/vpn/connect', async (req, res) => {
   try {
     const sid = normalizeSessionId(req.body?.sessionId || req.body?.sid);
+    if (!requireSessionOwnership(req, res, sid)) return;
     if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
     const record = sessionRecord(sid);
     const requested = String(req.body?.profileId || '');
@@ -6088,6 +6125,7 @@ app.post('/api/vpn/connect', async (req, res) => {
 app.post('/api/vpn/disconnect', (req, res) => {
   try {
     const sid = normalizeSessionId(req.body?.sessionId || req.body?.sid);
+    if (!requireSessionOwnership(req, res, sid)) return;
     vpnManager.disconnect(sid);
     const ps = sessionRecord(sid); ps.vpnProfileId = null;
     res.json({ ok:true, connected:false });
@@ -6096,6 +6134,7 @@ app.post('/api/vpn/disconnect', (req, res) => {
 app.post('/api/vpn/rotate', (req, res) => {
   try {
     const sid = normalizeSessionId(req.body?.sessionId || req.body?.sid);
+    if (!requireSessionOwnership(req, res, sid)) return;
     const result = vpnManager.rotate(sid);
     sessionRecord(sid).vpnProfileId = result.profile?.id || null;
     res.json({ ok: true, ...result });
@@ -6103,10 +6142,12 @@ app.post('/api/vpn/rotate', (req, res) => {
 });
 app.get('/api/vpn/session', (req, res) => {
   const sid = String(req.query.sid || req.query.sessionId || '');
+  if (!requireSessionOwnership(req, res, sid)) return;
   res.json({ ok: true, ...vpnManager.sessionInfo(sid) });
 });
 app.get('/api/vpn/ip', async (req, res) => {
   const sid = String(req.query.sid || req.query.sessionId || '');
+  if (!requireSessionOwnership(req, res, sid)) return;
   try { res.json({ ok: true, ...(await vpnManager.exitIpForSession(sid)) }); }
   catch (e) { respondError(res, vpnErrStatus(e.code) === 400 ? 502 : vpnErrStatus(e.code), e.message, e.code || 'VPN_IP_ERROR'); }
 });
@@ -6117,7 +6158,7 @@ app.get('/api/vpn/ip', async (req, res) => {
 app.get('/api/vpn/list', async (req, res) => {
   try {
     const dbProfiles = mongoStore.enabled ? (await mongoStore.loadVpnProfiles()) : [];
-    const envProfiles = vpnManager.list().map(p => ({ ...p, source: 'env' }));
+    const envProfiles = vpnManager.list().map(p => ({ id: p.id, name: p.name, type: p.type, region: p.region, group: p.group, source: 'env' }));
     const envIds = new Set(envProfiles.map(p => p.id));
     
     const db = dbProfiles.filter(p => !envIds.has(p.id)).map(p => {
@@ -6128,7 +6169,8 @@ app.get('/api/vpn/list', async (req, res) => {
   } catch (e) { respondError(res, 500, e.message, 'VPN_LIST_ERROR'); }
 });
 
-app.post('/api/vpn/custom', async (req, res) => {
+app.post('/api/vpn/custom', async (req, res, next) => {
+  if (!requireUserGuard(req, res, next)) return;
   const { name, type, server, username, password, region, config, id } = req.body || {};
   if (!name) return respondError(res, 400, 'VPN name is required', 'VPN_NAME_REQUIRED');
   const validTypes = ['socks5', 'http', 'https', 'wireguard'];
@@ -6144,6 +6186,16 @@ app.post('/api/vpn/custom', async (req, res) => {
   }
   const profileId = id || `custom_${Date.now().toString(36)}`;
   try {
+    if (type !== 'wireguard') {
+      await assertPublicVpnServer(server);
+    } else {
+      const endpoint = (String(config || '').match(/^\s*Endpoint\s*=\s*([^\s]+)/mi) || [])[1] || '';
+      if (!endpoint) return respondError(res, 400, 'WireGuard config needs a Peer Endpoint', 'VPN_INVALID_WG_CONFIG');
+      const ep = endpoint.replace(/^[a-z0-9+.-]+:\/\//i, '');
+      const hostPart = ep.startsWith('[') ? ep.slice(1, ep.indexOf(']')) : ep.split(':')[0];
+      if (!hostPart || /^(localhost|\.local)$/i.test(hostPart)) return respondError(res, 400, 'Private/local VPN endpoints are blocked.', 'VPN_PRIVATE_ENDPOINT');
+      if (net.isIP(hostPart) && !assertIpPublic(hostPart)) return respondError(res, 400, 'Private/local VPN endpoints are blocked.', 'VPN_PRIVATE_ENDPOINT');
+    }
     const profileData = {
       id: profileId,
       name: String(name).slice(0, 100),
@@ -6168,7 +6220,8 @@ app.post('/api/vpn/custom', async (req, res) => {
   }
 });
 
-app.delete('/api/vpn/custom/:profileId', async (req, res) => {
+app.delete('/api/vpn/custom/:profileId', async (req, res, next) => {
+  if (!requireUserGuard(req, res, next)) return;
   const pid = String(req.params.profileId || '');
   if (!pid) return respondError(res, 400, 'Profile ID is required', 'VPN_ID_REQUIRED');
   vpnManager.removeProfile(pid);
@@ -6289,6 +6342,10 @@ app.post('/api/session', async (req, res) => {
   rec.limitSource = limitInfo.source;
 
   rec.incognito = req.body?.incognito === true;
+  // Relay pairing identity is separate from the session id: the code is what
+  // the relay program uses, the secret proves this caller created the session.
+  rec.relayCode = crypto.randomBytes(12).toString('base64url');
+  rec.relaySecret = crypto.randomBytes(24).toString('base64url');
   if (rec.userId && !rec.incognito && mongoStore.enabled) {
     try {
       const cookies = await mongoStore.getUserSessionCookies(rec.userId);
@@ -6297,6 +6354,7 @@ app.post('/api/session', async (req, res) => {
   }
   res.status(201).json({
     ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null,
+    relay: { code: rec.relayCode, secret: rec.relaySecret },
     plan: subscriptions.describe({ userId: user?.id || "", role }), sessionLimitSource: limitInfo.source
   });
 });
@@ -6363,6 +6421,11 @@ function requireUser(req, res, next) {
   const user = authStore.userFromRequest(req);
   if (!user) return respondError(res, 401, "Sign in to continue.", "AUTH_REQUIRED");
   req.veyraUser = user; next();
+}
+function requireUserGuard(req, res) {
+  const user = authStore.userFromRequest(req);
+  if (!user) { respondError(res, 401, "Sign in to continue. VPN profiles are tied to an account.", "AUTH_REQUIRED"); return false; }
+  req.veyraUser = user; return true;
 }
 function isAdminRequest(req) {
   const user = authStore.userFromRequest(req);
@@ -6988,6 +7051,22 @@ app.put('/api/config', (req, res) => {
   } catch (e) { respondError(res, 400, e.message, e.code || 'CONFIG_SAVE_FAILED', { validation: e.validation }); }
 });
 
+function sessionProofHeader(req) { return String(req.get("x-veyra-proxy-session") || ""); }
+function requireSessionOwnership(req, res, sid) {
+  const id = String(sid || "");
+  if (!id || !sessionManager.peek(id)) return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  if (sessionProofHeader(req) !== id) return respondError(res, 403, "This Veyra session belongs to another connection.", "SESSION_PROOF_REQUIRED");
+  return true;
+}
+// A VPN exit is dialled by the server, so it must be a public host. Without
+// this, an unauthenticated caller could store a profile pointing at loopback
+// or cloud metadata and use the health probe as an SSRF/port scanner.
+async function assertPublicVpnServer(server) {
+  const raw = String(server || "").trim();
+  if (!raw) throw Object.assign(new Error("Server address is required."), { code: "VPN_SERVER_REQUIRED", status: 400 });
+  const withScheme = /^[a-z0-9+.-]+:\/\//i.test(raw) ? raw : `http://${raw}`;
+  await assertPublicUrl(withScheme);
+}
 function requireLiveProxySession(sid) {
   const id = String(sid || "");
   if (!id) throw Object.assign(new Error("A Veyra session is required for a Chromium tab."), { code: "SESSION_REQUIRED", status: 400 });
@@ -7010,11 +7089,26 @@ async function browserVpnProfileForSession(sid) {
   };
 }
 
-function browserSessionOrThrow(browserSid) {
+// A browser session id is a random handle, but on its own it must never be
+// enough to drive or read a tab: the tab carries the proxy session's cookies,
+// so whoever holds the browser id could browse as that visitor. Every caller
+// that owns a browser session also holds the proxy session it was created
+// from, so we require that id alongside the browser id. The header is the
+// normal path; the query form exists only for responses that a browser loads
+// without a custom header (the screenshot <img> fallback).
+function browserSessionProof(req) {
+  return String(req.get("x-veyra-proxy-session") || req.query.proxySessionId || "");
+}
+function browserSessionOrThrow(browserSid, req) {
   const s = browserEngine.sessions.get(String(browserSid || ""));
   if (!s) throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
   if (s.proxySessionId) {
     requireLiveProxySession(s.proxySessionId);
+    if (req && browserSessionProof(req) !== s.proxySessionId) {
+      // Deliberately indistinguishable from a wrong id: do not confirm that
+      // this browser session exists to a caller that cannot prove ownership.
+      throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
+    }
     browserEngine.renewLease(s.id, 'api');
   }
   return s;
@@ -7105,7 +7199,7 @@ app.post('/api/browser/session', async (req, res) => {
 
 app.get('/api/browser/session/:sid', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     // While the tab sits on a security check, each UI poll re-detects whether
     // the user has finished it. The moment it clears, the clearance cookies +
     // user-agent sync into the fast-proxy session and the tab can return to
@@ -7123,14 +7217,14 @@ app.get('/api/browser/session/:sid', async (req, res) => {
 });
 app.post('/api/browser/session/:sid/heartbeat', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const renewed = browserEngine.renewLease(s.id, 'heartbeat');
     res.json({ ok: true, sessionId: s.id, leaseLastSeen: new Date(renewed.leaseLastSeen).toISOString(), leaseExpiresAt: new Date(renewed.leaseExpiresAt).toISOString() });
   } catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_HEARTBEAT_ERROR"); }
 });
 app.post('/api/browser/session/:sid/navigate', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const rawTarget = String(req.body?.url || "").trim();
     const sourceRef = parseSourceScheme(rawTarget);
     if (sourceRef) {
@@ -7168,23 +7262,23 @@ app.post('/api/browser/session/:sid/navigate', async (req, res) => {
 });
 app.post('/api/browser/session/:sid/input', async (req, res) => {
   try {
-    browserSessionOrThrow(req.params.sid);
+    browserSessionOrThrow(req.params.sid, req);
     const session = await browserEngine.input(req.params.sid, req.body || {}, { interactive: req.body?.interactive === true });
     res.json({ ok: true, session });
   }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_INPUT_ERROR"); }
 });
 app.post('/api/browser/session/:sid/history', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const session = await browserEngine.history(req.params.sid, String(req.body?.direction || "reload")); res.json({ ok: true, session }); }
+  try { browserSessionOrThrow(req.params.sid, req); const session = await browserEngine.history(req.params.sid, String(req.body?.direction || "reload")); res.json({ ok: true, session }); }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_HISTORY_ERROR"); }
 });
 app.post('/api/browser/session/:sid/stop', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const session = await browserEngine.stopNavigation(req.params.sid); res.json({ ok: true, session }); }
+  try { browserSessionOrThrow(req.params.sid, req); const session = await browserEngine.stopNavigation(req.params.sid); res.json({ ok: true, session }); }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_STOP_ERROR"); }
 });
 app.delete('/api/browser/session/:sid', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const owner = s.proxySessionId;
     const result = await browserEngine.stop(req.params.sid);
     if (owner) sessionManager.unlinkBrowser(owner, req.params.sid);
@@ -7192,13 +7286,13 @@ app.delete('/api/browser/session/:sid', async (req, res) => {
   } catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_STOP_ERROR"); }
 });
 app.get('/api/browser/session/:sid/screenshot', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const image = await browserEngine.screenshot(req.params.sid); if (!image) return res.status(503).type('text/plain').send('Chromium screenshot unavailable.'); res.setHeader('Cache-Control', 'no-store'); res.type('jpeg').send(image); }
+  try { browserSessionOrThrow(req.params.sid, req); const image = await browserEngine.screenshot(req.params.sid); if (!image) return res.status(503).type('text/plain').send('Chromium screenshot unavailable.'); res.setHeader('Cache-Control', 'no-store'); res.type('jpeg').send(image); }
   catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_SCREENSHOT_ERROR"); }
 });
 const { framePreset, serveFrames } = require('./browser/frame-stream');
 app.get('/api/browser/session/:sid/frames', async (req, res) => {
   const checkLive = () => {
-    const session = browserSessionOrThrow(req.params.sid);
+    const session = browserSessionOrThrow(req.params.sid, req);
     if (!session.proxySessionId || req.get('x-veyra-proxy-session') !== session.proxySessionId) {
       throw Object.assign(new Error('Browser session not found.'), { code: 'BROWSER_SESSION_NOT_FOUND', status: 404 });
     }
@@ -7592,7 +7686,14 @@ app.get("/api/search/vertical", async (req, res) => {
   } finally { request.dispose(); }
 });
 
-app.get('/api/browser/status', (req, res) => res.json({ ok: true, ...browserEngine.status(), failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null, config: { backend: CFG.browserBackend, enabled: CFG.browserEnabled, headless: CFG.browserHeadless, maxSessions: CFG.maxBrowserSessions, maxPages: CFG.maxBrowserPages, maxContexts: CFG.maxBrowserContexts } }));
+app.get('/api/browser/status', (req, res) => {
+  // Capacity and readiness are public so the client can probe a cold lane.
+  // The session list is not: each entry names a live browser tab, and a tab id
+  // is enough to reach that tab's routes. Only an administrator may see it.
+  const status = browserEngine.status();
+  if (!isAdminRequest(req)) delete status.sessionList;
+  res.json({ ok: true, ...status, failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null, config: { backend: CFG.browserBackend, enabled: CFG.browserEnabled, headless: CFG.browserHeadless, maxSessions: CFG.maxBrowserSessions, maxPages: CFG.maxBrowserPages, maxContexts: CFG.maxBrowserContexts } });
+});
 
 
 app.post('/api/browser/retry', async (req, res) => {
@@ -8491,9 +8592,19 @@ async function maybeCompressProxyPayload(req, payload, contentType) {
 async function proxyRequest(req, res, mode, { formRouting, download: downloadOption = false, forceDownload = false } = {}) {
   const timing = { t0: performance.now() };
   const query = formRouting || req.query;
-  const sid = normalizeSessionId(query.sid);
+  let sid = normalizeSessionId(query.sid);
+  // A request that carries no session at all (an embedded image, a direct curl)
+  // gets a fresh unguessable one rather than a client-chosen id. Ids supplied by
+  // the caller must already exist; they are never minted on demand.
+  if (!sid) {
+    sid = crypto.randomUUID().replaceAll("-", "");
+    try { sessionManager.create(sid); } catch {}
+    res.setHeader("X-Veyra-Session-ID", sid);
+  } else if (!sessionManager.peek(sid) && !sessionManager.checkLimit(sid)) {
+    return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  }
   const relayCode = normalizeRelayCode(query.relay);
-  if (relayCode && sid) deviceEgress.pairSession(sid, relayCode);
+  if (relayCode && sid && sessionManager.peek(sid)?.relayCode === relayCode) deviceEgress.pairSession(sid, relayCode);
   req.veyraPrivateTraffic = !canCacheSession(sessionManager.peek(sid));
   res.setHeader("Cache-Control", "no-store");
   if (sessionManager.checkLimit(sid)) return sendSessionExpired(req, res, mode, sid);
@@ -9535,7 +9646,11 @@ load();
 </script>
 </body></html>`;
 }
-app.get("/api/debug/status", (req, res) => res.json(buildStatusReport()));
+// The report names every live proxy session and its cookie count, which makes
+// each id a browsing capability. It used to be public: one unauthenticated GET
+// handed out the whole session table. It is an operator view, so it must be
+// behind the same gate as the rest of /api/debug.
+app.get("/api/debug/status", requireAdmin, (req, res) => res.json(buildStatusReport()));
 
 
 app.get("/api/debug/jobs", requireAdmin, (req, res) => {
@@ -9699,33 +9814,53 @@ let wsRelay = null;
 let internetManager = new InternetConnectionManager();
 
 
-app.get("/api/cast/stats", (req, res) => res.json(castServer ? castServer.getStats() : { error: "Cast server not available" }));
-app.get("/api/cast/sessions", (req, res) => res.json(castServer ? castServer.listSessions() : { error: "Cast server not available" }));
+app.get("/api/cast/stats", requireAdmin, (req, res) => res.json(castServer ? castServer.getStats() : { error: "Cast server not available" }));
+app.get("/api/cast/sessions", requireAdmin, (req, res) => res.json(castServer ? castServer.listSessions() : { error: "Cast server not available" }));
+// A cast session is controlled by whichever client created it. The pairing code
+// is what the phone uses to join, and it used to be published by the listing
+// endpoint, so anyone could join another user's cast as its display. Creation
+// now mints a cast token that the controlling client must present; the code is
+// returned only in this response.
+function castSessionFor(req, res) {
+  const id = String(req.params.sessionId || "");
+  const session = castServer?.sessions?.get(id);
+  const token = String(req.get("x-veyra-cast-token") || "");
+  if (!session || !session.castToken || token.length !== session.castToken.length || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(session.castToken))) {
+    respondError(res, 404, "Cast session not found.", "CAST_SESSION_NOT_FOUND");
+    return null;
+  }
+  return session;
+}
 app.post("/api/cast/create", (req, res) => {
   if (!castServer) return res.status(503).json({ error: "Cast server not available" });
   const session = castServer.createSessionViaPoll();
-  res.json({ ok: true, sessionId: session.id, pairingCode: session.pairingCode, qrPayload: castServer.buildQrPayload(session.id, session.pairingCode), qrUrl: castServer.buildQrUrl(session.id, session.pairingCode) });
+  session.castToken = crypto.randomBytes(24).toString("base64url");
+  res.json({ ok: true, sessionId: session.id, pairingCode: session.pairingCode, castToken: session.castToken, qrPayload: castServer.buildQrPayload(session.id, session.pairingCode), qrUrl: castServer.buildQrUrl(session.id, session.pairingCode) });
 });
 app.get("/api/cast/poll/:sessionId", (req, res) => {
   if (!castServer) return res.status(503).json({ error: "Cast server not available" });
+  if (!castSessionFor(req, res)) return;
   const msgs = castServer.pollSession(req.params.sessionId);
   if (msgs === null) return res.status(404).json({ ok: false, error: "Cast session not found", code: "CAST_SESSION_NOT_FOUND" });
   res.json({ ok: true, messages: msgs });
 });
 app.post("/api/cast/push/:sessionId", (req, res) => {
   if (!castServer) return res.status(503).json({ error: "Cast server not available" });
+  if (!castSessionFor(req, res)) return;
   const result = castServer.browserPush(req.params.sessionId, req.body);
   if (!result.ok) return res.status(404).json(result);
   res.json(result);
 });
 app.post("/api/cast/send/:sessionId", (req, res) => {
   if (!castServer) return res.status(503).json({ error: "Cast server not available" });
+  if (!castSessionFor(req, res)) return;
   const result = castServer.sendToDevice(req.params.sessionId, req.body || {});
   if (!result.ok) return res.status(404).json(result);
   res.json(result);
 });
 app.post("/api/cast/close/:sessionId", (req, res) => {
   if (!castServer) return res.status(503).json({ error: "Cast server not available" });
+  if (!castSessionFor(req, res)) return;
   res.json(castServer.closeSession(req.params.sessionId, String(req.body?.reason || "client_closed")));
 });
 
@@ -9834,7 +9969,9 @@ function proxiedPageFromReferer(req) {
   if (!raw) return null;
   try {
     const r = new URL(raw);
-    if (r.origin !== requestOrigin(req)) return null;
+    // Same-host is the trust condition here; requestOrigin() is for redirects
+    // and deliberately ignores an unvalidated Host.
+    if (r.host.toLowerCase() !== String(req.get("host") || "").toLowerCase()) return null;
     const q = r.searchParams;
     if (r.pathname.startsWith("/api/form-get/")) {
       const [, , , target, sid] = r.pathname.split("/");
@@ -10230,4 +10367,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, get accessGate() { return accessGate; }, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };

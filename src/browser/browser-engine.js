@@ -1037,7 +1037,9 @@ class BrowserEngine {
       downloads: s.downloads.slice(0, 50),
       vpnProfileId: s.vpnProfileId || null,
       capacity: this.capacity(),
-      proxySessionId: s.proxySessionId || null,
+      // The owning proxy session id is deliberately not returned: the caller
+      // already has it, and echoing it turned this response into a way to
+      // learn the browsing capability behind a tab.
       leaseLastSeen: new Date(s.leaseLastSeen || s.lastUsed).toISOString(),
       leaseExpiresAt: new Date(s.leaseExpiresAt || s.lastUsed).toISOString(),
       stopReason: s.stopReason || null,

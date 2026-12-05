@@ -43,6 +43,9 @@ function arg(name, fallback = "") {
 }
 
 const code = arg("code", process.env.VEYRA_RELAY_CODE || "");
+// Issued once, beside the code. It proves this program was started from a
+// session the caller created, so a leaked session id cannot join a relay.
+const secret = arg("secret", process.env.VEYRA_RELAY_SECRET || "");
 const server = arg("server", process.env.VEYRA_RELAY_SERVER || DEFAULT_SERVER).replace(/\/+$/, "");
 
 function say(line) {
@@ -125,9 +128,9 @@ async function refusal(response) {
 
 async function pollOnce() {
   const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000`;
-  const response = await fetch(url, { headers: { accept: "application/json" } });
+  const response = await fetch(url, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } });
   if (response.status === 204) return null;
-  if (response.status === 402 || response.status === 410) throw await refusal(response);
+  if ([401, 402, 410].includes(response.status)) throw await refusal(response);
   if (!response.ok) throw new Error(`Server answered ${response.status}`);
   const payload = await response.json().catch(() => null);
   return payload && payload.job ? payload.job : null;
@@ -136,7 +139,7 @@ async function pollOnce() {
 async function answer(job, result) {
   const response = await fetch(`${server}/api/relay/result?code=${encodeURIComponent(code)}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-veyra-relay-secret": secret },
     body: JSON.stringify(result)
   });
   if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
@@ -164,6 +167,17 @@ async function poller(index) {
 let refusalPrinted = false;
 
 function refusalMessage(error) {
+  if (error.reason === "RELAY_SECRET_REQUIRED") {
+    return [
+      "",
+      "  This pairing code needs the secret that was issued with it.",
+      "",
+      "  Copy the whole command from Veyra again (code and secret), or open",
+      "  the fresh pairing link the browser shows. A session id alone is not",
+      "  a relay credential.",
+      ""
+    ].join("\n");
+  }
   if (error.reason === "RELAY_SESSION_GONE") {
     return [
       "",
@@ -186,13 +200,13 @@ function refusalMessage(error) {
 }
 
 async function main() {
-  if (!/^[A-Za-z0-9_-]{12,64}$/.test(code)) {
+  if (!/^[A-Za-z0-9_-]{12,64}$/.test(code) || !secret) {
     process.stderr.write([
       "",
-      "  Veyra Relay needs the pairing code from your browser.",
+      "  Veyra Relay needs the pairing code and secret from your browser.",
       "",
-      "  In Veyra: Settings → Your network → copy the code, then run",
-      "    node veyra-relay.js --code <CODE>",
+      "  In Veyra: Settings → Your network → copy the command, then run it.",
+      "    node veyra-relay.js --code <CODE> --secret <SECRET>",
       "",
       "  You can also pass --server if you run your own VeyraServer.",
       ""
@@ -201,11 +215,11 @@ async function main() {
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
   say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
-  say(`share  ${server}/relay#code=${code}`);
+  say(`share  ${server}/relay#code=${code}&secret=${encodeURIComponent(secret)}`);
   say("       open that link on another computer to run a relay for this same session");
-  say("       the link carries this session's code — send it only to a machine you control");
-  const healthResponse = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json" } }).catch(() => null);
-  if (healthResponse && (healthResponse.status === 402 || healthResponse.status === 410)) {
+  say("       the link carries this session's relay credential — send it only to a machine you control");
+  const healthResponse = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } }).catch(() => null);
+  if (healthResponse && [401, 402, 410].includes(healthResponse.status)) {
     throw await refusal(healthResponse);
   }
   const health = healthResponse && healthResponse.ok ? await healthResponse.json().catch(() => null) : null;

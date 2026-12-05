@@ -15,9 +15,9 @@ assert.ok(html.startsWith("<!DOCTYPE html>"), "renders a document");
 assert.ok(html.includes('<meta name="referrer" content="no-referrer" />'), "never leaks the code in a Referer");
 assert.ok(html.includes("location.hash"), "reads the code from the fragment, which never reaches the server");
 assert.ok(html.includes(RELAY_SCRIPT_URL), "points at the relay script");
-assert.ok(html.includes("veyra-relay.js --code"), "shows the run command");
+assert.ok(html.includes("veyra-relay.js --code") && html.includes("--secret"), "shows the run command with code and secret");
 assert.ok(html.includes("No dependencies"), "states the runtime requirement");
-assert.ok(html.includes("can also act as the") && html.includes("signed in"), "says the link grants the session, not only a relay");
+assert.ok(html.includes("does not carry the") && html.includes("browsing session id"), "says the link is a relay credential, not the session");
 
 assert.equal(/<script[^>]+src=/i.test(html), false, "loads no external script");
 assert.equal(/<(?:img|iframe|link)\b/i.test(html), false, "requests no subresources");

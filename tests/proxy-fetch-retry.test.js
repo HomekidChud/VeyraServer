@@ -94,7 +94,7 @@ const dnsCache = new Map([
   // Exercise the real HTTP redirect into the path-shaped document lane.
   // A fixture supplies network outcomes without sending requests to a site.
   const sid = "escapedretryfixture1234";
-  sessionManager.touch(sid);
+  if (!sessionManager.peek(sid)) sessionManager.create(sid);
   const callsByPath = new Map();
   const chatGptCalls = [];
   const server = app.listen(0, "127.0.0.1");

@@ -27,7 +27,7 @@ const serverSource = fs.readFileSync(require.resolve("../src/server"), "utf8");
 for (const name of ["AI_API_KEY", "AI_API_BASE_URL", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY", "BING_SEARCH_API_KEY", "GOOGLE_SEARCH_API_KEY", "MONGODB_URI"]) delete process.env[name];
 process.env.VEYRA_CHROMIUM_ENABLED = "false";
 
-const { app, injectRuntime } = require("../src/server");
+const { app, injectRuntime, sessionManager } = require("../src/server");
 
 assert.match(serverSource, /"poxel\.io", "www\.poxel\.io"/, "poxel.io must use the Browser Lane for its verification check");
 
@@ -88,7 +88,9 @@ function unusualTrafficHtml() {
       body: Buffer.from(securityVerificationHtml(), "utf8"),
       finalUrl: "https://example.com/", cacheControl: "no-store",
     });
-    let r = await fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=challengetestsid00000000001`);
+    const sid = "challengetestsid00000000001";
+    if (!sessionManager.peek(sid)) sessionManager.create(sid);
+    let r = await fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${sid}`);
     let html = await r.text();
     // The pass-through mirrors the upstream status (403 here), exactly like
     // any other upstream error page served through the proxy.

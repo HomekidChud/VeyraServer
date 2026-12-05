@@ -224,9 +224,12 @@ function renderFullPage(content, baseUrl) {
   for (let i = 1; i < content.headings.length && i <= 60; i++) push(`<h2>${esc(content.headings[i])}</h2>`);
   
   for (const p of content.paragraphs.slice(0, MAX_ITEMS.paragraphs)) {
-    if (/<script|<iframe|javascript:/i.test(p)) continue;
-    const html = /<\/?[a-z][\s\S]*>/i.test(p) ? p : esc(p); 
-    push(`<p>${html.slice(0, 8000)}</p>`);
+    // Paragraph text is extracted from a page's embedded state (JSON-LD,
+    // __NEXT_DATA__, search payloads), where the origin site has already
+    // escaped it. Passing anything tag-like through unescaped turned a
+    // description field into live markup on Veyra's own origin: <img
+    // onerror>, <svg onload> and friends all survived. Text is text.
+    push(`<p>${esc(p).slice(0, 8000)}</p>`);
   }
   if (content.images.length) {
     push('<div class="veyra-fp-media">');

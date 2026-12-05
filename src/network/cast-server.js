@@ -250,9 +250,10 @@ class CastServer {
     const sessionId = url.searchParams.get("session");
     const code = url.searchParams.get("code");
     const deviceId = url.searchParams.get("deviceId");
+    const token = url.searchParams.get("token");
 
     if (role === "browser") {
-      this.handleBrowser(ws, sessionId);
+      this.handleBrowser(ws, sessionId, token);
     } else if (role === "device") {
       this.handleDevice(ws, sessionId, code, deviceId, req);
     } else {
@@ -260,17 +261,26 @@ class CastServer {
     }
   }
 
-  handleBrowser(ws, sessionId) {
+  handleBrowser(ws, sessionId, token = "") {
     let session = sessionId ? this.sessions.get(sessionId) : null;
-    if (!session) {
+    if (session) {
+      // Joining an existing cast requires the token minted when it was created;
+      // the id alone used to be enough to receive frames and inject input.
+      const held = String(token || "");
+      const want = String(session.castToken || "");
+      if (!want || held.length !== want.length || !crypto.timingSafeEqual(Buffer.from(held), Buffer.from(want))) {
+        ws.close(4003, "Invalid cast token");
+        return;
+      }
+      session.browserWs = ws;
+      session.server = this;
+    } else {
       sessionId = sessionId || `cast_${crypto.randomBytes(6).toString("hex")}`;
       session = new DeviceSession(sessionId, ws);
       session.server = this;
+      session.castToken = crypto.randomBytes(24).toString("base64url");
       this.sessions.set(sessionId, session);
       this.stats.totalSessions++;
-    } else {
-      session.browserWs = ws;
-      session.server = this;
     }
 
     ws.on("message", (data) => {
@@ -318,6 +328,7 @@ class CastServer {
     ws.send(JSON.stringify({
       type: "session_created",
       sessionId,
+      castToken: session.castToken,
       pairingCode: session.pairingCode,
       qrPayload,
       qrUrl: this.buildQrUrl(sessionId, session.pairingCode),

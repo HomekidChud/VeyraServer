@@ -9,7 +9,7 @@ const sites = new Map([["example.com", "Site Alpha"], ["example.org", "Site Beta
 const sid = "tabroutingfixture123456";
 
 function startFixture(port = 0) {
-  sessionManager.touch(sid);
+  if (!sessionManager.peek(sid)) sessionManager.create(sid);
   app.locals.veyraProxyFetchBuffer = async target => {
     const u = new URL(target);
     const label = sites.get(u.hostname) || "Live site";

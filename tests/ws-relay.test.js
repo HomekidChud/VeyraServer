@@ -208,7 +208,7 @@ async function waitForClose(ws, label) {
       __directCalls: directCalls,
     };
     const relayHttp = http.createServer((req, res) => res.writeHead(404).end());
-    const relay = new WsRelay({ sessionManager, vpnManager: vpnManagerVpn, forwardHeaders });
+    const relay = new WsRelay({ sessionManager, vpnManager: vpnManagerVpn, forwardHeaders, allowLoopback: true });
     relay.attach(relayHttp);
     const relayPort = await listen(relayHttp);
     const sid = sessionManager.mk(`sess-vpn-${Date.now()}`);
@@ -239,7 +239,7 @@ async function waitForClose(ws, label) {
       },
     };
     const relayHttp = http.createServer((req, res) => res.writeHead(404).end());
-    const relay = new WsRelay({ sessionManager, vpnManager: vpnManagerVpnOk, forwardHeaders });
+    const relay = new WsRelay({ sessionManager, vpnManager: vpnManagerVpnOk, forwardHeaders, allowLoopback: true });
     relay.attach(relayHttp);
     const relayPort = await listen(relayHttp);
     const sid = sessionManager.mk(`sess-vpn-ok-${Date.now()}`);
