@@ -273,6 +273,8 @@ ${curl.split("\n").slice(1).map(line => esc(line)).join("\n")}<span class="curso
 function versionDocPage(version, profile, allVersions) {
   const auth = AUTH[version] || AUTH[2];
   const base = version === 1 ? "/api" : `/api/v${version}`;
+  const origin = "https://veyraserver-xscy.onrender.com";
+  const absolute = `${origin}${base}`;
   const tone = statusTone(profile);
 
   const versionNav = (allVersions || [])
@@ -299,7 +301,7 @@ function versionDocPage(version, profile, allVersions) {
     </section>`).join("");
 
   const example = version === 1
-    ? `curl -s ${base}/session/<sid> \\\n  -H "x-veyra-session-secret: $VEYRA_SECRET"`
+    ? `curl -s ${absolute}/session/<sid> \\\n  -H "x-veyra-session-secret: $VEYRA_SECRET"`
     : version === 2
       ? `# 1. create one session; the response carries its secret exactly once
 CREATED=$(curl -s -X POST https://veyraserver-xscy.onrender.com/api/v2/session)
@@ -307,7 +309,7 @@ SID=$(printf '%s' "$CREATED" | jq -r .sessionId)
 SECRET=$(printf '%s' "$CREATED" | jq -r .sessionSecret)
 
 # 2. use that secret on every following call
-curl -s ${base}/session/$SID -H "x-veyra-session-secret: $SECRET"`
+curl -s ${absolute}/session/$SID -H "x-veyra-session-secret: $SECRET"`
       : version === 3
         ? `TS=$(date +%s)
 NONCE=$(openssl rand -hex 16)
@@ -315,7 +317,7 @@ BODY_HASH=$(printf '' | sha256sum | cut -d' ' -f1)
 SIG=$(printf '%s\\n%s\\n%s\\n%s\\n%s' GET ${base}/session/$SID "$TS" "$NONCE" "$BODY_HASH" \\
   | openssl dgst -sha256 -hmac "$SECRET" -binary | base64)
 
-curl -s ${base}/session/$SID \\
+curl -s ${absolute}/session/$SID \\
   -H "x-veyra-timestamp: $TS" \\
   -H "x-veyra-nonce: $NONCE" \\
   -H "x-veyra-signature: $SIG"`
@@ -323,7 +325,7 @@ curl -s ${base}/session/$SID \\
 curl -s -X POST https://veyraserver-xscy.onrender.com/api/v4/session \\
   | jq -r '.capabilities.token' > cap.txt
 
-curl -s ${base}/session/$SID -H "x-veyra-capability: $(cat cap.txt)"`;
+curl -s ${absolute}/session/$SID -H "x-veyra-capability: $(cat cap.txt)"`;
 
   const errors = [
     ["SESSION_SECRET_REQUIRED", "403", "The session id was sent without a valid secret."],
