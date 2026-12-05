@@ -50,7 +50,7 @@ const { isChallengePage, detectChallengeType } = require("./browser/challenge-de
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
 const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
-const { relayJoinPage } = require("./relay-page");
+const { relayJoinPage, RELAY_SCRIPT_URL } = require("./relay-page");
 const deviceEgress = new DeviceEgress();
 const { AIAnswerEngine } = require("./services/ai-answer");
 const { discoverAnswerSources, STRATEGY: answerDiscoveryStrategy, SHORTLIST: answerDiscoveryShortlist } = require("./services/answer-discovery");
@@ -6657,6 +6657,24 @@ app.delete('/api/session/:sid/cookies', (req, res) => {
   for (const [k, c] of [...rec.cookies]) if ((!name || c.name === name) && (!domain || c.domain.replace(/^\./, "") === domain)) { rec.cookies.delete(k); n += 1; }
   if (rec.userId && mongoStore.enabled) void mongoStore.putUserSessionCookies(rec.userId, sessionManager.exportPlaywrightCookies(rec.id));
   res.json({ ok: true, deleted: n });
+});
+// Relay credentials for a live session, so the browser can show the command in
+// Settings instead of only on the page that a site refused. The session secret
+// is required (the versioned and legacy guards both enforce it), because the
+// code plus secret lets its holder answer requests for this session.
+app.get('/api/session/:sid/relay', (req, res) => {
+  const sid = String(req.params.sid);
+  if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
+  const rec = sessionManager.peek(sid);
+  if (!rec) return respondError(res, 404, "Session not found.", "SESSION_NOT_FOUND");
+  if (!rec.relayCode || !rec.relaySecret) return respondError(res, 409, "This session has no relay identity.", "RELAY_NOT_ISSUED");
+  res.json({
+    ok: true,
+    code: rec.relayCode,
+    secret: rec.relaySecret,
+    connected: deviceEgress.connected(rec.relayCode),
+    scriptUrl: RELAY_SCRIPT_URL
+  });
 });
 app.post('/api/session/:sid/prefs', (req, res) => {
   const sid = String(req.params.sid);

@@ -164,7 +164,7 @@ function relayJoinPage() {
       <strong>This link has no pairing code.</strong> Open the link the relay printed in your terminal,
       or add a code to the end: <span class="code-chip">/relay#code=YOUR_CODE</span>
     </div>
-    <p class="note" style="margin-top:1rem">You can find the code in Veyra under Settings → Your network, or in the banner shown when a site refuses Veyra.</p>
+    <p class="note" style="margin-top:1rem">You can find the command in Veyra under Settings → Veyra VPN → Veyra Relay, or in the banner shown when a site refuses Veyra.</p>
   </div>
 </main>
 <script>
