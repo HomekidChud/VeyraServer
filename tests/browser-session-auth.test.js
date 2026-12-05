@@ -32,6 +32,9 @@ const { browserEngine } = require("../src/server");
     assert.equal(sessionResponse.status, 201);
     const session = await sessionResponse.json();
     assert.match(session.sessionId, /^[a-f0-9]{32}$/);
+    assert.ok(session.sessionSecret && session.sessionSecret.length >= 32, "session creation issues a session secret");
+    assert.ok(session.capabilities?.token, "session creation issues a scoped capability token");
+    const secret = { "x-veyra-session-secret": session.sessionSecret };
 
     // Register a browser tab for that session directly in the engine map.
     const browserId = "b".repeat(32);
@@ -81,6 +84,32 @@ const { browserEngine } = require("../src/server");
     assert.equal(JSON.stringify(status).includes(browserId), false, "public status must not contain a browser session id");
 
     // 2. A caller holding only the browser id is refused.
+    // 2a. The session id alone must not read session metadata or cookies.
+    const bare = await fetch(`${base}/api/session/${session.sessionId}`);
+    assert.equal(bare.status, 403, "a session id alone must not read a session");
+    assert.equal((await bare.json()).code, "SESSION_SECRET_REQUIRED");
+    const withSecret = await fetch(`${base}/api/session/${session.sessionId}`, { headers: secret });
+    assert.equal(withSecret.status, 200, "the session secret reads the session");
+    const v2 = await fetch(`${base}/api/v2/session/${session.sessionId}`, { headers: secret });
+    assert.equal(v2.status, 200, "v2 accepts the session secret");
+    assert.equal(v2.headers.get("veyra-api-version"), "2");
+    const v2NoSecret = await fetch(`${base}/api/v2/session/${session.sessionId}`);
+    assert.equal(v2NoSecret.status, 403, "v2 refuses a bare session id");
+
+    // v3 signs the request; the secret never travels in the header.
+    const ts = Date.now(), nonce = "n".repeat(32);
+    const bodyDigest = require("node:crypto").createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+    const canonical = `GET\n/api/v3/session/${session.sessionId}\n${ts}\n${nonce}\n${bodyDigest}`;
+    const signature = require("node:crypto").createHmac("sha256", session.sessionSecret).update(canonical).digest("base64url");
+    const v3 = await fetch(`${base}/api/v3/session/${session.sessionId}`, { headers: { "x-veyra-timestamp": String(ts), "x-veyra-nonce": nonce, "x-veyra-signature": signature } });
+    assert.equal(v3.status, 200, "v3 accepts a signed request");
+    const replay = await fetch(`${base}/api/v3/session/${session.sessionId}`, { headers: { "x-veyra-timestamp": String(ts), "x-veyra-nonce": nonce, "x-veyra-signature": signature } });
+    assert.equal(replay.status, 403, "v3 refuses a replayed nonce");
+    const v4 = await fetch(`${base}/api/v4/session/${session.sessionId}`, { headers: { "x-veyra-capability": session.capabilities.token } });
+    assert.equal(v4.status, 200, "v4 accepts a scoped capability token");
+    const v4Bare = await fetch(`${base}/api/v4/session/${session.sessionId}`);
+    assert.equal(v4Bare.status, 403, "v4 refuses a bare session id");
+
     const alone = await fetch(`${base}/api/browser/session/${browserId}?summary=1`);
     assert.equal(alone.status, 404, "browser id alone must not read a tab");
     const aloneBody = await alone.json();
@@ -95,7 +124,7 @@ const { browserEngine } = require("../src/server");
 
     // 4. The owner can still read the tab.
     const owner = await fetch(`${base}/api/browser/session/${browserId}?summary=1`, {
-      headers: { "x-veyra-proxy-session": session.sessionId }
+      headers: { "x-veyra-proxy-session": session.sessionId, ...secret }
     });
     assert.equal(owner.status, 200, "the owning proxy session must still be able to read its tab");
     const ownerBody = await owner.json();
@@ -104,11 +133,11 @@ const { browserEngine } = require("../src/server");
 
     // 5. The query form exists only for responses a browser loads without a
     // custom header, so it must work on the screenshot path.
-    const screenshot = await fetch(`${base}/api/browser/session/${browserId}/screenshot?proxySessionId=${session.sessionId}`);
+    const screenshot = await fetch(`${base}/api/browser/session/${browserId}/screenshot?proxySessionId=${session.sessionId}`, { headers: secret });
     assert.notEqual(screenshot.status, 404, "the owner query form must pass the ownership check");
 
     browserEngine.sessions.delete(browserId);
-    await fetch(`${base}/api/session/${session.sessionId}`, { method: "DELETE" });
+    await fetch(`${base}/api/session/${session.sessionId}`, { method: "DELETE", headers: secret });
   } finally {
     await new Promise(resolve => server.close(resolve));
   }

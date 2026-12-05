@@ -602,8 +602,62 @@ app.get(["/relay", "/relay/"], (req, res) => {
   res.setHeader("referrer-policy", "no-referrer");
   res.type("html").send(relayJoinPage());
 });
-app.use(express.json({ limit: "256kb" }));
+app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
+  // Keep the exact bytes for versioned request signatures (v3). Bounded by the
+  // same 256 kB parser limit, so this is not an unbounded body copy.
+  if (buf && buf.length) req.rawBody = buf;
+} }));
 app.use(express.urlencoded({ extended: false, limit: CFG.maxFormBodyBytes }));
+// ---------- Versioned API surface ----------
+// /api/v1 is the public platform API (API keys). The browsing API is versioned
+// separately: v2 proves the caller holds the session secret, v3 signs each
+// request, and v4 uses a short-lived scoped capability token. Every version
+// resolves to the same handlers, but the credential check happens before the
+// route can read a session.
+const VERSIONED_API = Object.freeze({
+  2: { status: "stable", auth: "session-secret" },
+  3: { status: "stable", auth: "signed-request" },
+  4: { status: "beta", auth: "capability-token" }
+});
+app.use((req, res, next) => {
+  // Only the browsing surfaces are versioned here. /api/v1 is the public
+  // platform API, and /api/v2/venues is the search API, so neither is touched.
+  const match = req.path.match(/^\/api\/v(\d+)(\/(?:session|vpn|cast|browser)(?:\/.*)?)$/);
+  if (!match || match[1] === "1") return next();
+  const version = Number(match[1]);
+  if (!VERSIONED_API[version]) return respondError(res, 404, "That Veyra API version does not exist.", "API_VERSION_UNSUPPORTED");
+  const suffix = match[2] || "/";
+  const query = req.url.slice(req.path.length);
+  req.apiVersion = version;
+  req.apiOriginalPath = req.path;
+  res.set("Veyra-API-Version", String(version));
+  res.set("Veyra-API-Auth", VERSIONED_API[version].auth);
+  res.set("Cache-Control", "no-store");
+  req.url = "/api" + suffix + query;
+  return enforceVersionAuth(req, res, next);
+});
+// Legacy (unversioned) session routes still work, but only with the session
+// secret. A session id alone must never read a cookie jar or drive a session.
+app.use((req, res, next) => {
+  if (req.apiVersion) return next();
+  const sid = requestSessionSid(req);
+  if (!sid) return next();
+  const rec = sessionManager.peek(sid);
+  if (!rec) return next();
+  if (sessionSecretMatches(req, rec)) return next();
+  return respondError(res, 403, "This Veyra session needs its session secret. Reload Veyra to start a fresh session.", "SESSION_SECRET_REQUIRED");
+});
+app.get("/api/versions", (req, res) => {
+  res.set("Cache-Control", "no-store").json({
+    ok: true,
+    current: 2,
+    versions: [
+      { version: 1, status: "legacy", auth: "session-secret", note: "Unprefixed routes. Session routes require the session secret." },
+      ...Object.entries(VERSIONED_API).map(([version, profile]) => ({ version: Number(version), ...profile }))
+    ]
+  });
+});
+
 app.use(["/api/session", "/api/browser/session", "/api/search"], (req, res, next) => {
   res.set("Cache-Control", "no-store");
   if (req.query.private === "1" || (req.baseUrl === "/api/search" && !authStore.userFromRequest(req))) req.veyraPrivateTraffic = true;
@@ -6240,6 +6294,104 @@ function sessionInfo(sid, rec) {
     serverTime: new Date().toISOString(), guest: !rec.userId, incognito: !!rec.incognito, vpn: vpnManager.sessionInfo?.(sid) || null };
 }
 app.get('/api/sessions', requireAdmin, (req, res) => res.json({ ok: true, ...sessionManager.report(), vpnConnections: vpnManager.status().connections, browser: browserEngine.status(), failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null }));
+// ---------- Session capability credentials ----------
+// The session id names a session; it must not authorize one. Every reading or
+// mutating route also needs either the per-session secret (v1/v2), a request
+// signature derived from it (v3), or a short-lived scoped token (v4).
+const CAPABILITY_KEY = crypto.randomBytes(32);
+const CAPABILITY_TTL_MS = 10 * 60 * 1000;
+const SESSION_CAPABILITY_SCOPES = Object.freeze(["session:read", "session:write", "vpn:control", "cast:control", "browser:control"]);
+const seenSignatures = new Map();
+
+function requestSessionSid(req) {
+  const m = String(req.path || "").match(/^\/(?:api\/)?session\/([^/?#]+)/);
+  if (m) return normalizeSessionId(decodeURIComponent(m[1]));
+  // Only these surfaces take a session id in the body or query. A proxied
+  // page carries ?sid= so it can use the session's cookie jar; requiring a
+  // secret there would break ordinary browsing, and a frame cannot send one.
+  if (!/^\/(?:api\/)?(?:vpn|cast|browser)\//.test(String(req.path || ""))) return "";
+  const candidate = req.body?.sessionId || req.body?.sid || req.query?.sid || req.query?.sessionId || req.get?.("x-veyra-proxy-session") || "";
+  return normalizeSessionId(candidate);
+}
+function sessionSecretMatches(req, rec) {
+  const got = String(req.get("x-veyra-session-secret") || "");
+  const want = String(rec?.secret || "");
+  return !!want && got.length === want.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+}
+function bodyDigest(req) {
+  return crypto.createHash("sha256").update(req.rawBody || Buffer.alloc(0)).digest("hex");
+}
+function signedRequestProblem(req, rec) {
+  const ts = Number(req.get("x-veyra-timestamp") || 0);
+  const nonce = String(req.get("x-veyra-nonce") || "");
+  const signature = String(req.get("x-veyra-signature") || "");
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 5 * 60 * 1000) return ["This signed request is outside the five-minute window.", "SIGNATURE_EXPIRED"];
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(nonce)) return ["This signed request is missing a nonce.", "SIGNATURE_NONCE_REQUIRED"];
+  if (!signature) return ["This version needs a signed request.", "SIGNATURE_REQUIRED"];
+  const path = req.apiOriginalPath || req.path;
+  const canonical = `${req.method}\n${path}\n${ts}\n${nonce}\n${bodyDigest(req)}`;
+  const want = crypto.createHmac("sha256", String(rec.secret || "")).update(canonical).digest("base64url");
+  if (signature.length !== want.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(want))) return ["This request signature is not valid for this session.", "SIGNATURE_INVALID"];
+  const now = Date.now();
+  for (const [key, expiresAt] of seenSignatures) if (expiresAt <= now) seenSignatures.delete(key);
+  const replayKey = `${rec.id}:${nonce}`;
+  if (seenSignatures.has(replayKey)) return ["This signed request was already used.", "SIGNATURE_REPLAYED"];
+  seenSignatures.set(replayKey, now + 10 * 60 * 1000);
+  while (seenSignatures.size > 5000) seenSignatures.delete(seenSignatures.keys().next().value);
+  return null;
+}
+function capabilityScopeFor(req) {
+  const path = String(req.path || "").replace(/^\/api/, "");
+  if (/^\/vpn(\/|$)/.test(path)) return "vpn:control";
+  if (/^\/cast(\/|$)/.test(path)) return "cast:control";
+  if (/^\/browser(\/|$)/.test(path)) return "browser:control";
+  if (/^\/session(\/|$)/.test(path)) return (req.method === "GET" || req.method === "HEAD") ? "session:read" : "session:write";
+  return "session:read";
+}
+function issueSessionCapability(rec) {
+  const exp = Date.now() + CAPABILITY_TTL_MS;
+  const payload = Buffer.from(JSON.stringify({ v: 4, sid: rec.id, scopes: SESSION_CAPABILITY_SCOPES, iat: Date.now(), exp, jti: crypto.randomBytes(9).toString("base64url") })).toString("base64url");
+  const sig = crypto.createHmac("sha256", CAPABILITY_KEY).update(payload).digest("base64url");
+  return { token: `v4.${payload}.${sig}`, scopes: [...SESSION_CAPABILITY_SCOPES], expiresAt: new Date(exp).toISOString() };
+}
+function capabilityProblem(req, rec) {
+  const token = String(req.get("x-veyra-capability") || "");
+  if (!token) return ["This version needs a scoped capability token.", "CAPABILITY_REQUIRED"];
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v4") return ["This capability token is not valid.", "CAPABILITY_INVALID"];
+  const want = crypto.createHmac("sha256", CAPABILITY_KEY).update(parts[1]).digest("base64url");
+  if (parts[2].length !== want.length || !crypto.timingSafeEqual(Buffer.from(parts[2]), Buffer.from(want))) return ["This capability token is not valid.", "CAPABILITY_INVALID"];
+  let payload;
+  try { payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")); } catch { return ["This capability token is not valid.", "CAPABILITY_INVALID"]; }
+  if (payload.sid !== rec.id) return ["This capability token belongs to another session.", "CAPABILITY_WRONG_SESSION"];
+  if (!(Number(payload.exp) > Date.now())) return ["This capability token expired. Ask Veyra for a fresh one.", "CAPABILITY_EXPIRED"];
+  const needed = capabilityScopeFor(req);
+  if (!Array.isArray(payload.scopes) || !payload.scopes.includes(needed)) return [`This capability token does not grant ${needed}.`, "CAPABILITY_SCOPE"];
+  return null;
+}
+function enforceVersionAuth(req, res, next) {
+  const sid = requestSessionSid(req);
+  if (!sid) return next();
+  const rec = sessionManager.peek(sid);
+  if (!rec) return next();
+  const version = req.apiVersion;
+  if (version === 2) {
+    if (sessionSecretMatches(req, rec)) return next();
+    return respondError(res, 403, "This Veyra session needs its session secret.", "SESSION_SECRET_REQUIRED");
+  }
+  if (version === 3) {
+    const problem = signedRequestProblem(req, rec);
+    if (!problem) return next();
+    return respondError(res, 403, problem[0], problem[1]);
+  }
+  if (version === 4) {
+    const problem = capabilityProblem(req, rec);
+    if (!problem) return next();
+    return respondError(res, 403, problem[0], problem[1]);
+  }
+  return next();
+}
+
 function sessionPolicySummary() {
   return {
     ...runtimeSessionPolicy,
@@ -6355,6 +6507,9 @@ app.post('/api/session', async (req, res) => {
   res.status(201).json({
     ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null,
     relay: { code: rec.relayCode, secret: rec.relaySecret },
+    sessionSecret: rec.secret,
+    capabilities: issueSessionCapability(rec),
+    api: { current: 2, versions: ["1 (legacy, secret required)", "2 (session secret)", "3 (signed request)", "4 (scoped capability)"] },
     plan: subscriptions.describe({ userId: user?.id || "", role }), sessionLimitSource: limitInfo.source
   });
 });

@@ -1,6 +1,7 @@
 "use strict";
 
 const { setMaxListeners } = require("node:events");
+const crypto = require("node:crypto");
 
 
 
@@ -86,6 +87,9 @@ class SessionManager {
         throw err;
       }
       rec = { id: sid, createdAt: t, lastUsed: t, cookies: new Map(), chromiumUaByHost: new Map(), vpnProfileId: null, browserSessions: new Set(), requests: 0, bytesOut: 0, abort: new AbortController() };
+      // Every session starts with its own capability secret. The id names the
+      // session; this secret is what authorizes reading or driving it.
+      rec.secret = crypto.randomBytes(32).toString("base64url");
       // One signal can cover many concurrent page subresources.
       setMaxListeners(0, rec.abort.signal);
       this.sessions.set(sid, rec);

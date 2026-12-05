@@ -144,7 +144,7 @@ server.on("listening", async () => {
     await ready;
     const rec = sessionManager.peek(guest1.sessionId);
     rec.cookies.set("test", { name: "test", value: "fixture" });
-    const close = await doFetch(`/api/session/${guest1.sessionId}/close`, { method: "POST" });
+    const close = await doFetch(`/api/session/${guest1.sessionId}/close`, { method: "POST", headers: { "x-veyra-session-secret": sessionManager.peek(guest1.sessionId).secret } });
     assert.equal((await close.json()).closed, true);
     release();
     assert.equal(signal.aborted, true, "session close signals in-flight fetches");
