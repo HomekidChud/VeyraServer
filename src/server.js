@@ -5021,6 +5021,45 @@ function discoverMediaManifest(job, text, base) {
 function isHlsPlaylistType(contentType) {
   return /^(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:\s*;|$)/i.test(String(contentType || "").trim());
 }
+// Signed HLS playlists are handed out per page render, and some CDN hosts
+// (phncdn's hv-h) answer 410/471 to a request even when the signature and the
+// Referer are both correct: they only accept the signature they issued to a
+// browser-shaped client on that page load, while the same media path with the
+// older `validfrom`/`hash` scheme plays fine. When a playlist is refused, the
+// proxy re-renders the embedding page and reuses a signature it accepts.
+const MEDIA_TOKEN_REFRESH_TTL_MS = 10 * 60 * 1000;
+const mediaTokenRefreshCache = new Map();
+const mediaTokenRefreshInflight = new Map();
+
+function mediaRefreshKey(sid, url) {
+  try { return `${sid}:${new URL(url).pathname}`; } catch { return ""; }
+}
+
+// Collect playlist URLs from a rendered page that point at the same media path
+// as `failingUrl`. Only the query string (the signature) may differ, so this
+// can never redirect playback to unrelated media.
+function harvestMediaCandidates(text, failingUrl, limit = 8) {
+  const out = [];
+  let targetPath = "";
+  try { targetPath = new URL(String(failingUrl || "")).pathname; } catch { return out; }
+  if (!targetPath) return out;
+  const normalized = String(text || "").replace(/\\+\//g, "/").replace(/\\u002f/gi, "/");
+  const seen = new Set();
+  for (const raw of normalized.match(/https?:\/\/[^\s"'<>\\]+/g) || []) {
+    const candidate = raw.replace(/&amp;/g, "&");
+    let parsed;
+    try { parsed = new URL(candidate); } catch { continue; }
+    if (!/^https?:$/.test(parsed.protocol)) continue;
+    if (!/\.m3u8$/i.test(parsed.pathname)) continue;
+    if (parsed.pathname !== targetPath) continue;
+    if (candidate === failingUrl || seen.has(candidate)) continue;
+    seen.add(candidate);
+    out.push(candidate);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 function rewriteMediaManifest(text, base, sid='', referrer='') {
   const src=String(text||'');
   // Child playlists and segments belong to the page that embedded the player,
@@ -9047,8 +9086,68 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       media471Fallback = true;
     }
   }
-
-
+  // The CDN refused a signed playlist the page itself handed out. Re-render
+  // the embedding page and reuse a signature for the same media path that the
+  // CDN does accept; playback otherwise dies right after the ad finishes.
+  let mediaTokenRefresh = false;
+  if (!media471Fallback && mediaRequest && sourceUrl && !signedYoutubeMedia
+    && (method === "GET" || method === "HEAD") && [403, 410, 471].includes(result.status)
+    && /\.m3u8(?:$|[?#])/i.test(canonical)) {
+    const refreshKey = mediaRefreshKey(sid, canonical);
+    try {
+      const chosenUrl = refreshKey ? await (async () => {
+        const cached = mediaTokenRefreshCache.get(refreshKey);
+        if (cached && Date.now() - cached.at < MEDIA_TOKEN_REFRESH_TTL_MS && cached.url && cached.url !== canonical) {
+          const probing = await fetchCached(cached.url, {
+            method, headers, referrer: sourceUrl, sessionId: sid, requestId: req.veyraRequestId,
+            userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries: 0, limitForContentType,
+            noCache: true, timeout: CFG.mediaRequestTimeoutMs, bodyTimeoutMs: CFG.mediaBodyTimeoutMs
+          }).catch(() => null);
+          if (probing && probing.status >= 200 && probing.status < 300) return cached.url;
+        }
+        const pending = mediaTokenRefreshInflight.get(refreshKey);
+        if (pending) return pending;
+        const job = (async () => {
+          const pageAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (record.abort.signal.aborted) return "";
+            const rendered = await browserScheduler.request(null, () => fetchCached(sourceUrl, {
+              method: "GET", headers: new Headers({ accept: pageAccept }), sessionId: sid, requestId: req.veyraRequestId,
+              userAgent: effectiveUserAgent || undefined, limit: CFG.maxProxyTextBytes, retries: 0,
+              noCache: true, timeout: CFG.requestTimeoutMs, bodyTimeoutMs: CFG.bodyTimeoutMs
+            }), { priority: browserPriority + 32, host: hostOf(sourceUrl), signal: record.abort.signal }).catch(() => null);
+            const html = rendered?.body ? rendered.body.toString("utf8") : "";
+            if (!html) continue;
+            for (const candidate of harvestMediaCandidates(html, canonical)) {
+              const probe = await fetchCached(candidate, {
+                method: "GET", headers: new Headers({ accept: "*/*" }), referrer: sourceUrl, sessionId: sid,
+                requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: CFG.maxProxyMediaBytes,
+                retries: 0, limitForContentType, noCache: true, timeout: CFG.mediaRequestTimeoutMs, bodyTimeoutMs: CFG.mediaBodyTimeoutMs
+              }).catch(() => null);
+              if (probe && probe.status >= 200 && probe.status < 300 && (isHlsPlaylistType(probe.contentType) || /^\s*#EXTM3U/.test(String(probe.body?.toString("utf8") || "").slice(0, 16)))) return candidate;
+            }
+          }
+          return "";
+        })();
+        mediaTokenRefreshInflight.set(refreshKey, job);
+        try { return await job; } finally { mediaTokenRefreshInflight.delete(refreshKey); }
+      })() : "";
+      if (chosenUrl) {
+        const refreshed = await fetchCached(chosenUrl, {
+          method, headers, body, referrer: sourceUrl, preserveQuery, sessionId: sid, requestId: req.veyraRequestId,
+          userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries: 0, limitForContentType,
+          noCache: true, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : CFG.requestTimeoutMs, bodyTimeoutMs,
+          streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary,
+          passthroughEventStream: mode === "resource" && !download
+        });
+        if (refreshed && refreshed.status >= 200 && refreshed.status < 300) {
+          result = refreshed;
+          mediaTokenRefresh = true;
+          if (refreshKey) mediaTokenRefreshCache.set(refreshKey, { url: chosenUrl, at: Date.now() });
+        }
+      }
+    } catch {}
+  }
 
   timing.upstream = performance.now();
   const streamable = mode === "resource" || !/html|xhtml/i.test(String(result.contentType || ""));
@@ -9213,6 +9312,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   res.setHeader("X-Veyra-Content-Type", result.contentType || "application/octet-stream");
   res.setHeader("X-Veyra-Proxy-Mode", mode);
   if (media471Fallback) res.setHeader("X-Veyra-Media-Retry", "hls-471-header-policy");
+  else if (mediaTokenRefresh) res.setHeader("X-Veyra-Media-Retry", "hls-token-refresh");
   if (fullPageEnhanced) res.setHeader("X-Veyra-Full-Page", "1");
   if (result.etag) res.setHeader("ETag", result.etag);
   if (result.lastModified) res.setHeader("Last-Modified", result.lastModified);
@@ -10584,7 +10684,8 @@ const __workerOps = {
   rewriteCss: (text, base, sid) => rewriteCssText(text, base, sid),
   rewriteJs: (text, base, sid) => rewriteJsText(text, base, sid),
   rewriteMedia: (text, base, sid, from) => rewriteMediaManifest(text, base, sid, from),
+  harvestMediaCandidates: (text, failingUrl, limit) => harvestMediaCandidates(text, failingUrl, limit),
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
