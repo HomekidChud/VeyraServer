@@ -31,6 +31,18 @@ const JOB_TIMEOUT_MS = 30_000;
 const MAX_QUEUE_PER_CODE = 96;
 const MAX_HEADER_COUNT = 64;
 const MAX_HEADER_BYTES = 32 * 1024;
+// A relayed answer is an ordinary HTTP response, so it can be reused for the
+// same session instead of being fetched again from the visitor's machine for
+// every reload, duplicate <script> tag or retry. Short by default: the relay is
+// a transport, not a CDN.
+const ASSET_TTL_MS = 60_000;
+const NEGATIVE_TTL_MS = 30_000;
+const MAX_CACHE_TTL_MS = 300_000;
+const MAX_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 512;
+const MAX_CACHE_ENTRY_BYTES = 4 * 1024 * 1024;
+const STATIC_TYPE = /^(?:text\/css|text\/javascript|application\/javascript|application\/x-javascript|image\/|font\/|application\/font|audio\/|video\/|application\/wasm|application\/octet-stream)/i;
+const STATIC_PATH = /\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|m4s|wasm|json)\b(?:[?#]|$)/i;
 
 function normalizeRelayCode(value) {
   const code = String(value || "").trim();
@@ -82,6 +94,43 @@ function sanitizeResponseHeaders(input) {
   return out;
 }
 
+function headerValue(headers, name) {
+  const value = headers?.[name];
+  return Array.isArray(value) ? value.join(", ") : String(value ?? "");
+}
+
+/** How long a relayed answer may be reused, in ms. 0 means never. */
+function reuseTtl(url, status, headers) {
+  const cacheControl = headerValue(headers, "cache-control").toLowerCase();
+  if (/(?:^|,)\s*(?:no-store|private)\b/.test(cacheControl)) return 0;
+  if (headerValue(headers, "vary") || headerValue(headers, "set-cookie")) return 0;
+  if (status === 404 || status === 410) return NEGATIVE_TTL_MS;
+  if (!Number.isFinite(status) || status < 200 || status >= 300 || status === 206) return 0;
+  const maxAge = /(?:^|,)\s*max-age\s*=\s*(\d+)/.exec(cacheControl);
+  if (maxAge) return Math.min(Number(maxAge[1]) * 1000, MAX_CACHE_TTL_MS);
+  if (/\bno-cache\b/.test(cacheControl)) return 0;
+  const contentType = headerValue(headers, "content-type");
+  if (STATIC_TYPE.test(contentType) || STATIC_PATH.test(String(url))) return ASSET_TTL_MS;
+  return 0;
+}
+
+function cacheKeyFor(code, method, url, headers) {
+  const names = Object.keys(headers).sort();
+  const digest = crypto.createHash("sha1")
+    .update(code).update("\n").update(method).update("\n").update(url);
+  for (const name of names) digest.update("\n").update(name).update(":").update(headers[name]);
+  return digest.digest("hex");
+}
+
+function responseFrom(record) {
+  const buffer = record.buffer || Buffer.alloc(0);
+  return new Response(buffer.length ? buffer : null, {
+    status: record.status,
+    headers: record.headers,
+    statusText: record.statusText
+  });
+}
+
 class DeviceEgress {
   constructor({ timeoutMs = JOB_TIMEOUT_MS, staleMs = AGENT_STALE_MS, now = Date.now } = {}) {
     this.timeoutMs = timeoutMs;
@@ -90,7 +139,10 @@ class DeviceEgress {
     this.agents = new Map(); // code -> { lastSeen, waiters:Set, queue:[], pending:Map }
     this.sessions = new Map(); // sessionId -> { code, since }
     this.hosts = new Map(); // `${sessionId}|${host}` -> timestamp
-    this.metrics = { jobs: 0, completed: 0, failed: 0, timeouts: 0 };
+    this.cache = new Map(); // hash -> { status, statusText, headers, buffer, expiresAt }
+    this.cacheBytes = 0;
+    this.inflight = new Map(); // hash -> Promise<record>, so duplicates share one job
+    this.metrics = { jobs: 0, completed: 0, failed: 0, timeouts: 0, reused: 0, coalesced: 0 };
   }
 
   agent(code) {
@@ -120,6 +172,7 @@ class DeviceEgress {
       queued: state ? state.queue.length : 0,
       inflight: state ? state.pending.size : 0,
       waiting: state ? state.waiters.size : 0,
+      cachedResponses: this.cache.size,
       metrics: { ...this.metrics }
     };
   }
@@ -212,9 +265,6 @@ class DeviceEgress {
       throw Object.assign(new Error("The relay only fetches public HTTP(S) addresses."), { code: "DEVICE_TARGET_REFUSED" });
     }
     const state = this.agent(key);
-    if (state.queue.length >= MAX_QUEUE_PER_CODE) {
-      throw Object.assign(new Error("The Veyra Relay queue is full."), { code: "DEVICE_RELAY_BUSY" });
-    }
     const method = String(init.method || "GET").toUpperCase();
     const headers = {};
     const source = init.headers instanceof Headers ? init.headers : new Headers(init.headers || {});
@@ -224,9 +274,39 @@ class DeviceEgress {
       headers[lower] = String(value);
     });
     headers["accept-encoding"] = "identity"; // the relay hands back a decoded buffer
+    const target = String(url);
     const body = init.body ? Buffer.from(init.body).toString("base64") : undefined;
-    const job = { id: crypto.randomUUID(), url: String(url), method, headers, body, maxBytes: MAX_BODY_BYTES };
+    // Only a plain GET is reusable: it is the shape a page repeats, and it has
+    // no request body that a share would silently drop.
+    const cacheKey = method === "GET" && !body ? cacheKeyFor(key, method, target, headers) : "";
+
+    if (cacheKey) {
+      const hit = this.cacheLookup(cacheKey);
+      if (hit) { this.metrics.reused += 1; return responseFrom(hit); }
+      const shared = this.inflight.get(cacheKey);
+      if (shared) { this.metrics.coalesced += 1; return responseFrom(await shared); }
+    }
+
+    if (state.queue.length >= MAX_QUEUE_PER_CODE) {
+      throw Object.assign(new Error("The Veyra Relay queue is full."), { code: "DEVICE_RELAY_BUSY" });
+    }
+
+    const job = { id: crypto.randomUUID(), url: target, method, headers, body, maxBytes: MAX_BODY_BYTES };
     this.metrics.jobs += 1;
+    const work = this.dispatch(state, job, init.signal).then(record => {
+      if (cacheKey) this.cacheStore(cacheKey, record, target);
+      return record;
+    });
+    if (cacheKey) {
+      this.inflight.set(cacheKey, work);
+      const settle = () => { if (this.inflight.get(cacheKey) === work) this.inflight.delete(cacheKey); };
+      work.then(settle, settle);
+    }
+    return responseFrom(await work);
+  }
+
+  /** Queue one job and resolve with a plain record other callers can share. */
+  dispatch(state, job, signal) {
     const answer = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         state.pending.delete(job.id);
@@ -234,21 +314,28 @@ class DeviceEgress {
         reject(Object.assign(new Error("The Veyra Relay did not answer in time."), { code: "DEVICE_RELAY_TIMEOUT" }));
       }, this.timeoutMs);
       state.pending.set(job.id, { resolve, reject, timer });
+      if (signal) {
+        signal.addEventListener("abort", () => {
+          const entry = state.pending.get(job.id);
+          if (entry) {
+            state.pending.delete(job.id);
+            clearTimeout(entry.timer);
+            entry.reject(Object.assign(new Error("Operation cancelled."), { code: "OPERATION_CANCELLED" }));
+          }
+        }, { once: true });
+      }
     });
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(job);
     else state.queue.push({ job });
-    const signal = init.signal;
-    if (signal) {
-      signal.addEventListener("abort", () => {
-        const entry = state.pending.get(job.id);
-        if (entry) { state.pending.delete(job.id); clearTimeout(entry.timer); entry.reject(Object.assign(new Error("Operation cancelled."), { code: "OPERATION_CANCELLED" })); }
-      }, { once: true });
-    }
-    const result = await answer;
-    if (result.error) {
+    return answer.then(result => this.recordFrom(result));
+  }
+
+  /** Validate a relay answer and turn it into a reusable record. */
+  recordFrom(result) {
+    if (!result || result.error) {
       this.metrics.failed += 1;
-      throw Object.assign(new Error(String(result.error)), { code: String(result.errorCode || "DEVICE_RELAY_ERROR") });
+      throw Object.assign(new Error(String(result?.error || "The relay sent no answer.")), { code: String(result?.errorCode || "DEVICE_RELAY_ERROR") });
     }
     const status = Number(result.status);
     if (!Number.isInteger(status) || status < 100 || status > 599) {
@@ -259,12 +346,41 @@ class DeviceEgress {
     if (buffer.length > MAX_BODY_BYTES) {
       throw Object.assign(new Error("The relay answer was too large."), { code: "DEVICE_RESPONSE_TOO_LARGE" });
     }
-    const responseHeaders = sanitizeResponseHeaders(result.headers);
-    return new Response(buffer.length ? buffer : null, {
+    return {
       status,
-      headers: responseHeaders,
-      statusText: String(result.statusText || "").slice(0, 120)
-    });
+      statusText: String(result.statusText || "").slice(0, 120),
+      headers: sanitizeResponseHeaders(result.headers),
+      buffer
+    };
+  }
+
+  cacheLookup(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.cache.delete(key);
+      this.cacheBytes -= entry.buffer.length;
+      return null;
+    }
+    // Refresh insertion order so the eviction below drops the coldest entry.
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  cacheStore(key, record, url) {
+    const ttl = reuseTtl(url, record.status, record.headers);
+    if (!ttl || record.buffer.length > MAX_CACHE_ENTRY_BYTES) return;
+    const previous = this.cache.get(key);
+    if (previous) { this.cache.delete(key); this.cacheBytes -= previous.buffer.length; }
+    this.cache.set(key, { ...record, expiresAt: this.now() + ttl });
+    this.cacheBytes += record.buffer.length;
+    while (this.cache.size > MAX_CACHE_ENTRIES || this.cacheBytes > MAX_CACHE_BYTES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cacheBytes -= this.cache.get(oldest).buffer.length;
+      this.cache.delete(oldest);
+    }
   }
 
   /** Drop idle agents so a long-lived process does not accumulate codes. */
@@ -274,6 +390,11 @@ class DeviceEgress {
       if (now - state.lastSeen > this.staleMs * 8 && state.pending.size === 0) this.agents.delete(code);
     }
     for (const [key, stamp] of this.hosts) if (now - stamp > 60 * 60_000) this.hosts.delete(key);
+    for (const [key, entry] of this.cache) {
+      if (entry.expiresAt > now) continue;
+      this.cacheBytes -= entry.buffer.length;
+      this.cache.delete(key);
+    }
   }
 }
 
