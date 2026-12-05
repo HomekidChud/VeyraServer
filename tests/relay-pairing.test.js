@@ -20,7 +20,8 @@ Object.assign(process.env, {
   VEYRA_ADMIN_EMAILS: "relay-admin@example.com",
   VEYRA_ADMIN_TOKEN: "pair-fixture-admin-token",
   FRONTEND_ORIGIN: origin, GATE_ENABLED: "false",
-  MONGODB_URI: "", VEYRA_CHROMIUM_ENABLED: "false"
+  MONGODB_URI: "", VEYRA_CHROMIUM_ENABLED: "false",
+  VEYRA_FRONTEND_URL: "https://app.example.test/web/"
 });
 
 (async () => {
@@ -51,7 +52,8 @@ Object.assign(process.env, {
     // The pairing page hands the fragment to the app instead of printing commands.
     const [pageStatus, page] = await request("/relay");
     assert.equal(pageStatus, 200);
-    assert.ok(String(page).includes("/web/"), "the page targets the app");
+    assert.ok(String(page).includes("https://app.example.test/web/"), "the page targets the app");
+    assert.equal(String(page).includes("/web/web/"), false, "the app path is joined once, not twice");
     assert.ok(String(page).includes("#relay="), "the pairing is carried in the fragment the app reads");
     assert.equal(/veyra-relay\.js --code/.test(String(page)), false, "the page no longer prints the run command");
     assert.equal(/<script[^>]+src=/i.test(String(page)), false, "the handoff page loads no external script");
