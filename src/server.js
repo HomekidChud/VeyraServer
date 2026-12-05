@@ -9109,8 +9109,13 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
         if (pending) return pending;
         const job = (async () => {
           const pageAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-          for (let attempt = 0; attempt < 3; attempt += 1) {
+          const REFRESH_ATTEMPTS = 5;
+          for (let attempt = 0; attempt < REFRESH_ATTEMPTS; attempt += 1) {
             if (record.abort.signal.aborted) return "";
+            // Fresh signatures sometimes need a beat: the CDN hands out a
+            // scheme it refuses a fraction of a second later. Back off before
+            // re-rendering so a second attempt does not replay the same token.
+            if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
             const rendered = await browserScheduler.request(null, () => fetchCached(sourceUrl, {
               method: "GET", headers: new Headers({ accept: pageAccept }), sessionId: sid, requestId: req.veyraRequestId,
               userAgent: effectiveUserAgent || undefined, limit: CFG.maxProxyTextBytes, retries: 0,
@@ -9144,6 +9149,10 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
           result = refreshed;
           mediaTokenRefresh = true;
           if (refreshKey) mediaTokenRefreshCache.set(refreshKey, { url: chosenUrl, at: Date.now() });
+        } else if (refreshKey) {
+          // The token we picked was refused too; drop it so the next request
+          // harvests a fresh set instead of replaying a dead signature.
+          mediaTokenRefreshCache.delete(refreshKey);
         }
       }
     } catch {}
