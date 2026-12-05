@@ -1,15 +1,16 @@
 "use strict";
 // Regression — sign-up URLs load through Veyra and never trigger the
-// sign-in session handoff; sign-in CLICKS are never intercepted.
+// sign-in session handoff; sign-in CLICKS are never intercepted, while
+// root-proxy sign-in form submissions are rerouted without their values.
 //
 // History: the runtime used to capture-phase intercept clicks on
 // sign-in/sign-up controls and post veyra:signin to the app (the old
 // "session handoff" choice). That interceptor killed form submissions
 // (GitHub's "Continue with Google" submit button was preventDefaulted
 // and its form POST never fired) and mis-resolved form actions, so it
-// was removed entirely — sign-in controls navigate naturally through
-// the fast proxy, and only location.assign/replace (isSigninRedirect)
-// still posts veyra:signin, which the app loads in-tab.
+// was removed entirely — sign-in anchors and JS redirects route through
+// the app, and a narrow submit handler reroutes sign-in forms before their
+// fields can enter Fast Proxy. Signup controls stay in the proxy.
 //
 // What remains asserted here:
 //   - the click interceptor is really gone (no signinControl, no
@@ -32,9 +33,8 @@ new Function(runtime);
 
 // ---------- the click interception is gone ----------
 // No signinControl helper, no capture-phase click listener posting
-// veyra:signin. Sign-in controls (anchors AND form submit buttons)
-// must navigate naturally: anchors through their rewritten /api/view
-// href, forms through the proxy POST.
+// veyra:signin. Sign-in anchors navigate naturally; root-proxy sign-in
+// form submits are guarded separately, without broad click interception.
 assert.doesNotMatch(runtime, /signinControl/, "the sign-in click interceptor must be removed");
 assert.doesNotMatch(runtime, /document\.addEventListener\('click'[^)]*\),true\)/, "no capture-phase click interceptor may remain");
 
@@ -78,7 +78,7 @@ for (const u of ["https://example.com/signup", "https://example.com/sign-up?ref=
   assert.equal(api.isSigninRedirect(u), false, `signup destination must not trigger the handoff: ${u}`);
 }
 // Genuine sign-in destinations must still trigger the handoff.
-for (const u of ["https://example.com/login", "https://accounts.google.com/o/oauth2/v2/auth", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "https://github.com/login/oauth/authorize"]) {
+for (const u of ["https://example.com/login", "https://chatgpt.com/auth/login_with?connection=google-oauth2", "https://auth.openai.com/authorize", "https://accounts.google.com/o/oauth2/v2/auth", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "https://github.com/login/oauth/authorize"]) {
   assert.equal(api.isSigninRedirect(u), true, `sign-in destination must keep the handoff: ${u}`);
 }
 

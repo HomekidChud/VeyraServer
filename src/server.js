@@ -4019,7 +4019,7 @@ ${pageActionsRuntime()}
   // controls and signup URLs load the site's real signup page through Veyra
   // so the user creates the account inside Veyra.
   var SIGNIN_AUTH_HOST=/^(?:accounts?\\.google\\.com|appleid\\.apple\\.com|login\\.(?:microsoftonline|microsoft|live)\\.com|securetoken\\.com|(?:auth|sso|signin|login|accounts)\\.[a-z0-9-]+\\.[a-z]{2,})$/i;
-  var SIGNIN_AUTH_PATH=/(?:^|\\/)(?:login|signin|sign-in|log-in|oauth|oauth2|openid|sso|servicelogin|authentication|authorize|dialog\\/oauth|i\\/oauth2|users\\/sign_in)(?:\\/?$|\\?|#)/i;
+  var SIGNIN_AUTH_PATH=/(?:^|\\/)(?:auth|login(?:[_-]with)?|signin|sign-in|log-in|oauth|oauth2|openid|sso|servicelogin|authentication|authorize|dialog\\/oauth|i\\/oauth2|users\\/sign_in)(?:\\/?$|\\?|#)/i;
   // Sign-up is not sign-in: a "Sign up"/"Create account"/"Register" control
   // (label or URL) must load the site's real signup page through Veyra so the
   // user creates their account inside Veyra — never the browser handoff.
@@ -4131,9 +4131,13 @@ ${pageActionsRuntime()}
   });
   document.addEventListener('auxclick',relayTargetLink);
   document.addEventListener('submit',function(ev){
-    if(rootProxiedFrame())return;
     const form=ev.target;if(!form)return;const method=String(form.method||'get').toUpperCase();
     const target=submitTarget(form,ev.submitter);if(!target)return;
+    if(rootProxiedFrame()){
+      const signInTarget=isSigninRedirect(target)?target:isSigninRedirect(virtualUrl)?virtualUrl:'';
+      if(signInTarget){ev.preventDefault();ev.stopImmediatePropagation();topPost({type:'veyra:signin',url:signInTarget,sessionId:SESSION_ID,pageUrl:virtualUrl,source:'form-submit'});}
+      return;
+    }
     if(method==='GET'){
       ev.preventDefault();const fd=new FormData(form,ev.submitter||undefined);const u=new URL(target);for(const [k,v] of fd.entries()){if(typeof v==='string')u.searchParams.append(k,v)}emit('document-navigation',u.href);return;
     }
