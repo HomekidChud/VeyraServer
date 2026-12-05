@@ -43,6 +43,10 @@ const assert = require("node:assert/strict");
     // the canonical API origin answers instead.
     assert.equal(requestOrigin(fakeReq({ host: "internal-lb:3000" })), "https://api.veyra.example", "an unrecognised host resolves to the canonical API origin");
     assert.equal(requestOrigin(fakeReq({ host: "api.veyra.example" })), "https://api.veyra.example", "a configured alias resolves to its canonical origin");
+    // X-Forwarded-Proto must not smuggle a scheme into Location.
+    const smuggled = requestOrigin(fakeReq({ host: "api.veyra.example", forwarded: "https://evil.example" }));
+    assert.equal(smuggled, "https://api.veyra.example", "a bogus forwarded proto falls back to https");
+    assert.ok(!smuggled.includes("evil"), "no attacker-controlled scheme reaches the redirect");
     assert.equal(requestOrigin(fakeReq({ host: frontendHost })), "https://api.veyra.example", "a request on the frontend host redirects to the API instead");
   } finally {
     if (previousRender === undefined) delete process.env.RENDER_EXTERNAL_URL;
