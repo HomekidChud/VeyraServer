@@ -619,6 +619,28 @@ const VERSIONED_API = Object.freeze({
   3: { status: "stable", auth: "signed-request" },
   4: { status: "beta", auth: "capability-token" }
 });
+// Browser-facing pages for each version root and its documentation. Kept out
+// of the JSON middleware below because they are HTML, not API responses.
+const API_PAGE_PROFILES = Object.freeze({
+  1: { status: "legacy", auth: "session-secret" },
+  ...VERSIONED_API
+});
+const apiVersionPages = require("./api-version-pages");
+function sendApiPage(res, html) {
+  res.set("Cache-Control", "public, max-age=300");
+  res.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'");
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "no-referrer");
+  return res.type("html").send(html);
+}
+for (const [versionKey, profile] of Object.entries(API_PAGE_PROFILES)) {
+  const version = Number(versionKey);
+  app.get([`/api/v${version}`, `/api/v${version}/`], (req, res) =>
+    sendApiPage(res, apiVersionPages.versionLandingPage(version, profile)));
+  app.get([`/api/v${version}/doc`, `/api/v${version}/doc/`], (req, res) =>
+    sendApiPage(res, apiVersionPages.versionDocPage(version, profile,
+      Object.entries(API_PAGE_PROFILES).map(([v, p]) => ({ version: Number(v), ...p })))));
+}
 app.use((req, res, next) => {
   // Only the browsing surfaces are versioned here. /api/v1 is the public
   // platform API, and /api/v2/venues is the search API, so neither is touched.
@@ -652,8 +674,20 @@ app.get("/api/versions", (req, res) => {
     ok: true,
     current: 2,
     versions: [
-      { version: 1, status: "legacy", auth: "session-secret", note: "Unprefixed routes. Session routes require the session secret." },
-      ...Object.entries(VERSIONED_API).map(([version, profile]) => ({ version: Number(version), ...profile }))
+      {
+        version: 1,
+        status: "legacy",
+        auth: "session-secret",
+        note: "Unprefixed routes. Session routes require the session secret.",
+        landing: "/api/v1/",
+        docs: "/api/v1/doc"
+      },
+      ...Object.entries(VERSIONED_API).map(([version, profile]) => ({
+        version: Number(version),
+        ...profile,
+        landing: `/api/v${version}/`,
+        docs: `/api/v${version}/doc`
+      }))
     ]
   });
 });
