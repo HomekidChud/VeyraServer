@@ -1650,19 +1650,30 @@ function markEscapedNavigation(req, res, url, sid) {
 function requestOrigin(req) {
   // Never build a redirect target from an unvalidated Host header: a proxy that
   // forwards a hostile Host would turn /api/view into an open redirect.
+  //
+  // The redirect must stay on the API this server actually serves. Falling back
+  // to CFG.frontendUrl sent escaped-path navigations (any site that keeps its own
+  // paths) to the browser app's origin, where /view_video.php 404s and the tab
+  // lands on Veyra's landing page instead of the proxied site.
   const proto = String(req.get("X-Forwarded-Proto") || req.protocol || "https").split(",")[0].trim() || "https";
   const host = String(req.get("host") || "").slice(0, 200).toLowerCase();
-  const fallback = String(CFG.frontendUrl || "https://veyraserver-xscy.onrender.com").replace(/\/+$/, "");
-  if (!host) return fallback;
-  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host)) return `${proto}://${host}`;
-  let fallbackHost = "";
-  try { fallbackHost = new URL(fallback).host.toLowerCase(); } catch {}
-  if (host === fallbackHost) return `${proto}://${host}`;
-  const origins = Array.isArray(CFG.n) ? CFG.n : [];
-  for (const candidate of origins) {
-    try { if (new URL(candidate).host.toLowerCase() === host) return `${proto}://${host}`; } catch {}
+  const aliases = [];
+  for (const raw of [CFG.publicApiOrigin, process.env.RENDER_EXTERNAL_URL, ...(Array.isArray(CFG.n) ? CFG.n : [])]) {
+    try {
+      const candidate = new URL(String(raw || ""));
+      if (!/^https?:$/.test(candidate.protocol) || !candidate.hostname) continue;
+      const candidateHost = candidate.host.toLowerCase();
+      if (!aliases.some(alias => alias.host === candidateHost)) aliases.push({ host: candidateHost, origin: candidate.origin });
+    } catch {}
   }
-  return fallback;
+  if (!host) return aliases[0]?.origin || "";
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host)) return `${proto}://${host}`;
+  const alias = aliases.find(candidate => candidate.host === host);
+  if (alias) return alias.origin;
+  // Unknown Host (including the frontend app's own host): answer from the
+  // canonical API origin. Reflecting an unvalidated Host into Location would be
+  // an open redirect, so the header is never used as a redirect target.
+  return aliases[0]?.origin || `${proto}://${host}`;
 }
 // (Removed) the direct-login handoff: HANDOFF_LOGIN_PAGES,
 // AUTH_PAGE_PATH and handoffLoginRedirect computed where the user's own
@@ -10556,4 +10567,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
