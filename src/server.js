@@ -7010,11 +7010,26 @@ async function browserVpnProfileForSession(sid) {
   };
 }
 
-function browserSessionOrThrow(browserSid) {
+// A browser session id is a random handle, but on its own it must never be
+// enough to drive or read a tab: the tab carries the proxy session's cookies,
+// so whoever holds the browser id could browse as that visitor. Every caller
+// that owns a browser session also holds the proxy session it was created
+// from, so we require that id alongside the browser id. The header is the
+// normal path; the query form exists only for responses that a browser loads
+// without a custom header (the screenshot <img> fallback).
+function browserSessionProof(req) {
+  return String(req.get("x-veyra-proxy-session") || req.query.proxySessionId || "");
+}
+function browserSessionOrThrow(browserSid, req) {
   const s = browserEngine.sessions.get(String(browserSid || ""));
   if (!s) throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
   if (s.proxySessionId) {
     requireLiveProxySession(s.proxySessionId);
+    if (req && browserSessionProof(req) !== s.proxySessionId) {
+      // Deliberately indistinguishable from a wrong id: do not confirm that
+      // this browser session exists to a caller that cannot prove ownership.
+      throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
+    }
     browserEngine.renewLease(s.id, 'api');
   }
   return s;
@@ -7105,7 +7120,7 @@ app.post('/api/browser/session', async (req, res) => {
 
 app.get('/api/browser/session/:sid', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     // While the tab sits on a security check, each UI poll re-detects whether
     // the user has finished it. The moment it clears, the clearance cookies +
     // user-agent sync into the fast-proxy session and the tab can return to
@@ -7123,14 +7138,14 @@ app.get('/api/browser/session/:sid', async (req, res) => {
 });
 app.post('/api/browser/session/:sid/heartbeat', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const renewed = browserEngine.renewLease(s.id, 'heartbeat');
     res.json({ ok: true, sessionId: s.id, leaseLastSeen: new Date(renewed.leaseLastSeen).toISOString(), leaseExpiresAt: new Date(renewed.leaseExpiresAt).toISOString() });
   } catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_HEARTBEAT_ERROR"); }
 });
 app.post('/api/browser/session/:sid/navigate', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const rawTarget = String(req.body?.url || "").trim();
     const sourceRef = parseSourceScheme(rawTarget);
     if (sourceRef) {
@@ -7168,23 +7183,23 @@ app.post('/api/browser/session/:sid/navigate', async (req, res) => {
 });
 app.post('/api/browser/session/:sid/input', async (req, res) => {
   try {
-    browserSessionOrThrow(req.params.sid);
+    browserSessionOrThrow(req.params.sid, req);
     const session = await browserEngine.input(req.params.sid, req.body || {}, { interactive: req.body?.interactive === true });
     res.json({ ok: true, session });
   }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_INPUT_ERROR"); }
 });
 app.post('/api/browser/session/:sid/history', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const session = await browserEngine.history(req.params.sid, String(req.body?.direction || "reload")); res.json({ ok: true, session }); }
+  try { browserSessionOrThrow(req.params.sid, req); const session = await browserEngine.history(req.params.sid, String(req.body?.direction || "reload")); res.json({ ok: true, session }); }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_HISTORY_ERROR"); }
 });
 app.post('/api/browser/session/:sid/stop', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const session = await browserEngine.stopNavigation(req.params.sid); res.json({ ok: true, session }); }
+  try { browserSessionOrThrow(req.params.sid, req); const session = await browserEngine.stopNavigation(req.params.sid); res.json({ ok: true, session }); }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_STOP_ERROR"); }
 });
 app.delete('/api/browser/session/:sid', async (req, res) => {
   try {
-    const s = browserSessionOrThrow(req.params.sid);
+    const s = browserSessionOrThrow(req.params.sid, req);
     const owner = s.proxySessionId;
     const result = await browserEngine.stop(req.params.sid);
     if (owner) sessionManager.unlinkBrowser(owner, req.params.sid);
@@ -7192,13 +7207,13 @@ app.delete('/api/browser/session/:sid', async (req, res) => {
   } catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_STOP_ERROR"); }
 });
 app.get('/api/browser/session/:sid/screenshot', async (req, res) => {
-  try { browserSessionOrThrow(req.params.sid); const image = await browserEngine.screenshot(req.params.sid); if (!image) return res.status(503).type('text/plain').send('Chromium screenshot unavailable.'); res.setHeader('Cache-Control', 'no-store'); res.type('jpeg').send(image); }
+  try { browserSessionOrThrow(req.params.sid, req); const image = await browserEngine.screenshot(req.params.sid); if (!image) return res.status(503).type('text/plain').send('Chromium screenshot unavailable.'); res.setHeader('Cache-Control', 'no-store'); res.type('jpeg').send(image); }
   catch (e) { respondError(res, e.status || 404, e.message, e.code || "BROWSER_SCREENSHOT_ERROR"); }
 });
 const { framePreset, serveFrames } = require('./browser/frame-stream');
 app.get('/api/browser/session/:sid/frames', async (req, res) => {
   const checkLive = () => {
-    const session = browserSessionOrThrow(req.params.sid);
+    const session = browserSessionOrThrow(req.params.sid, req);
     if (!session.proxySessionId || req.get('x-veyra-proxy-session') !== session.proxySessionId) {
       throw Object.assign(new Error('Browser session not found.'), { code: 'BROWSER_SESSION_NOT_FOUND', status: 404 });
     }
@@ -7592,7 +7607,14 @@ app.get("/api/search/vertical", async (req, res) => {
   } finally { request.dispose(); }
 });
 
-app.get('/api/browser/status', (req, res) => res.json({ ok: true, ...browserEngine.status(), failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null, config: { backend: CFG.browserBackend, enabled: CFG.browserEnabled, headless: CFG.browserHeadless, maxSessions: CFG.maxBrowserSessions, maxPages: CFG.maxBrowserPages, maxContexts: CFG.maxBrowserContexts } }));
+app.get('/api/browser/status', (req, res) => {
+  // Capacity and readiness are public so the client can probe a cold lane.
+  // The session list is not: each entry names a live browser tab, and a tab id
+  // is enough to reach that tab's routes. Only an administrator may see it.
+  const status = browserEngine.status();
+  if (!isAdminRequest(req)) delete status.sessionList;
+  res.json({ ok: true, ...status, failover: failoverController ? failoverController.report() : null, snapshots: snapshotStore ? snapshotStore.report() : null, config: { backend: CFG.browserBackend, enabled: CFG.browserEnabled, headless: CFG.browserHeadless, maxSessions: CFG.maxBrowserSessions, maxPages: CFG.maxBrowserPages, maxContexts: CFG.maxBrowserContexts } });
+});
 
 
 app.post('/api/browser/retry', async (req, res) => {
@@ -9535,7 +9557,11 @@ load();
 </script>
 </body></html>`;
 }
-app.get("/api/debug/status", (req, res) => res.json(buildStatusReport()));
+// The report names every live proxy session and its cookie count, which makes
+// each id a browsing capability. It used to be public: one unauthenticated GET
+// handed out the whole session table. It is an operator view, so it must be
+// behind the same gate as the rest of /api/debug.
+app.get("/api/debug/status", requireAdmin, (req, res) => res.json(buildStatusReport()));
 
 
 app.get("/api/debug/jobs", requireAdmin, (req, res) => {
@@ -10230,4 +10256,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, get accessGate() { return accessGate; }, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
