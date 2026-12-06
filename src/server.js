@@ -2752,10 +2752,28 @@ async function fetchCached(url, opts = {}) {
     // waits to be refused once before switching.
     const deviceFirst = only || (relayReady && !!sid &&
       ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow)));
-    const result = await (upstreamFetchBuffer || fetchBuffer)(url, {
-      ...opts, signal, cached: cachedEntry,
-      ...(deviceFirst ? { upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true } : {})
-    });
+    const deviceOpts = { upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true };
+    let result;
+    try {
+      result = await (upstreamFetchBuffer || fetchBuffer)(url, {
+        ...opts, signal, cached: cachedEntry,
+        ...(deviceFirst ? deviceOpts : {})
+      });
+    } catch (error) {
+      // The relay is the only exit, so its transport failing is the whole
+      // session failing: a dropped poll connection would otherwise show the
+      // visitor "this site could not be loaded" for a page that reloads fine.
+      // Nothing else is tried — a direct fetch is what the relay exists to
+      // avoid — so this is one retry through the same relay, then the error.
+      // The error may arrive wrapped by the fetch layer, so the decision is
+      // made on the lane rather than on the code: when the relay is the only
+      // exit, one retry through that same relay is always the right next step.
+      const retryable = only && method !== "POST" && method !== "PUT" && method !== "PATCH" && method !== "DELETE";
+      if (!retryable) throw error;
+      result = await (upstreamFetchBuffer || fetchBuffer)(url, {
+        ...opts, signal, cached: null, ...deviceOpts
+      });
+    }
     if (deviceFirst) result.viaDevice = true;
     // First refusal for this host: retry that one request through the relay.
     // Everything downstream (rewriting, cookies, error codes, cache) is the
@@ -9043,7 +9061,12 @@ async function streamOversizeResponse(req, res, result, ctx) {
 
 
 
-const PROXY_OWN_PARAMS = new Set(["url", "target", "u", "sid", "from", "download", "veyra_popup"]);
+// Query parameters that belong to Veyra's own request and must never be copied
+// onto the target URL. `relay` is the pairing code the app attaches so the
+// server knows which relay carries this session; merging it into the target
+// appended the code to every outbound request (sites saw it, and it travelled
+// into canonical URLs and history), so it is dropped here like `sid`.
+const PROXY_OWN_PARAMS = new Set(["url", "target", "u", "sid", "relay", "from", "download", "veyra_popup"]);
 function mergeStrayProxyParams(req, canonical) {
   if (!canonical || !req.originalUrl) return canonical;
   let extra;
