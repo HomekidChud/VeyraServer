@@ -39,6 +39,11 @@
  */
 
 const os = require("node:os");
+const fs = require("node:fs");
+const path = require("node:path");
+const net = require("node:net");
+const crypto = require("node:crypto");
+const { spawn } = require("node:child_process");
 
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 // A relay-only session sends the whole page through here — the document, every
@@ -48,6 +53,15 @@ const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 12);
 const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
+// Some sites answer a plain HTTP client with a JavaScript challenge no amount of
+// waiting can clear; only a browser can. The relay already runs on the visitor's
+// own computer, so it can drive that computer's browser instead of asking Veyra
+// to start one: the page is then loaded from the same connection, with the same
+// cookies, and Veyra only displays the result. Off unless a browser is found;
+// VEYRA_RELAY_BROWSER=0 / --no-browser disables it.
+const BROWSER_MODE = !/^(?:0|off|no|false)$/i.test(String(arg("browser", process.env.VEYRA_RELAY_BROWSER || "auto")));
+const BROWSER_VISIBLE = /^(?:1|on|yes|true|visible)$/i.test(String(arg("browser-window", process.env.VEYRA_RELAY_BROWSER_VISIBLE || "")));
+const BROWSER_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_BROWSER_TIMEOUT_MS || 25000);
 
 function arg(name, fallback = "") {
   const index = process.argv.indexOf(`--${name}`);
@@ -86,6 +100,39 @@ function allowedTarget(raw) {
   return url;
 }
 
+// One cookie jar per host, kept here rather than at Veyra: a challenge cookie
+// is bound to this connection and this browser, so it belongs on this computer.
+// It also means the document the browser solved keeps working for the scripts,
+// stylesheets and XHR that follow it.
+const cookieJar = new Map();
+
+function jarFor(host) {
+  const key = String(host || "").toLowerCase();
+  if (!cookieJar.has(key)) cookieJar.set(key, new Map());
+  return cookieJar.get(key);
+}
+
+function cookieHeaderFor(host) {
+  const jar = cookieJar.get(String(host || "").toLowerCase());
+  if (!jar || !jar.size) return "";
+  return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
+function rememberCookies(host, setCookieList) {
+  const jar = jarFor(host);
+  for (const line of setCookieList || []) {
+    const [pair, ...attributes] = String(line).split(";");
+    const index = pair.indexOf("=");
+    if (index <= 0) continue;
+    const name = pair.slice(0, index).trim();
+    const value = pair.slice(index + 1).trim();
+    const expired = attributes.some(attribute => /^\s*max-age\s*=\s*0\s*$/i.test(attribute))
+      || attributes.some(attribute => /^\s*expires\s*=/i.test(attribute) && Date.parse(attribute.split("=").slice(1).join("=")) < Date.now());
+    if (!name || expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+}
+
 async function runJob(job) {
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
@@ -93,9 +140,14 @@ async function runJob(job) {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const started = Date.now();
   try {
+    const requestHeaders = { ...(job.headers || {}) };
+    if (!requestHeaders.cookie && !requestHeaders.Cookie) {
+      const sticky = cookieHeaderFor(target.hostname);
+      if (sticky) requestHeaders.cookie = sticky;
+    }
     const response = await fetch(target.href, {
       method: job.method || "GET",
-      headers: job.headers || {},
+      headers: requestHeaders,
       body: job.body ? Buffer.from(job.body, "base64") : undefined,
       redirect: "manual",
       signal: controller.signal
@@ -108,7 +160,26 @@ async function runJob(job) {
       if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) return;
       headers[lower] = value;
     });
+    rememberCookies(target.hostname, response.headers.getSetCookie ? response.headers.getSetCookie() : []);
     respond(job.url, response.status, buffer.length, Date.now() - started);
+    // A challenge is not an answer: when the relay can use this computer's own
+    // browser, load the page there (same connection, same cookies), let the
+    // check finish, and hand Veyra the finished document instead.
+    const wantsDocument = /text\/html|application\/xhtml/i.test(String(requestHeaders.accept || job.headers?.accept || ""))
+      || /text\/html/i.test(String(headers["content-type"] || ""));
+    if (wantsDocument && looksChallenged(buffer, headers, response.status)) {
+      const solved = await solveInBrowser(job.url);
+      if (solved) {
+        rememberCookies(target.hostname, solved.cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
+        return {
+          id: job.id,
+          status: 200,
+          statusText: "OK",
+          headers: { "content-type": "text/html; charset=utf-8" },
+          bodyB64: Buffer.from(solved.html).toString("base64")
+        };
+      }
+    }
     return { id: job.id, status: response.status, statusText: response.statusText, headers, bodyB64: buffer.toString("base64") };
   } catch (error) {
     const reason = controller.signal.aborted ? "timed out" : String(error && error.message || error);
@@ -123,6 +194,320 @@ function respond(url, status, bytes, ms) {
   let host = url;
   try { host = new URL(url).host + new URL(url).pathname; } catch {}
   say(`→   ${status}  ${host}  ${(bytes / 1024).toFixed(1)} kB  ${ms} ms`);
+}
+
+// ── browser solving ─────────────────────────────────────────────────────────
+// A site protected by a JavaScript challenge answers this program the same way
+// it answers any other non-browser client: "Just a moment…". Waiting cannot
+// clear it and Veyra must not start its own browser, because that browser would
+// leave from Veyra's address. The visitor's computer already has a browser, so
+// the relay drives that one: it opens the page, lets the challenge finish, and
+// hands Veyra the finished HTML plus the cookies the browser collected. The
+// page then displays inside Veyra while every byte came from this machine.
+//
+// This is deliberately a small, self-contained DevTools client: the relay is
+// fetched as a single file with `curl | node -`, so it cannot depend on
+// playwright or puppeteer, and it must work on Node 18 where there is no global
+// WebSocket. Everything below is plain node:net plus a text-frame parser.
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function browserCandidates() {
+  const list = [];
+  if (process.env.VEYRA_RELAY_CHROME) list.push(process.env.VEYRA_RELAY_CHROME);
+  if (process.platform === "darwin") {
+    list.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    );
+  } else if (process.platform === "win32") {
+    for (const root of [process.env["PROGRAMFILES"], process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]) {
+      if (!root) continue;
+      list.push(
+        path.join(root, "Google/Chrome/Application/chrome.exe"),
+        path.join(root, "Microsoft/Edge/Application/msedge.exe"),
+        path.join(root, "Chromium/Application/chrome.exe")
+      );
+    }
+  } else {
+    list.push(
+      "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium",
+      "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge", "/snap/bin/chromium"
+    );
+  }
+  return list;
+}
+
+function findBrowser() {
+  for (const candidate of browserCandidates()) {
+    try { if (candidate && fs.existsSync(candidate)) return candidate; } catch {}
+  }
+  return "";
+}
+
+// A minimal RFC 6455 client: enough to speak DevTools, no extensions, no
+// fragmentation on the way out, and it reassembles what Chrome sends.
+class MiniSocket {
+  constructor(socket) {
+    this.socket = socket;
+    this.buffer = Buffer.alloc(0);
+    this.handlers = [];
+    this.partial = "";
+    this.closed = false;
+    socket.on("data", chunk => { this.buffer = Buffer.concat([this.buffer, chunk]); this.drain(); });
+    socket.on("close", () => this.end());
+    socket.on("error", () => this.end());
+  }
+  end() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const handler of this.handlers) if (handler.close) handler.close();
+  }
+  on(handler) { this.handlers.push(handler); }
+  static connect(url) {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(url);
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = Number(parsed.port || 80);
+      const key = crypto.randomBytes(16).toString("base64");
+      const socket = net.connect(port, host);
+      let handshake = Buffer.alloc(0);
+      const fail = error => { try { socket.destroy(); } catch {} reject(error); };
+      socket.setTimeout(15000, () => fail(new Error("the browser's debug port did not answer")));
+      socket.once("error", fail);
+      socket.once("connect", () => {
+        socket.write(
+          `GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
+          `Host: ${parsed.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      const onData = chunk => {
+        handshake = Buffer.concat([handshake, chunk]);
+        const end = handshake.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        socket.removeListener("data", onData);
+        socket.removeListener("error", fail);
+        socket.setTimeout(0);
+        const head = handshake.subarray(0, end).toString("latin1");
+        if (!/^HTTP\/1\.1 101/i.test(head)) return fail(new Error("the browser refused the debug connection"));
+        const ws = Object.create(MiniSocket.prototype);
+        ws.socket = socket; ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = ""; ws.closed = false;
+        socket.on("data", rest => { if (!ws.closed) { ws.buffer = Buffer.concat([ws.buffer, rest]); ws.drain(); } });
+        socket.on("close", () => ws.end());
+        socket.on("error", () => ws.end());
+        ws.buffer = handshake.subarray(end + 4);
+        resolve(ws);
+        if (ws.buffer.length) ws.drain();
+      };
+      socket.on("data", onData);
+    });
+  }
+  frame(opcode, payload) {
+    const mask = crypto.randomBytes(4);
+    const body = Buffer.from(payload);
+    const masked = Buffer.alloc(body.length);
+    for (let i = 0; i < body.length; i++) masked[i] = body[i] ^ mask[i % 4];
+    let header;
+    if (body.length < 126) header = Buffer.from([0x80 | opcode, 0x80 | body.length]);
+    else if (body.length < 65536) { header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 0x80 | 126; header.writeUInt16BE(body.length, 2); }
+    else { header = Buffer.alloc(10); header[0] = 0x80 | opcode; header[1] = 0x80 | 127; header.writeBigUInt64BE(BigInt(body.length), 2); }
+    if (!this.closed) this.socket.write(Buffer.concat([header, mask, masked]));
+  }
+  send(text) { this.frame(1, text); }
+  close() { this.frame(8, Buffer.alloc(0)); try { this.socket.destroy(); } catch {} this.end(); }
+  drain() {
+    while (this.buffer.length >= 2) {
+      const first = this.buffer[0], second = this.buffer[1];
+      const fin = (first & 0x80) !== 0, opcode = first & 0x0f, masked = (second & 0x80) !== 0;
+      let length = second & 0x7f, offset = 2;
+      if (length === 126) { if (this.buffer.length < 4) return; length = this.buffer.readUInt16BE(2); offset = 4; }
+      else if (length === 127) {
+        if (this.buffer.length < 10) return;
+        const big = this.buffer.readBigUInt64BE(2);
+        if (big > 64n * 1024n * 1024n) { this.close(); return; }
+        length = Number(big); offset = 10;
+      }
+      const maskOffset = offset;
+      if (masked) offset += 4;
+      if (this.buffer.length < offset + length) return;
+      let payload = this.buffer.subarray(offset, offset + length);
+      if (masked) {
+        const mask = this.buffer.subarray(maskOffset, maskOffset + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+      }
+      this.buffer = this.buffer.subarray(offset + length);
+      if (opcode === 9) { this.frame(10, payload); continue; }
+      if (opcode === 8) { this.close(); return; }
+      if (opcode !== 0 && opcode !== 1) continue;
+      if (opcode === 0 && !this.partial) continue;
+      this.partial += payload.toString("utf8");
+      if (!fin) continue;
+      const message = this.partial;
+      this.partial = "";
+      for (const handler of this.handlers) if (handler.message) handler.message(message);
+    }
+  }
+}
+
+class DevTools {
+  constructor(socket) {
+    this.socket = socket;
+    this.next = 1;
+    this.pending = new Map();
+    socket.on({
+      message: text => {
+        let payload; try { payload = JSON.parse(text); } catch { return; }
+        if (!payload || !payload.id || !this.pending.has(payload.id)) return;
+        const entry = this.pending.get(payload.id);
+        this.pending.delete(payload.id);
+        if (payload.error) entry.reject(new Error(String(payload.error.message || "DevTools error")));
+        else entry.resolve(payload.result);
+      },
+      close: () => {
+        for (const entry of this.pending.values()) entry.reject(new Error("the browser closed"));
+        this.pending.clear();
+      }
+    });
+  }
+  send(method, params = {}, sessionId = "") {
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error(`${method} timed out`));
+      }, 30000);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    });
+  }
+}
+
+let browserState = null;
+let browserDisabled = false;
+
+async function launchBrowser() {
+  const binary = findBrowser();
+  if (!binary) return null;
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "veyra-relay-browser-"));
+  const args = [
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "--no-first-run", "--no-default-browser-check", "--disable-features=Translate,MediaRouter",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--window-size=1280,900", "about:blank"
+  ];
+  if (!BROWSER_VISIBLE) args.unshift("--headless=new", "--disable-gpu", "--mute-audio", "--hide-scrollbars");
+  const child = spawn(binary, args, { stdio: "ignore" });
+  const stop = () => { try { child.kill(); } catch {} try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} };
+  process.once("exit", stop);
+  const portFile = path.join(profile, "DevToolsActivePort");
+  for (let i = 0; i < 160; i++) {
+    await sleep(250);
+    if (!fs.existsSync(portFile)) { if (child.exitCode !== null) break; continue; }
+    const [port, wsPath] = String(fs.readFileSync(portFile, "utf8")).split("\n");
+    if (!port || !wsPath) continue;
+    try {
+      const socket = await MiniSocket.connect(`ws://127.0.0.1:${port.trim()}${wsPath.trim()}`);
+      return { binary, child, stop, devtools: new DevTools(socket) };
+    } catch { /* keep waiting until the loop ends */ }
+  }
+  stop();
+  return null;
+}
+
+async function ensureBrowser() {
+  if (browserDisabled) return null;
+  if (browserState) return browserState;
+  if (!BROWSER_MODE) { browserDisabled = true; return null; }
+  browserState = await launchBrowser();
+  if (!browserState) {
+    browserDisabled = true;
+    say("!   no Chrome, Chromium or Edge found — challenge pages will be shown as they arrive");
+    say("    set VEYRA_RELAY_CHROME to a browser path to solve them on this computer");
+    return null;
+  }
+  say(`browser ${path.basename(browserState.binary)} — challenge pages will be solved on this computer`);
+  return browserState;
+}
+
+// Markers a challenge page leaves behind. They are checked on the raw response
+// so the relay only starts a browser when it actually needs one.
+function looksChallenged(body, headers = {}, status = 0) {
+  if (headers["cf-mitigated"] || headers["x-veyra-challenge"]) return true;
+  if (![401, 403, 429, 503].includes(Number(status))) return false;
+  const text = Buffer.isBuffer(body) ? body.subarray(0, 200000).toString("utf8") : String(body || "");
+  return /just a moment|challenge-platform|cf-challenge|__cf_chl|attention required|cf-turnstile|checking your browser/i.test(text);
+}
+
+function looksChallengedTitle(title) {
+  return /just a moment|attention required|checking your browser|please wait/i.test(String(title || ""));
+}
+
+// Open the page in the visitor's browser, wait for the challenge to clear, and
+// return the finished document with the cookies that cleared it.
+async function solveInBrowser(url) {
+  const browser = await ensureBrowser();
+  if (!browser) return null;
+  let targetId = "";
+  try {
+    const created = await browser.devtools.send("Target.createTarget", { url: "about:blank" });
+    targetId = created.targetId;
+    const attached = await browser.devtools.send("Target.attachToTarget", { targetId, flatten: true });
+    const session = attached.sessionId;
+    await browser.devtools.send("Page.enable", {}, session);
+    await browser.devtools.send("Network.enable", {}, session);
+    await browser.devtools.send("Page.navigate", { url }, session);
+    const deadline = Date.now() + BROWSER_TIMEOUT_MS;
+    let cleared = false;
+    while (Date.now() < deadline) {
+      await sleep(600);
+      const probe = await browser.devtools.send("Runtime.evaluate", {
+        expression: "({title: document.title || '', ready: document.readyState || '', text: document.body ? document.body.innerText.length : 0})",
+        returnByValue: true
+      }, session).catch(() => null);
+      const value = probe && probe.result && probe.result.value;
+      if (!value) continue;
+      if (value.ready === "complete" && value.text > 0 && !looksChallengedTitle(value.title)) { cleared = true; break; }
+    }
+    if (!cleared) {
+      const last = await browser.devtools.send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, session).catch(() => null);
+      say(`!   ${new URL(url).hostname} still shows "${String(last?.result?.value || "a challenge").slice(0, 60)}" in this browser`);
+      return null;
+    }
+    const dom = await browser.devtools.send("Runtime.evaluate", {
+      expression: "'<!doctype html>\\n' + document.documentElement.outerHTML",
+      returnByValue: true
+    }, session);
+    const html = String(dom && dom.result && dom.result.value || "");
+    if (!html || html.length < 64) return null;
+    const cookieResult = await browser.devtools.send("Network.getAllCookies", {}, session).catch(() => null);
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    const cookies = (cookieResult && cookieResult.cookies || []).filter(cookie => {
+      const domain = String(cookie.domain || "").replace(/^\./, "");
+      return domain === host || host.endsWith(`.${domain}`);
+    });
+    say(`✓   solved a browser check at ${new URL(url).hostname} — ${(html.length / 1024).toFixed(0)} kB, ${cookies.length} cookie(s)`);
+    return { html, cookies };
+  } catch (error) {
+    say(`!   browser check at ${new URL(url).hostname} failed: ${error && error.message || error}`);
+    return null;
+  } finally {
+    if (targetId) browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+function cookieHeaders(cookies) {
+  return cookies.map(cookie => {
+    const parts = [`${cookie.name}=${cookie.value}`, `Domain=${cookie.domain}`, `Path=${cookie.path || "/"}`];
+    if (cookie.secure) parts.push("Secure");
+    if (cookie.httpOnly) parts.push("HttpOnly");
+    if (cookie.sameSite) parts.push(`SameSite=${cookie.sameSite}`);
+    return parts.join("; ");
+  });
 }
 
 // A refusal that waiting cannot fix: the plan does not include relay, or the
@@ -230,6 +615,12 @@ async function main() {
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
   say(`server ${server} · ${POLLERS} connections · runs until you stop it (Ctrl+C)`);
+  if (BROWSER_MODE) {
+    const found = findBrowser();
+    say(found ? `browser ${BROWSER_VISIBLE ? "windowed" : "headless"} — ${found}` : "browser none found — challenge pages will be shown unsolved");
+  } else {
+    say("browser off — challenge pages will be shown unsolved (--browser to solve them here)");
+  }
   say(`share  ${server}/relay#code=${code}&secret=${encodeURIComponent(secret)}`);
   say("       open that link on another computer to run a relay for this same session");
   say("       the link carries this session's relay credential — send it only to a machine you control");
@@ -257,11 +648,17 @@ async function main() {
   await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i)));
 }
 
-main().catch(error => {
-  if (error instanceof RelayRefused) {
-    process.stderr.write(refusalMessage(error));
+// Required by the tests: the relay is a script, but its browser solver has to
+// be exercisable without a pairing code.
+module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob };
+
+if (require.main === module) {
+  main().catch(error => {
+    if (error instanceof RelayRefused) {
+      process.stderr.write(refusalMessage(error));
+      process.exit(1);
+    }
+    process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
     process.exit(1);
-  }
-  process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
-  process.exit(1);
-});
+  });
+}
