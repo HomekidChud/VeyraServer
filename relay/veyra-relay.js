@@ -44,13 +44,19 @@ const path = require("node:path");
 const net = require("node:net");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const zlib = require("node:zlib");
 
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 // A relay-only session sends the whole page through here — the document, every
 // script, stylesheet, image, XHR and media segment — so the default has to be
 // wide enough that assets do not queue behind each other. Each poller is one
 // idle HTTP request.
-const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 12);
+// A relay-only session sends every asset through here, so the number of idle
+// requests is the page's real parallelism: a page with sixty images behind six
+// pollers arrives ten deep, and the visitor watches a strip of grey boxes. The
+// long polls are cheap (they are unanswered requests), so keep far more of them
+// than there are things to fetch.
+const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
 const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
 // Some sites answer a plain HTTP client with a JavaScript challenge no amount of
@@ -536,10 +542,19 @@ async function pollOnce() {
 }
 
 async function answer(job, result) {
+  // The uplink is the slow hop in this direction, and JSON with base64 bodies
+  // makes it worse: compressing first turns a 300 kB document into ~60 kB on the
+  // wire. Small answers are not worth the CPU.
+  const body = Buffer.from(JSON.stringify(result), "utf8");
+  const compressed = body.length > 2048 ? zlib.gzipSync(body, { level: 6 }) : null;
   const response = await fetch(`${server}/api/relay/result?code=${encodeURIComponent(code)}`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-veyra-relay-secret": secret },
-    body: JSON.stringify(result)
+    headers: {
+      "content-type": "application/json",
+      ...(compressed ? { "content-encoding": "gzip" } : {}),
+      "x-veyra-relay-secret": secret
+    },
+    body: compressed || body
   });
   if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
 }
@@ -652,7 +667,13 @@ async function main() {
 // be exercisable without a pairing code.
 module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob };
 
-if (require.main === module) {
+// `curl … | node -` evaluates this file from stdin, where `require.main` is
+// undefined, so the guard below was false and the relay exited with no output
+// and status 0 — it looked like the command simply did nothing. Node reports
+// those runs as argv[1] === "-".
+const fromStdin = process.argv[1] === "-";
+
+if (require.main === module || (fromStdin && !module.parent)) {
   main().catch(error => {
     if (error instanceof RelayRefused) {
       process.stderr.write(refusalMessage(error));

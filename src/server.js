@@ -661,8 +661,15 @@ app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), async
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
   noteRelayLiveness(verdict);
+  // The relay's uplink is the slow hop, so a relay that can compress its answer
+  // does: gzip turns a 300 kB document into ~60 kB on the way up. Both forms are
+  // accepted because a relay started before this shipped sends plain JSON.
+  let raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body || ''), 'utf8');
+  if (raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+    try { raw = zlib.gunzipSync(raw, { maxOutputLength: 64 * 1024 * 1024 }); } catch { raw = Buffer.alloc(0); }
+  }
   let payload = null;
-  try { payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '')); } catch { payload = null; }
+  try { payload = JSON.parse(raw.toString('utf8')); } catch { payload = null; }
   if (!payload || !payload.id) return res.status(400).json({ error: 'Malformed relay answer.' });
   const accepted = deviceEgress.complete(code, payload.id, payload);
   res.json({ ok: accepted });
@@ -2703,7 +2710,16 @@ async function fetchCached(url, opts = {}) {
     && !relayOnly && !opts.beforeRedirect && !relayFirstPolicy.matches(hostOf(normalized))
     && !opts.private && cacheSafeUrl(normalized) && !hasCredentialRequestHeaders(headers)
     && !headers.has("range") && !(sid && (cookieHeader(sid, normalized) || vpnManager.requiresVpnForSession(sid)));
-  const sessionCache = safeRequest && CFG.sessionCacheEnabled && canCacheSession(rec);
+  // A relay-only session may keep its own copy of what it fetched. The entry is
+  // session-scoped (never shared, so another visitor can never read it) and
+  // nothing else can produce that response for this session while the relay is
+  // the only exit, so a reload costs nothing instead of another trip through the
+  // visitor's uplink. Cookies do not disqualify it here: the jar belongs to the
+  // same session that would read the entry back.
+  const relaySafeRequest = relayOnly && method === "GET" && !opts.noCache
+    && !opts.beforeRedirect && !opts.private && cacheSafeUrl(normalized)
+    && !hasCredentialRequestHeaders(headers) && !headers.has("range");
+  const sessionCache = (safeRequest || relaySafeRequest) && CFG.sessionCacheEnabled && canCacheSession(rec);
   const sharedCache = safeRequest && CFG.globalCacheEnabled && (!sid || canCacheSession(rec));
   // Streaming callers may share buffered cache entries, never a live reader.
   const canCoalesce = (sessionCache || sharedCache) && !opts.streamOversize && !opts.passthroughBinary;
@@ -2801,7 +2817,12 @@ async function fetchCached(url, opts = {}) {
     }
     if (sessionCache || sharedCache) {
       const bodyBytes = Buffer.byteLength(result.body || Buffer.alloc(0));
-      const responseCacheable = !result.viaDevice && cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
+      // Relayed responses used to bypass the cache entirely, which meant every
+      // reload paid the full round trip through the visitor's uplink again. The
+      // cache here is the session's own (never shared) and, while the relay is
+      // the only exit, nothing else could have produced this response for this
+      // session — so keeping it is safe and makes a reload nearly instant.
+      const responseCacheable = (!result.viaDevice || only) && cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
         && !result.redirectChain?.length && !result.stream && bodyBytes <= CFG.maxCacheBodyBytes;
       if (sessionCache && responseCacheable) cacheSet(proxyCache, key, { response: result, etag: result.etag, lastModified: result.lastModified }, CFG.maxProxyCacheEntries);
       else if (sessionCache) proxyCache.delete(key);
