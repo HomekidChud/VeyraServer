@@ -44,6 +44,7 @@ const path = require("node:path");
 const net = require("node:net");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const tls = require("node:tls");
 const zlib = require("node:zlib");
 
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
@@ -57,6 +58,8 @@ const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 // long polls are cheap (they are unanswered requests), so keep far more of them
 // than there are things to fetch.
 const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
+// One socket instead of a poll per request. Polling stays as the fallback.
+const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELAY_TUNNEL || "1"));
 const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
 // Some sites answer a plain HTTP client with a JavaScript challenge no amount of
@@ -272,22 +275,30 @@ class MiniSocket {
     for (const handler of this.handlers) if (handler.close) handler.close();
   }
   on(handler) { this.handlers.push(handler); }
-  static connect(url) {
+  static connect(url, extraHeaders = {}) {
     return new Promise((resolve, reject) => {
       const parsed = new URL(url);
       const host = parsed.hostname.replace(/^\[|\]$/g, "");
-      const port = Number(parsed.port || 80);
+      const secure = parsed.protocol === "wss:";
+      const port = Number(parsed.port || (secure ? 443 : 80));
       const key = crypto.randomBytes(16).toString("base64");
-      const socket = net.connect(port, host);
+      const socket = secure
+        ? tls.connect({ host, port, servername: host })
+        : net.connect(port, host);
+      const extra = Object.entries(extraHeaders)
+        .filter(([, value]) => value !== undefined && value !== null && value !== "")
+        .map(([name, value]) => `${name}: ${value}\r\n`)
+        .join("");
       let handshake = Buffer.alloc(0);
       const fail = error => { try { socket.destroy(); } catch {} reject(error); };
       socket.setTimeout(15000, () => fail(new Error("the browser's debug port did not answer")));
       socket.once("error", fail);
-      socket.once("connect", () => {
+      socket.once(secure ? "secureConnect" : "connect", () => {
         socket.write(
           `GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
           `Host: ${parsed.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
-          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
+          `${extra}\r\n`
         );
       });
       const onData = chunk => {
@@ -614,6 +625,52 @@ function refusalMessage(error) {
   ].join("\n");
 }
 
+async function runTunnel() {
+  const base = server.replace(/\/+$/, "").replace(/^http/, "ws");
+  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}`;
+  let connected = false;
+  let failures = 0;
+  while (failures < 3) {
+    let socket = null;
+    try {
+      socket = await MiniSocket.connect(url, { "x-veyra-relay-secret": secret, "user-agent": "veyra-relay" });
+    } catch (error) {
+      failures += 1;
+      if (!connected) say(`!   tunnel could not open (${error && error.message || error})`);
+      await sleep(1500);
+      continue;
+    }
+    connected = true;
+    failures = 0;
+    say("tunnel open — jobs arrive on this one connection");
+    await new Promise(resolve => {
+      let done = false;
+      const finish = () => { if (done) return; done = true; resolve(); };
+      socket.on({ close: finish });
+      socket.on({
+        message: text => {
+          let message = null;
+          try { message = JSON.parse(text); } catch { return; }
+          if (!message || message.type !== "job" || !message.job) return;
+          runJob(message.job)
+            .then(result => { try { socket.send(JSON.stringify({ type: "result", result })); } catch {} })
+            .catch(() => {});
+        }
+      });
+      // The server counts a relay as live only while it hears from it; a quiet
+      // socket must still say it is here, or jobs stop being sent.
+      const ping = setInterval(() => { try { socket.send('{"type":"ping"}'); } catch { finish(); } }, 15000);
+      const guard = setInterval(() => { if (socket.closed) finish(); }, 1000);
+      ping.unref?.();
+      guard.unref?.();
+      if (socket.closed) finish();
+    });
+    say("tunnel closed — reconnecting");
+    await sleep(1000);
+  }
+  return connected;
+}
+
 async function main() {
   if (!/^[A-Za-z0-9_-]{12,64}$/.test(code) || !secret) {
     process.stderr.write([
@@ -629,7 +686,7 @@ async function main() {
     process.exit(1);
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
-  say(`server ${server} · ${POLLERS} connections · runs until you stop it (Ctrl+C)`);
+  say(`server ${server} · ${TUNNEL_ENABLED ? "one tunnel connection" : `${POLLERS} connections`} · runs until you stop it (Ctrl+C)`);
   if (BROWSER_MODE) {
     const found = findBrowser();
     say(found ? `browser ${BROWSER_VISIBLE ? "windowed" : "headless"} — ${found}` : "browser none found — challenge pages will be shown unsolved");
@@ -659,6 +716,10 @@ async function main() {
       say("stopped — Veyra stops using this relay immediately");
       process.exit(0);
     });
+  }
+  if (TUNNEL_ENABLED) {
+    if (await runTunnel()) return;
+    say("!   tunnel unavailable — falling back to polling");
   }
   await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i)));
 }

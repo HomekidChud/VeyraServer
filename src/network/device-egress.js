@@ -27,13 +27,18 @@ const crypto = require("crypto");
 
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const AGENT_STALE_MS = 45_000;
-const JOB_TIMEOUT_MS = 30_000;
+// A page can be answered by the relay's own browser (a challenge), which takes
+// longer than a plain fetch; the relay still gives up on its own before this.
+const JOB_TIMEOUT_MS = 60_000;
 // A request body travels to the relay inside the poll answer, base64-encoded,
 // so it is bounded separately from the response body.
 const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024;
 // Every request of a relay-only session queues here, so the ceiling has to
 // cover a busy page (a document plus a hundred assets) without rejecting work.
 const MAX_QUEUE_PER_CODE = 512;
+// Jobs in flight on one tunnel. Enough to saturate a page, small enough that a
+// relay's browser is never asked for more than it can chew at once.
+const MAX_TUNNEL_INFLIGHT = 96;
 const MAX_HEADER_COUNT = 64;
 const MAX_HEADER_BYTES = 32 * 1024;
 // A relayed answer is an ordinary HTTP response, so it can be reused for the
@@ -155,7 +160,7 @@ class DeviceEgress {
     if (!key) return null;
     let state = this.agents.get(key);
     if (!state) {
-      state = { lastSeen: 0, waiters: new Set(), queue: [], pending: new Map() };
+      state = { lastSeen: 0, waiters: new Set(), queue: [], pending: new Map(), tunnel: null };
       this.agents.set(key, state);
     }
     return state;
@@ -178,6 +183,7 @@ class DeviceEgress {
       inflight: state ? state.pending.size : 0,
       waiting: state ? state.waiters.size : 0,
       cachedResponses: this.cache.size,
+      tunnel: !!state?.tunnel,
       metrics: { ...this.metrics }
     };
   }
@@ -189,6 +195,58 @@ class DeviceEgress {
     const out = [];
     for (const [sid, entry] of this.sessions) if (entry?.code === key) out.push(sid);
     return out;
+  }
+
+  /** Note that this relay just proved it is running (poll, status, answer, socket). */
+  markSeen(code) {
+    const state = this.agent(code);
+    if (state) state.lastSeen = this.now();
+    return state;
+  }
+
+  /**
+   * A persistent connection from the relay. While it is open, jobs are written
+   * to it instead of waiting for the relay's next poll, which removes the poll
+   * round trip and the small army of idle requests a page needs otherwise.
+   */
+  attachTunnel(code, socket) {
+    const state = this.markSeen(code);
+    if (!state) return null;
+    const previous = state.tunnel;
+    state.tunnel = socket;
+    if (previous && previous !== socket) { try { previous.close(); } catch {} }
+    // A job that was waiting for a poller goes out immediately.
+    setImmediate(() => this.drainTunnel(state));
+    return state;
+  }
+
+  detachTunnel(code, socket) {
+    const state = this.agents.get(normalizeRelayCode(code));
+    if (!state) return false;
+    if (state.tunnel && state.tunnel !== socket) return false;
+    state.tunnel = null;
+    return true;
+  }
+
+  tunnelOpen(state) {
+    const socket = state?.tunnel;
+    return !!socket && socket.readyState === 1;
+  }
+
+  drainTunnel(state) {
+    if (!this.tunnelOpen(state)) return;
+    while (state.queue.length) {
+      const next = state.queue[0];
+      if (!this.sendTunnel(state, next.job)) break;
+      state.queue.shift();
+    }
+  }
+
+  sendTunnel(state, job) {
+    try {
+      state.tunnel.send(JSON.stringify({ type: "job", job }));
+      return true;
+    } catch { return false; }
   }
 
   /**
@@ -281,6 +339,7 @@ class DeviceEgress {
     clearTimeout(entry.timer);
     this.metrics.completed += 1;
     entry.resolve(payload && typeof payload === "object" ? payload : { error: "Relay sent an empty answer." });
+    setImmediate(() => this.drainTunnel(state));
     return true;
   }
 
@@ -363,6 +422,12 @@ class DeviceEgress {
         }, { once: true });
       }
     });
+    // One open socket beats any number of pollers: the job goes out the moment
+    // it exists. Pollers stay as the fallback for a relay that cannot tunnel.
+    // A burst still has a ceiling: the tunnel is a pipe, not a licence to send
+    // five hundred jobs at once and let the relay's browser thrash.
+    const tunnelRoom = this.tunnelOpen(state) && state.pending.size < MAX_TUNNEL_INFLIGHT;
+    if (tunnelRoom && this.sendTunnel(state, job)) return answer.then(result => this.recordFrom(result));
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(job);
     else state.queue.push({ job });
