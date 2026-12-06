@@ -294,6 +294,10 @@ const CFG = Object.freeze({
   maxTextBytesPerResource: Math.min(numberEnv("MAX_TEXT_BYTES_PER_RESOURCE", P.maxTextBytesPerResource, 64 * 1024, 16 * 1024 * 1024), P.maxTextBytesPerResource),
   maxSourceFiles: numberEnv("MAX_SOURCE_FILES", 20000, 100, 250000),
   requestTimeoutMs: numberEnv("REQUEST_TIMEOUT_MS", 15000, 1000, 120000),
+  // A request the visitor's relay answers may first be handed to the browser on
+  // that computer to clear a challenge, which takes far longer than a plain
+  // fetch. Nothing on Veyra's side is waiting on a network hop of its own.
+  relayTimeoutMs: numberEnv("RELAY_TIMEOUT_MS", 55000, 5000, 120000),
   bodyTimeoutMs: numberEnv("BODY_TIMEOUT_MS", 15000, 1000, 120000),
   dnsTimeoutMs: numberEnv("DNS_TIMEOUT_MS", 4000, 500, 30000),
   maxRedirects: numberEnv("MAX_REDIRECTS", 6, 0, 15),
@@ -2776,7 +2780,13 @@ async function fetchCached(url, opts = {}) {
     // waits to be refused once before switching.
     const deviceFirst = only || (relayReady && !!sid &&
       ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow)));
-    const deviceOpts = { upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true };
+    // One attempt, with the relay's own budget: a challenge solved in the
+    // visitor's browser outlives the plain HTTP timeout, and retrying a page
+    // that is mid-challenge only queues the same work twice.
+    const deviceOpts = {
+      upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true,
+      timeout: CFG.relayTimeoutMs, retries: 0
+    };
     let result;
     try {
       result = await (upstreamFetchBuffer || fetchBuffer)(url, {
