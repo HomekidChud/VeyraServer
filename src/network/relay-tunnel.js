@@ -1,0 +1,94 @@
+"use strict";
+
+/**
+ * Veyra Relay tunnels — one WebSocket per relay instead of a poll per request.
+ *
+ * The relay normally learns about work by long-polling /api/relay/poll and
+ * answering each job with its own POST. That costs two round trips per request
+ * and leaves dozens of idle requests open for a page with many assets. Here the
+ * relay holds one socket open and the server writes jobs down it the moment they
+ * exist; answers come back the same way. Polling stays as the fallback for a
+ * relay that cannot reach this path (old script, blocked upgrade, flaky link).
+ *
+ * Path lives under /ws/, not /api/: Cloudflare in front of Render answers a bare
+ * 400 to WebSocket upgrades on /api/*.
+ *
+ * Frame shapes (JSON text):
+ *   server → relay  {"type":"job","job":{id,url,method,headers,body,maxBytes}}
+ *                   {"type":"pong"}
+ *   relay → server  {"type":"result","result":{id,status,headers,bodyB64,...}}
+ *                   {"type":"ping"}
+ */
+
+let WebSocketServer = null;
+try { ({ WebSocketServer } = require("ws")); } catch {}
+
+const TUNNEL_PATH = "/ws/device-relay";
+const MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
+
+class RelayTunnel {
+  constructor({ deviceEgress, authorize, log = () => {} } = {}) {
+    this.deviceEgress = deviceEgress;
+    this.authorize = authorize;
+    this.log = log;
+    this.wss = null;
+  }
+
+  attach(server) {
+    if (!WebSocketServer || !server || !this.deviceEgress) return null;
+    // noServer plus our own path check: several WebSocketServers share one HTTP
+    // server here, and ws aborts any upgrade a server did not claim.
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES });
+    this.wss.on("connection", (ws, req) => {
+      this.onConnection(ws, req).catch(error => {
+        this.log("warn", "RELAY-TUNNEL", `Tunnel handler failed: ${error.message}`);
+        try { ws.close(1011, "tunnel error"); } catch {}
+      });
+    });
+    this.wss.on("error", error => this.log("warn", "RELAY-TUNNEL", `Server error: ${error.message}`));
+    server.on("upgrade", (req, socket, head) => {
+      try {
+        const pathname = String(req.url || "").split("?")[0];
+        if (pathname !== TUNNEL_PATH) return;
+        this.wss.handleUpgrade(req, socket, head, ws => this.wss.emit("connection", ws, req));
+      } catch { try { socket.destroy(); } catch {} }
+    });
+    return this.wss;
+  }
+
+  async onConnection(ws, req) {
+    const verdict = await this.authorize(req).catch(error => ({ ok: false, error: error.message }));
+    if (!verdict || !verdict.ok) {
+      try { ws.close(4003, String(verdict?.code || "RELAY_REFUSED")); } catch {}
+      return;
+    }
+    const code = verdict.code;
+    // The device-egress layer talks to the socket directly: it only needs
+    // readyState, send and close, which a ws object already has.
+    const state = this.deviceEgress.attachTunnel(code, ws);
+    if (!state) { try { ws.close(4004, "unknown relay"); } catch {} return; }
+    this.log("info", "RELAY-TUNNEL", `Relay ${code.slice(0, 4)}… connected over one socket.`);
+    ws.on("message", data => {
+      this.deviceEgress.markSeen(code);
+      let message = null;
+      try { message = JSON.parse(String(data)); } catch { return; }
+      if (!message || typeof message !== "object") return;
+      if (message.type === "result" && message.result && message.result.id) {
+        this.deviceEgress.complete(code, message.result.id, message.result);
+        return;
+      }
+      if (message.type === "ping") {
+        try { ws.send(JSON.stringify({ type: "pong" })); } catch {}
+      }
+    });
+    ws.on("close", () => {
+      this.deviceEgress.detachTunnel(code, ws);
+      this.log("info", "RELAY-TUNNEL", `Relay ${code.slice(0, 4)}… socket closed; polling takes over.`);
+    });
+    ws.on("error", () => {});
+    // The relay knows the job sizes it can take; the server only needs the count.
+    try { ws.send(JSON.stringify({ type: "ready" })); } catch {}
+  }
+}
+
+module.exports = { RelayTunnel, TUNNEL_PATH };

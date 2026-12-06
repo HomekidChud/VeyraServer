@@ -49,6 +49,7 @@ const { createPublicCrawlTrainer, trainingUrl } = require("./services/neural-tra
 const { isChallengePage, detectChallengeType } = require("./browser/challenge-detector");
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
+const { RelayTunnel } = require("./network/relay-tunnel");
 const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
 const { RelayIdentities } = require("./network/relay-identities");
 const { createRelayFirstPolicy } = require("./network/relay-first-hosts");
@@ -10445,6 +10446,7 @@ app.get("/api/challenge/check", (req, res) => {
 
 let castServer = null;
 let wsRelay = null;
+let relayTunnel = null;
 
 
 
@@ -10959,6 +10961,27 @@ function startVeyraServer() {
         const attached = wsRelay.attach(httpServer);
         serverLog("info", "WS-RELAY", `WebSocket relay ${attached ? "attached at /ws/relay" : "unavailable (ws library missing)"}.`);
       } catch (e) { serverLog("warn", "WS-RELAY", `WebSocket relay not attached: ${e.message}`); }
+      try {
+        // The relay's persistent connection: jobs go down this socket instead of
+        // waiting for the relay's next poll. Polling keeps working, so a relay
+        // that never opens it behaves exactly as before.
+        relayTunnel = new RelayTunnel({
+          deviceEgress,
+          log: (level, source, msg) => serverLog(level, source, msg),
+          authorize: async req => {
+            const url = new URL(String(req.url || "/"), "http://localhost");
+            const fake = {
+              get: name => req.headers[String(name).toLowerCase()] || "",
+              query: { code: url.searchParams.get("code") || "" }
+            };
+            const verdict = await relayAccessFor(fake.query.code, fake);
+            if (verdict.ok) noteRelayLiveness(verdict);
+            return verdict;
+          }
+        });
+        const tunnel = relayTunnel.attach(httpServer);
+        serverLog("info", "RELAY-TUNNEL", `Relay tunnel ${tunnel ? "attached at /ws/device-relay" : "unavailable (ws library missing)"}.`);
+      } catch (e) { serverLog("warn", "RELAY-TUNNEL", `Relay tunnel not attached: ${e.message}`); }
       });
       httpServer.once("error", err => {
         serverLog("error", "SYSTEM", `HTTP listener failed: ${err.stack || err}`);

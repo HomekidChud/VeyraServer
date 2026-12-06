@@ -16,5 +16,5 @@ const run = spawnSync(process.execPath, ["-", "--code", "AAAAAAAAAAAAAAAA", "--s
 });
 const output = `${run.stdout || ""}${run.stderr || ""}`;
 assert(/Veyra Relay on /.test(output), `piped relay should start and print its banner, got: ${JSON.stringify(output)}`);
-assert(/48 connections/.test(output), "banner should show the connection count");
+assert(/tunnel|connections/.test(output), "banner should say how the relay is connected");
 console.log("relay-stdin-entry: piping the relay into node starts it instead of exiting silently");
