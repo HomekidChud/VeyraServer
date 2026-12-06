@@ -41,7 +41,11 @@
 const os = require("node:os");
 
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
-const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 6);
+// A relay-only session sends the whole page through here — the document, every
+// script, stylesheet, image, XHR and media segment — so the default has to be
+// wide enough that assets do not queue behind each other. Each poller is one
+// idle HTTP request.
+const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 12);
 const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
 
