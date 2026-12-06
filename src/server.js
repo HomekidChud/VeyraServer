@@ -536,7 +536,9 @@ app.use(["/api/resource", "/api/view"], express.raw({ type: () => true, limit: C
 // the session it belongs to names the account, and the account's plan decides.
 // An administrator is never gated. A code with no live session cannot serve
 // anything anyway, so it is refused rather than queued.
-function relayAccessFor(rawCode, req) {
+async function relayAccessFor(rawCode, req) {
+  // Never answer "that relay is gone" while the durable record is still loading.
+  await relayIdentities.ready;
   const code = normalizeRelayCode(rawCode);
   if (!code) return { ok: false, status: 400, error: 'Missing relay code.', code: 'RELAY_CODE_REQUIRED' };
   // The pairing code is minted per session and is not the session id. A
@@ -616,8 +618,8 @@ function noteRelayLiveness(verdict) {
   if (verdict.identity || verdict.permanent) relayIdentities.touch(verdict.code);
 }
 
-app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req, res) => {
-  const verdict = relayAccessFor(req.query.code, req);
+app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
   noteRelayLiveness(verdict);
@@ -629,7 +631,7 @@ app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req,
 });
 
 app.get('/api/relay/poll', async (req, res) => {
-  const verdict = relayAccessFor(req.query.code, req);
+  const verdict = await relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
   noteRelayLiveness(verdict);
@@ -639,8 +641,8 @@ app.get('/api/relay/poll', async (req, res) => {
   res.json({ job });
 });
 
-app.get('/api/relay/status', (req, res) => {
-  const verdict = relayAccessFor(req.query.code, req);
+app.get('/api/relay/status', async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
@@ -738,12 +740,12 @@ app.use((req, res, next) => {
 // app calls (it upgrades every session route once it holds the secret), and
 // registering the handler earlier made pairing answer "Unknown Veyra API
 // route" and left the session on its own unused relay code.
-app.post('/api/session/:sid/relay/pair', (req, res) => {
+app.post('/api/session/:sid/relay/pair', async (req, res) => {
   const sid = normalizeSessionId(req.params.sid);
   if (!sid || !sessionManager.peek(sid)) {
     return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
   }
-  const verdict = relayAccessFor(req.body?.code, req);
+  const verdict = await relayAccessFor(req.body?.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   deviceEgress.pairSession(sid, verdict.code);
   res.setHeader('cache-control', 'no-store');
@@ -831,6 +833,9 @@ const sessionManager = new SessionManager({
 });
 const proxySessions = sessionManager.sessions;
 const mongoStore = new MongoStore({ uri: CFG.mongoUri, dbName: CFG.mongoDb, maxPoolSize: CFG.mongoPoolSize, cacheBodyMaxBytes: CFG.mongoCacheBodyMaxBytes, cacheTtlMs: CFG.mongoCacheTtlMs });
+// A permanent relay has to survive a deploy, and a container's filesystem does
+// not. Mirror identities into MongoDB and hydrate them back on boot.
+relayIdentities.attachPersistence(mongoStore);
 const neuralModel = new NeuralCrawlerModel({
   savePath: process.env.NEURAL_MODEL_PATH || path.join(CFG.authDataDir, "neural-model.json"),
   saveIntervalMs: numberEnv("NEURAL_MODEL_SAVE_INTERVAL_MS", 60000, 5000, 86400000)
@@ -6721,6 +6726,7 @@ app.post('/api/session', async (req, res) => {
   // command already running on their computer keeps answering across sessions.
   // Guests and incognito still get a per-session identity, because there is no
   // account to attach a permanent one to.
+  if (rec.userId && !rec.incognito) await relayIdentities.ready;
   const durableRelay = rec.userId && !rec.incognito
     ? relayIdentities.forUser(rec.userId, { role, origin: String(req.get('origin') || '') })
     : null;
@@ -6790,13 +6796,14 @@ app.delete('/api/session/:sid/cookies', (req, res) => {
 // Settings instead of only on the page that a site refused. The session secret
 // is required (the versioned and legacy guards both enforce it), because the
 // code plus secret lets its holder answer requests for this session.
-app.get('/api/session/:sid/relay', (req, res) => {
+app.get('/api/session/:sid/relay', async (req, res) => {
   const sid = String(req.params.sid);
   if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
   const rec = sessionManager.peek(sid);
   if (!rec) return respondError(res, 404, "Session not found.", "SESSION_NOT_FOUND");
   // A signed-in visitor's relay is permanent: attach the account identity on
   // first look, so sessions created before this existed are upgraded in place.
+  if (rec.userId && !rec.incognito && !rec.relayPermanent) await relayIdentities.ready;
   if (rec.userId && !rec.incognito && !rec.relayPermanent) {
     const identity = relayIdentities.forUser(rec.userId, { role: rec.role || 'user' });
     if (identity) {

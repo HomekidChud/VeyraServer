@@ -140,6 +140,24 @@ class MongoStore {
     void this.withDb(db => db.collection("subscription_state").updateOne({ id: "global" }, { $set: doc }, { upsert: true }));
     return true;
   }
+  // A relay is permanent "until the visitor stops it", which has to include a
+  // deploy: a container's filesystem is thrown away, and a relay command the
+  // visitor already started must keep answering afterwards. Identities are
+  // stored sealed, so a database copy on its own cannot drive a relay.
+  async loadRelayIdentities() {
+    this.stats.reads += 1;
+    const doc = await this.withDb(db => db.collection("relay_identities").findOne({ id: "global" }, { projection: { _id: 0 } }));
+    if (!doc) return null;
+    this.stats.hits += 1;
+    return { identities: Array.isArray(doc.identities) ? doc.identities : [], updatedAt: doc.updatedAt || null };
+  }
+  async saveRelayIdentities(state) {
+    if (!Array.isArray(state?.identities)) return false;
+    const doc = { id: "global", identities: state.identities, updatedAt: state.updatedAt || new Date().toISOString() };
+    this.stats.writes += 1;
+    void this.withDb(db => db.collection("relay_identities").updateOne({ id: "global" }, { $set: doc }, { upsert: true }));
+    return true;
+  }
   async saveCrawlSummary(job) { if (!job?.id) return; const doc = { id: String(job.id), root: job.root, createdAt: job.createdAt, startedAt: job.startedAt || null, finishedAt: job.finishedAt || null, status: job.status, statusText: job.statusText, pageAccelerator: !!job.pageAccelerator, counts: job.counts || {}, resourceCount: job.resources?.length || 0, linkCount: job.links?.length || 0, expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) }; this.stats.writes += 1; void this.withDb(db => db.collection("crawl_runs").updateOne({ id: doc.id }, { $set: doc }, { upsert: true })); }
   async getLatestCrawlSummary(root) {
     if (!root) return null;
