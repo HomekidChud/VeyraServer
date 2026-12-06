@@ -667,7 +667,13 @@ async function main() {
 // be exercisable without a pairing code.
 module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob };
 
-if (require.main === module) {
+// `curl … | node -` evaluates this file from stdin, where `require.main` is
+// undefined, so the guard below was false and the relay exited with no output
+// and status 0 — it looked like the command simply did nothing. Node reports
+// those runs as argv[1] === "-".
+const fromStdin = process.argv[1] === "-";
+
+if (require.main === module || (fromStdin && !module.parent)) {
   main().catch(error => {
     if (error instanceof RelayRefused) {
       process.stderr.write(refusalMessage(error));
