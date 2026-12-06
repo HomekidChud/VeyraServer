@@ -61,6 +61,44 @@ const relayIdentities = new RelayIdentities({ log: (level, source, message) => s
 // leave from the visitor's own connection, because a refusal there has already
 // broken the flow by the time a retry could fix it.
 const relayFirstPolicy = createRelayFirstPolicy();
+// How much of the browsing traffic a connected relay carries.
+//
+//   only     (default) — every request this session makes leaves through the
+//                        relay on the visitor's computer. No direct fetch, no
+//                        VPN exit, no hosted Chromium. Ordinary lanes resume
+//                        only when the relay itself is not running.
+//   required          — same, and browsing refuses to happen at all while the
+//                        relay is down, instead of quietly using Veyra's
+//                        address. VEYRA_RELAY_MODE=required turns this on.
+//   fallback          — the historical behaviour (refusal retry plus the
+//                        relay-first host list) for operators who want it.
+const RELAY_MODE = /^(?:fallback|refused|off)$/i.test(String(process.env.VEYRA_RELAY_MODE || ""))
+  ? "fallback"
+  : /^(?:required|always|strict)$/i.test(String(process.env.VEYRA_RELAY_MODE || ""))
+    ? "required"
+    : "only";
+function relayCodeFor(sid, rec = null) {
+  if (!sid) return "";
+  return deviceEgress.codeForSession(sid) || String(rec?.relayCode || "");
+}
+// A session is relay-only while its relay is actually polling. The decision is
+// made once here, so every caller agrees on whether this request may leave
+// Veyra at all.
+function relayOnlyFor(sid, rec = null) {
+  if (!sid || RELAY_MODE === "fallback") return false;
+  const record = rec || sessionManager.peek(sid);
+  if (!record) return false;
+  if (record.prefs?.relayOnly === false) return false; // explicit opt-out
+  const code = relayCodeFor(sid, record);
+  return !!code && deviceEgress.connected(code);
+}
+function relayRequiredButOffline(sid, rec = null) {
+  if (!sid || RELAY_MODE !== "required") return false;
+  const record = rec || sessionManager.peek(sid);
+  if (!record) return false;
+  if (record.prefs?.relayOnly === false) return false;
+  return !!relayCodeFor(sid, record) && !deviceEgress.connected(relayCodeFor(sid, record));
+}
 const { AIAnswerEngine } = require("./services/ai-answer");
 const { discoverAnswerSources, STRATEGY: answerDiscoveryStrategy, SHORTLIST: answerDiscoveryShortlist } = require("./services/answer-discovery");
 const { createVenueSearch } = require("./services/venue-search");
@@ -646,7 +684,7 @@ app.get('/api/relay/status', async (req, res) => {
   if (!verdict.ok) return refuseRelay(res, verdict);
   noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
-  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent });
+  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent, mode: RELAY_MODE, only: RELAY_MODE !== "fallback" && deviceEgress.connected(verdict.code) });
 });
 
 // The relay prints this link once it is running so a second computer can join
@@ -2118,10 +2156,15 @@ async function fetchBuffer(url, opts = {}) {
         }
         if (cached?.etag) reqHeaders.set("if-none-match", cached.etag);
         if (cached?.lastModified) reqHeaders.set("if-modified-since", cached.lastModified);
-        const vpnEnabledForRequest = sessionId
+        // Device egress is the visitor's own relay: a VPN dispatcher or a
+        // custom agent would move the request off their computer and defeat
+        // the relay, so neither applies, and the VPN kill switch must not
+        // block a request that is already leaving from home.
+        const viaDevice = !!opts.deviceEgress;
+        const vpnEnabledForRequest = viaDevice ? false : (sessionId
           ? vpnManager.requiresVpnForSession?.(sessionId) ?? false
-          : vpnManager.requiresVpnForCrawler?.() ?? false;
-        const suppliedDispatcher = opts.dispatcher || (sessionId ? vpnManager.dispatcherForSession(sessionId) : vpnManager.dispatcherForCrawler());
+          : vpnManager.requiresVpnForCrawler?.() ?? false);
+        const suppliedDispatcher = viaDevice ? null : (opts.dispatcher || (sessionId ? vpnManager.dispatcherForSession(sessionId) : vpnManager.dispatcherForCrawler()));
         if (vpnEnabledForRequest && !suppliedDispatcher && vpnManager.killSwitch) {
           const e = Object.assign(new Error('Veyra VPN is unavailable and the kill switch blocked a direct upstream connection.'), { code: 'VPN_KILL_SWITCH' });
           throw e;
@@ -2650,10 +2693,14 @@ async function fetchCached(url, opts = {}) {
   };
   checkLive();
   const headers = new Headers(opts.headers || {});
+  // While a relay is connected it carries everything, so nothing this request
+  // produces may be written to a cache another request (or another visitor)
+  // could read: the copy would be content that left from Veyra's address.
+  const relayOnly = relayOnlyFor(sid, rec);
   // Relay-first hosts are never cached: their pages carry sign-in state, and a
   // shared copy could show one visitor another visitor's login screen.
   const safeRequest = method === "GET" && !opts.noCache
-    && !opts.beforeRedirect && !relayFirstPolicy.matches(hostOf(normalized))
+    && !relayOnly && !opts.beforeRedirect && !relayFirstPolicy.matches(hostOf(normalized))
     && !opts.private && cacheSafeUrl(normalized) && !hasCredentialRequestHeaders(headers)
     && !headers.has("range") && !(sid && (cookieHeader(sid, normalized) || vpnManager.requiresVpnForSession(sid)));
   const sessionCache = safeRequest && CFG.sessionCacheEnabled && canCacheSession(rec);
@@ -2682,23 +2729,32 @@ async function fetchCached(url, opts = {}) {
     // Local injection point for tests: mock the upstream fetch without touching network.
     const upstreamFetchBuffer = app.locals.veyraProxyFetchBuffer || null;
     const signal = rec ? (opts.signal ? AbortSignal.any([rec.abort.signal, opts.signal]) : rec.abort.signal) : opts.signal;
-    // Device egress: a host that already refused this session goes straight
-    // through the visitor's paired relay, so it is fetched from an address the
-    // host trusts instead of being refused again from Veyra's.
+    // Device egress: a connected relay is the session's only exit. While it is
+    // polling, every request — document, asset, XHR, form POST, media — is
+    // fetched by the program on the visitor's own computer, exactly as if the
+    // site were opened there. Nothing falls back to a direct fetch, a VPN
+    // dispatcher or the hosted Chromium lane, because all three would leave
+    // from Veyra's address again and defeat the point of running a relay.
     // The relay code is minted with the session and is distinct from the
     // session id, so a leaked sid cannot be used to join or displace a relay.
-    const relayCode = sid ? (deviceEgress.codeForSession(sid) || rec?.relayCode || "") : "";
+    const relayCode = relayCodeFor(sid, rec);
     const relayReady = !!relayCode && deviceEgress.connected(relayCode);
+    if (relayRequiredButOffline(sid, rec)) {
+      throw Object.assign(new Error("This session only browses through your Veyra Relay, and the relay is not running right now."), {
+        code: "DEVICE_RELAY_REQUIRED", status: 503
+      });
+    }
+    const only = relayOnly && relayReady;
     const hostNow = hostOf(normalized);
-    const relayFirst = relayReady && relayFirstPolicy.matches(hostNow);
+    const relayFirst = relayReady && !only && relayFirstPolicy.matches(hostNow);
     // Relay-first hosts send the important first request (including a login
-    // POST) through the visitor's connection; everything else still waits to be
-    // refused once before switching, so ordinary pages stay fast.
-    const deviceFirst = relayReady && !!sid &&
-      ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow));
+    // POST) through the visitor's connection; in fallback mode everything else
+    // waits to be refused once before switching.
+    const deviceFirst = only || (relayReady && !!sid &&
+      ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow)));
     const result = await (upstreamFetchBuffer || fetchBuffer)(url, {
       ...opts, signal, cached: cachedEntry,
-      ...(deviceFirst ? { upstreamFetch: deviceEgress.fetchFor(relayCode), noCache: true } : {})
+      ...(deviceFirst ? { upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true } : {})
     });
     if (deviceFirst) result.viaDevice = true;
     // First refusal for this host: retry that one request through the relay.
@@ -6820,6 +6876,11 @@ app.get('/api/session/:sid/relay', async (req, res) => {
     secret: rec.relaySecret,
     connected: deviceEgress.connected(rec.relayCode),
     permanent: !!rec.relayPermanent,
+    // While a relay is connected it carries every request for this session, so
+    // the app must not offer a Chromium or proxy escape for a page that is
+    // already loading from the visitor's own computer.
+    mode: RELAY_MODE,
+    only: RELAY_MODE !== "fallback" && deviceEgress.connected(rec.relayCode),
     // Permanent relays have no expiry: they stop when the program stops.
     expiresAt: rec.relayPermanent || !rec.timeLimitMs ? null : new Date(rec.createdAt + rec.timeLimitMs).toISOString(),
     scriptUrl: RELAY_SCRIPT_URL
@@ -8631,6 +8692,11 @@ function extractWarmUrls(html, base, sid) {
 
 async function warmPageResources(html, base, sid, externalSignal = null) {
   if (CFG.proxyWarmLimit <= 0 || !html || !base || !CFG.sessionCacheEnabled || !canCacheSession(sessionManager.peek(sid))) return;
+  // The page accelerator exists to make the proxy faster. While a relay is
+  // carrying the session, speculative warming would queue extra jobs on the
+  // visitor's own computer ahead of the page they are waiting for, so it is
+  // skipped; the browser's own requests through the relay are enough.
+  if (relayOnlyFor(sid)) return;
   const candidates = extractWarmUrls(html, base, sid);
   if (!candidates.length) return;
 
@@ -9136,7 +9202,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // a download, a form postback or a private session always goes upstream.
   const viewCacheRec = sessionManager.peek(sid);
   const viewCacheUsable = CFG.viewCacheEnabled && mode === "view" && method === "GET" && !download
-    && !formRouting && !!viewCacheRec && !viewCacheRec.incognito
+    && !formRouting && !!viewCacheRec && !viewCacheRec.incognito && !relayOnlyFor(sid, viewCacheRec)
     && !/(?:^|,)\s*(?:no-cache|no-store)\s*(?:,|$)/i.test(String(req.get("Cache-Control") || ""))
     && !/^\s*no-cache\s*$/i.test(String(req.get("Pragma") || ""));
   // Rendering also depends on request-shape inputs the URL itself does not
@@ -9662,6 +9728,13 @@ app.post("/api/open", async (req, res) => {
     if (openSid && !canCacheSession(sessionManager.peek(openSid))) {
       req.veyraPrivateTraffic = true;
       return res.set("Cache-Control", "no-store").json({ ok: true, jobId: null, state: "disabled", engineMode, crawlerEnabled: false });
+    }
+    // A relay-hosted session is loaded by the visitor's own machine; giving the
+    // server crawler a go at the same page would fetch it from Veyra's address
+    // and can start hosted Chromium, which is exactly what the relay replaces.
+    if (openSid && relayOnlyFor(openSid)) {
+      req.veyraPrivateTraffic = true;
+      return res.set("Cache-Control", "no-store").json({ ok: true, jobId: null, state: "disabled", engineMode, crawlerEnabled: false, relayOnly: true });
     }
     await assertPublicUrl(root);
     const crawlerEnabled = shouldStartCrawlerForEngineMode(engineMode);
@@ -10881,4 +10954,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, relayIdentities, relayFirstPolicy, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };

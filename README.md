@@ -343,7 +343,7 @@ Expired session IDs are tombstoned, so clients can't reuse them. `POST /api/sess
 
 ### Subscriptions and the relay paywall
 
-Veyra Relay is the only route around a site that refuses Veyra's address, so it is the priced feature. A plan bundles relay access with a session duration.
+Veyra Relay is the visitor's own machine carrying their browsing, so it is the priced feature. Once connected it is the session's only exit: pages, assets and API calls are fetched by the relay and by nothing else, and Veyra's address is never seen by the site. A plan bundles relay access with a session duration.
 
 | Plan | Relay | Session duration |
 | --- | --- | --- |
@@ -356,7 +356,17 @@ Veyra Relay is the only route around a site that refuses Veyra's address, so it 
 - The relay endpoints answer `402 RELAY_PAYWALL` when the account that owns the pairing code is not entitled, and `410 RELAY_SESSION_GONE` when the code was revoked or never existed. `relay/veyra-relay.js` prints the reason and stops instead of retrying.
 - **A relay is permanent, not per session.** A signed-in account gets one durable relay identity (`src/network/relay-identities.js`), stored in `$VEYRA_RELAY_STORE` (default `data/relay-identities.json`) and reused across new sessions, idle timeouts, plan-limit resets and server restarts. The running program keeps answering until it is stopped or `POST /api/relay/revoke` is called; expiry is no longer a reason a relay stops. The secret is sealed with `VEYRA_RELAY_SEAL_KEY` (falling back to `VEYRA_AUTH_SECRET`) so Settings can show the same command again, and only its SHA-256 digest is used for verification. Guests and incognito still get a per-session identity, because there is no account to attach it to.
 - A relay that is polling keeps its browsing session alive past `SESSION_IDLE_TTL_MS` (`SessionManager.markRelay`); when polling stops, the ordinary TTLs apply again. A paid plan's session minutes are a commercial limit and are still enforced.
-- **Relay-first hosts.** `accounts.google.com`, `chess.com` (and subdomains such as `login.chess.com`), `login.microsoftonline.com` and `appleid.apple.com` send their first request — including a sign-in POST — through the relay whenever one is connected, instead of waiting to be refused first (`VEYRA_RELAY_FIRST_HOSTS` overrides the list; an empty value restores retry-after-refusal). Their responses are never cached.
+- **Relay-only egress.** While a relay is polling, it is the only way out for that session. Nothing falls back to a direct fetch, the WireGuard/proxy dispatcher or the hosted Chromium lane, and no relayed response is cached or served from cache, because either would put Veyra's address or an earlier copy in front of the visitor. `VEYRA_RELAY_MODE` picks the behaviour:
+
+  | Value | Behaviour |
+  | --- | --- |
+  | `only` (default) | A connected relay carries everything. If it stops polling, ordinary lanes resume so the session is not bricked. |
+  | `required` | Same, but a session with no relay is refused: browsing answers `503 DEVICE_RELAY_REQUIRED` instead of leaving from Veyra. |
+  | `fallback` | The old behaviour: relay-first hosts and refusals go through the relay, everything else uses the ordinary lanes. |
+
+  `rec.prefs.relayOnly = false` opts one session back into `fallback`. Session responses and `/api/relay/status` report the mode (`mode`, `only`) so the browser stops offering its Chromium lane for exactly the hosts a relay is meant to rescue.
+- **Relay-first hosts** (`fallback` mode). `accounts.google.com`, `chess.com` (and subdomains such as `login.chess.com`), `login.microsoftonline.com` and `appleid.apple.com` send their first request — including a sign-in POST — through the relay whenever one is connected, instead of waiting to be refused first (`VEYRA_RELAY_FIRST_HOSTS` overrides the list; an empty value restores retry-after-refusal). Their responses are never cached.
+- The crawler and page accelerator are disabled for a relay-only session (`POST /api/open` answers `state: "disabled"`, `relayOnly: true`), so hosted Chromium cannot fetch the same page from Veyra's address behind the relay's back.
 - An administrator is never gated: relay always works, and `PUT /api/admin/session-policy` accepts `adminTimeLimitMs: 0`, which means no time limit at all.
 - `GET`, `PUT` and `DELETE /api/admin/subscriptions/:account` assign a plan or return an account to Free. `:account` may be a user id or the sign-in email; the body takes `{"plan":"plus"}` and an optional `"sessionMinutes"` override, where `0` means forever.
 - Assignments live in `$VEYRA_DATA_DIR/subscriptions.json` and are mirrored to MongoDB (`subscription_state`) when it is configured, so a deploy does not drop a paid plan. The session policy is saved to `session-policy.json` and restored at boot.

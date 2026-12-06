@@ -28,7 +28,12 @@ const crypto = require("crypto");
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const AGENT_STALE_MS = 45_000;
 const JOB_TIMEOUT_MS = 30_000;
-const MAX_QUEUE_PER_CODE = 96;
+// A request body travels to the relay inside the poll answer, base64-encoded,
+// so it is bounded separately from the response body.
+const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024;
+// Every request of a relay-only session queues here, so the ceiling has to
+// cover a busy page (a document plus a hundred assets) without rejecting work.
+const MAX_QUEUE_PER_CODE = 512;
 const MAX_HEADER_COUNT = 64;
 const MAX_HEADER_BYTES = 32 * 1024;
 // A relayed answer is an ordinary HTTP response, so it can be reused for the
@@ -280,6 +285,9 @@ class DeviceEgress {
     });
     headers["accept-encoding"] = "identity"; // the relay hands back a decoded buffer
     const target = String(url);
+    if (init.body && Buffer.byteLength(init.body) > MAX_REQUEST_BODY_BYTES) {
+      throw Object.assign(new Error("That upload is too large to send through the Veyra Relay."), { code: "DEVICE_REQUEST_TOO_LARGE" });
+    }
     const body = init.body ? Buffer.from(init.body).toString("base64") : undefined;
     // Only a plain GET is reusable: it is the shape a page repeats, and it has
     // no request body that a share would silently drop.
@@ -403,4 +411,4 @@ class DeviceEgress {
   }
 }
 
-module.exports = { DeviceEgress, normalizeRelayCode, relayTargetAllowed, sanitizeResponseHeaders, isPrivateAddress };
+module.exports = { DeviceEgress, normalizeRelayCode, relayTargetAllowed, sanitizeResponseHeaders, isPrivateAddress, MAX_QUEUE_PER_CODE };
