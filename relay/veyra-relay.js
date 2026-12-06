@@ -69,7 +69,7 @@ const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
 // cookies, and Veyra only displays the result. Off unless a browser is found;
 // VEYRA_RELAY_BROWSER=0 / --no-browser disables it.
 const BROWSER_MODE = !/^(?:0|off|no|false)$/i.test(String(arg("browser", process.env.VEYRA_RELAY_BROWSER || "auto")));
-const BROWSER_VISIBLE = /^(?:1|on|yes|true|visible)$/i.test(String(arg("browser-window", process.env.VEYRA_RELAY_BROWSER_VISIBLE || "")));
+let BROWSER_VISIBLE = /^(?:1|on|yes|true|visible)$/i.test(String(arg("browser-window", process.env.VEYRA_RELAY_BROWSER_VISIBLE || "")));
 const BROWSER_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_BROWSER_TIMEOUT_MS || 25000);
 
 function arg(name, fallback = "") {
@@ -177,7 +177,7 @@ async function runJob(job) {
     const wantsDocument = /text\/html|application\/xhtml/i.test(String(requestHeaders.accept || job.headers?.accept || ""))
       || /text\/html/i.test(String(headers["content-type"] || ""));
     if (wantsDocument && looksChallenged(buffer, headers, response.status)) {
-      const solved = await solveInBrowser(job.url);
+      const solved = await solveChallenge(job.url);
       if (solved) {
         rememberCookies(target.hostname, solved.cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
         return {
@@ -439,11 +439,20 @@ async function launchBrowser() {
   return null;
 }
 
+// Two pages can need a browser at the same moment; without this lock each one
+// launches its own Chrome, which is what put two "browser Google Chrome" banners
+// on screen and two windows behind a single challenge.
+let browserPromise = null;
 async function ensureBrowser() {
   if (browserDisabled) return null;
   if (browserState) return browserState;
   if (!BROWSER_MODE) { browserDisabled = true; return null; }
-  browserState = await launchBrowser();
+  if (browserPromise) return browserPromise;
+  browserPromise = launchBrowser().then(state => {
+    browserState = state;
+    return state;
+  }).finally(() => { browserPromise = null; });
+  browserState = await browserPromise;
   if (!browserState) {
     browserDisabled = true;
     say("!   no Chrome, Chromium or Edge found — challenge pages will be shown as they arrive");
@@ -465,6 +474,51 @@ function looksChallenged(body, headers = {}, status = 0) {
 
 function looksChallengedTitle(title) {
   return /just a moment|attention required|checking your browser|please wait/i.test(String(title || ""));
+}
+
+// A window is only possible on a desktop with a display; a Linux box reached
+// over ssh has nowhere to put one.
+function canOpenWindow() {
+  if (process.platform === "darwin" || process.platform === "win32") return true;
+  return !!process.env.DISPLAY || !!process.env.WAYLAND_DISPLAY;
+}
+
+// Headless Chrome is what challenge pages turn away. When the quiet attempt
+// fails, the relay asks for a window once and remembers the host, because a
+// window is the only form of that browser a challenge will accept.
+const visibleHosts = new Set();
+async function relaunchVisible() {
+  try { browserState?.stop?.(); } catch {}
+  browserState = null;
+  browserDisabled = false;
+  BROWSER_VISIBLE = true;
+  say("challenge needs a real window — reopening this computer's browser visibly");
+  return ensureBrowser();
+}
+
+const solving = new Map();
+function solveChallenge(url) {
+  const key = String(url);
+  const existing = solving.get(key);
+  if (existing) return existing;
+  const work = (async () => {
+    let solved = await solveInBrowser(url);
+    if (solved) return solved;
+    const host = safeHostname(url);
+    if (BROWSER_VISIBLE || !BROWSER_MODE || !canOpenWindow()) return null;
+    if (!visibleHosts.has(host)) {
+      visibleHosts.add(host);
+      await relaunchVisible();
+    }
+    solved = await solveInBrowser(url);
+    return solved;
+  })().finally(() => solving.delete(key));
+  solving.set(key, work);
+  return work;
+}
+
+function safeHostname(url) {
+  try { return new URL(url).hostname; } catch { return ""; }
 }
 
 // Open the page in the visitor's browser, wait for the challenge to clear, and
