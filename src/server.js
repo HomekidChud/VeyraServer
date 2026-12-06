@@ -50,8 +50,17 @@ const { isChallengePage, detectChallengeType } = require("./browser/challenge-de
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
 const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
+const { RelayIdentities } = require("./network/relay-identities");
+const { createRelayFirstPolicy } = require("./network/relay-first-hosts");
 const { relayJoinPage, RELAY_SCRIPT_URL } = require("./relay-page");
 const deviceEgress = new DeviceEgress();
+// Relay identities outlive browsing sessions on purpose: the relay is a program
+// the visitor started, and it should keep working until they stop it.
+const relayIdentities = new RelayIdentities({ log: (level, source, message) => setImmediate(() => serverLog(level, source, message)) });
+// Sign-in pages and chess.com's login are relay-first: the first request has to
+// leave from the visitor's own connection, because a refusal there has already
+// broken the flow by the time a retry could fix it.
+const relayFirstPolicy = createRelayFirstPolicy();
 const { AIAnswerEngine } = require("./services/ai-answer");
 const { discoverAnswerSources, STRATEGY: answerDiscoveryStrategy, SHORTLIST: answerDiscoveryShortlist } = require("./services/answer-discovery");
 const { createVenueSearch } = require("./services/venue-search");
@@ -540,17 +549,42 @@ function relayAccessFor(rawCode, req) {
   for (const [id, rec] of sessionManager.sessions) {
     if (rec.relayCode && rec.relayCode === code) { sid = id; session = rec; break; }
   }
-  if (!session) {
-    return {
-      ok: false, status: 410, code: 'RELAY_SESSION_GONE',
-      error: 'This pairing code does not belong to a live Veyra session. Open Veyra, copy a fresh code, and start the relay again.'
-    };
-  }
   const secret = String(req?.get('x-veyra-relay-secret') || req?.query?.secret || '');
+  if (!session) {
+    // No live session behind the code. That is no longer the end of the relay:
+    // identities minted for an account are durable, so a relay that was started
+    // from an earlier session keeps answering until it is stopped or revoked.
+    const identity = relayIdentities.verify(code, secret);
+    if (!identity) {
+      // A known code with the wrong secret is an auth failure, not a dead
+      // relay: the visitor is told to copy the whole command, not to start over.
+      if (relayIdentities.get(code)) {
+        return { ok: false, status: 401, code: 'RELAY_SECRET_REQUIRED', error: 'This relay needs the secret that was issued with its pairing code. Copy the whole command from Veyra again.' };
+      }
+      return {
+        ok: false, status: 410, code: 'RELAY_SESSION_GONE',
+        error: 'This relay code is not live. Start the relay again from Veyra, or copy a fresh command from Settings → Veyra VPN → Veyra Relay.'
+      };
+    }
+    const owner = identity.userId ? authStore.userById(identity.userId) : null;
+    const ownerRole = owner && authStore.roleFor(owner.email) === 'admin' ? 'admin' : (identity.role === 'admin' ? 'admin' : 'user');
+    const ownerAccess = subscriptions.describe({ userId: identity.userId || '', role: ownerRole });
+    if (!ownerAccess.relay) {
+      return {
+        ok: false, status: 402, code: 'RELAY_PAYWALL', access: ownerAccess,
+        error: 'Veyra Relay is part of a paid plan. Upgrade this account, then start the relay again with a fresh code.'
+      };
+    }
+    return { ok: true, code, sid: '', session: null, user: owner, role: ownerRole, access: ownerAccess, identity, permanent: true };
+  }
+  // A durable identity and the session that issued it share one code, so accept
+  // either secret: the session's (the command currently on screen) or the
+  // account's durable one (the command the visitor already started).
   const expected = String(session.relaySecret || '');
-  const secretOk = !!expected && secret.length === expected.length &&
+  const sessionOk = !!expected && secret.length === expected.length &&
     crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(expected));
-  if (!secretOk) {
+  const identity = sessionOk ? null : relayIdentities.verify(code, secret);
+  if (!sessionOk && !identity) {
     return { ok: false, status: 401, code: 'RELAY_SECRET_REQUIRED', error: 'This relay needs the secret that was issued with its pairing code. Copy the whole command from Veyra again.' };
   }
   const user = session.userId ? authStore.userById(session.userId) : null;
@@ -562,17 +596,31 @@ function relayAccessFor(rawCode, req) {
       error: 'Veyra Relay is part of a paid plan. Upgrade this account, then start the relay again with a fresh code.'
     };
   }
-  return { ok: true, code, sid, session, user, role, access };
+  return { ok: true, code, sid, session, user, role, access, identity: identity || null, permanent: !!identity };
 }
 function refuseRelay(res, verdict) {
   res.setHeader('cache-control', 'no-store');
   return respondError(res, verdict.status, verdict.error, verdict.code, verdict.access ? { plan: verdict.access.plan } : {});
 }
 
+// Every authenticated relay call proves the program is still running: keep the
+// session it answers for alive, keep the durable identity warm, and make sure a
+// live session is pointed at the relay the visitor actually started (which may
+// have been minted for an earlier session).
+function noteRelayLiveness(verdict) {
+  if (!verdict?.ok) return;
+  if (verdict.sid) {
+    sessionManager.markRelay(verdict.sid);
+    if (verdict.identity) deviceEgress.pairSession(verdict.sid, verdict.code);
+  }
+  if (verdict.identity || verdict.permanent) relayIdentities.touch(verdict.code);
+}
+
 app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), (req, res) => {
   const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
+  noteRelayLiveness(verdict);
   let payload = null;
   try { payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '')); } catch { payload = null; }
   if (!payload || !payload.id) return res.status(400).json({ error: 'Malformed relay answer.' });
@@ -584,6 +632,7 @@ app.get('/api/relay/poll', async (req, res) => {
   const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
+  noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
   const job = await deviceEgress.poll(code, req.query.wait);
   if (!job) return res.status(204).end();
@@ -593,8 +642,9 @@ app.get('/api/relay/poll', async (req, res) => {
 app.get('/api/relay/status', (req, res) => {
   const verdict = relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
-  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true });
+  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent });
 });
 
 // The relay prints this link once it is running so a second computer can join
@@ -2595,8 +2645,10 @@ async function fetchCached(url, opts = {}) {
   };
   checkLive();
   const headers = new Headers(opts.headers || {});
+  // Relay-first hosts are never cached: their pages carry sign-in state, and a
+  // shared copy could show one visitor another visitor's login screen.
   const safeRequest = method === "GET" && !opts.noCache
-    && !opts.beforeRedirect
+    && !opts.beforeRedirect && !relayFirstPolicy.matches(hostOf(normalized))
     && !opts.private && cacheSafeUrl(normalized) && !hasCredentialRequestHeaders(headers)
     && !headers.has("range") && !(sid && (cookieHeader(sid, normalized) || vpnManager.requiresVpnForSession(sid)));
   const sessionCache = safeRequest && CFG.sessionCacheEnabled && canCacheSession(rec);
@@ -2632,7 +2684,13 @@ async function fetchCached(url, opts = {}) {
     // session id, so a leaked sid cannot be used to join or displace a relay.
     const relayCode = sid ? (deviceEgress.codeForSession(sid) || rec?.relayCode || "") : "";
     const relayReady = !!relayCode && deviceEgress.connected(relayCode);
-    const deviceFirst = relayReady && method === "GET" && !!sid && deviceEgress.hostMarked(sid, hostOf(normalized));
+    const hostNow = hostOf(normalized);
+    const relayFirst = relayReady && relayFirstPolicy.matches(hostNow);
+    // Relay-first hosts send the important first request (including a login
+    // POST) through the visitor's connection; everything else still waits to be
+    // refused once before switching, so ordinary pages stay fast.
+    const deviceFirst = relayReady && !!sid &&
+      ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow));
     const result = await (upstreamFetchBuffer || fetchBuffer)(url, {
       ...opts, signal, cached: cachedEntry,
       ...(deviceFirst ? { upstreamFetch: deviceEgress.fetchFor(relayCode), noCache: true } : {})
@@ -6659,8 +6717,17 @@ app.post('/api/session', async (req, res) => {
   rec.incognito = req.body?.incognito === true;
   // Relay pairing identity is separate from the session id: the code is what
   // the relay program uses, the secret proves this caller created the session.
-  rec.relayCode = crypto.randomBytes(12).toString('base64url');
-  rec.relaySecret = crypto.randomBytes(24).toString('base64url');
+  // A signed-in visitor gets the account's durable relay identity, so the
+  // command already running on their computer keeps answering across sessions.
+  // Guests and incognito still get a per-session identity, because there is no
+  // account to attach a permanent one to.
+  const durableRelay = rec.userId && !rec.incognito
+    ? relayIdentities.forUser(rec.userId, { role, origin: String(req.get('origin') || '') })
+    : null;
+  rec.relayCode = durableRelay?.code || crypto.randomBytes(12).toString('base64url');
+  rec.relaySecret = durableRelay?.secret || crypto.randomBytes(24).toString('base64url');
+  rec.relayPermanent = !!durableRelay;
+  if (durableRelay) deviceEgress.pairSession(sid, durableRelay.code);
   if (rec.userId && !rec.incognito && mongoStore.enabled) {
     try {
       const cookies = await mongoStore.getUserSessionCookies(rec.userId);
@@ -6669,7 +6736,7 @@ app.post('/api/session', async (req, res) => {
   }
   res.status(201).json({
     ok: true, ...sessionInfo(sid, rec), user: user ? authStore.publicUser(user) : null,
-    relay: { code: rec.relayCode, secret: rec.relaySecret },
+    relay: { code: rec.relayCode, secret: rec.relaySecret, permanent: !!rec.relayPermanent, expiresAt: rec.relayPermanent || !rec.timeLimitMs ? null : new Date((rec.createdAt || Date.now()) + rec.timeLimitMs).toISOString() },
     sessionSecret: rec.secret,
     capabilities: issueSessionCapability(rec),
     api: { current: 2, versions: ["1 (legacy, secret required)", "2 (session secret)", "3 (signed request)", "4 (scoped capability)"] },
@@ -6728,14 +6795,41 @@ app.get('/api/session/:sid/relay', (req, res) => {
   if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
   const rec = sessionManager.peek(sid);
   if (!rec) return respondError(res, 404, "Session not found.", "SESSION_NOT_FOUND");
+  // A signed-in visitor's relay is permanent: attach the account identity on
+  // first look, so sessions created before this existed are upgraded in place.
+  if (rec.userId && !rec.incognito && !rec.relayPermanent) {
+    const identity = relayIdentities.forUser(rec.userId, { role: rec.role || 'user' });
+    if (identity) {
+      rec.relayCode = identity.code;
+      rec.relaySecret = identity.secret;
+      rec.relayPermanent = true;
+      deviceEgress.pairSession(sid, identity.code);
+    }
+  }
   if (!rec.relayCode || !rec.relaySecret) return respondError(res, 409, "This session has no relay identity.", "RELAY_NOT_ISSUED");
   res.json({
     ok: true,
     code: rec.relayCode,
     secret: rec.relaySecret,
     connected: deviceEgress.connected(rec.relayCode),
+    permanent: !!rec.relayPermanent,
+    // Permanent relays have no expiry: they stop when the program stops.
+    expiresAt: rec.relayPermanent || !rec.timeLimitMs ? null : new Date(rec.createdAt + rec.timeLimitMs).toISOString(),
     scriptUrl: RELAY_SCRIPT_URL
   });
+});
+// Turning a relay off is the visitor's decision, not a timeout. Revoking ends
+// the identity for good; the next Settings visit mints a fresh one.
+app.post('/api/relay/revoke', (req, res) => {
+  const code = normalizeRelayCode(req.body?.code);
+  const secret = String(req.body?.secret || '');
+  const identity = code ? relayIdentities.verify(code, secret) : null;
+  if (!identity) return respondError(res, 404, "That relay identity is not active.", "RELAY_NOT_FOUND");
+  relayIdentities.revoke(code);
+  for (const [id, rec] of sessionManager.sessions) {
+    if (rec.relayCode === code) { rec.relayPermanent = false; rec.relayCode = ''; rec.relaySecret = ''; deviceEgress.unpairSession?.(id); }
+  }
+  res.json({ ok: true, revoked: true });
 });
 app.post('/api/session/:sid/prefs', (req, res) => {
   const sid = String(req.params.sid);
@@ -10780,4 +10874,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, relayIdentities, relayFirstPolicy, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };

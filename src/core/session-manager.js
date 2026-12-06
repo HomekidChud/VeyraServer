@@ -27,6 +27,12 @@ class SessionManager {
     this.maxTombstones = opts.maxTombstones || 20000;
     this.tombstoneTtlMs = opts.tombstoneTtlMs || 6 * 60 * 60 * 1000;
     this.serverIdleMs = opts.serverIdleMs ?? 10 * 60 * 1000;
+    // A relay the visitor is running on their own machine keeps its session
+    // alive: it is not "activity" in the browsing sense, but expiring the
+    // session underneath a running relay was the behaviour visitors read as
+    // "the relay has a session limit". Refreshed by every relay poll, so when
+    // the relay stops the hold lapses and the normal TTLs apply again.
+    this.relayHoldMs = Math.max(5000, Number(opts.relayHoldMs) || 2 * 60 * 1000);
     this.log = opts.log || (() => {});
     this.now = opts.now || (() => Date.now());
     this.sessions = new Map();
@@ -75,7 +81,7 @@ class SessionManager {
       this.expire(sid, "limit");
       rec = null;
     }
-    if (rec && !paused && (t - rec.lastUsed > this.idleTtlMs || t - rec.createdAt > this.hardTtlMs)) {
+    if (rec && !paused && !this.relayHeld(rec) && (t - rec.lastUsed > this.idleTtlMs || t - rec.createdAt > this.hardTtlMs)) {
       this.expire(sid, "idle");
       rec = null;
     }
@@ -146,9 +152,27 @@ class SessionManager {
     const rec = this.sessions.get(sid);
     const limit = rec?.timeLimitMs ?? this.timeLimitMs;
     if (rec && limit && this.now() - rec.createdAt >= limit + (rec.renewedMs || 0)) { this.expire(sid, "limit"); return true; }
-    if (rec && (this.now() - rec.lastUsed > this.idleTtlMs || this.now() - rec.createdAt > this.hardTtlMs)) { this.expire(sid, "idle"); return true; }
+    if (rec && !this.relayHeld(rec) && (this.now() - rec.lastUsed > this.idleTtlMs || this.now() - rec.createdAt > this.hardTtlMs)) { this.expire(sid, "idle"); return true; }
     return false;
   }
+  relayHeld(rec) {
+    if (!rec?.relayAt) return false;
+    return this.now() - rec.relayAt <= this.relayHoldMs;
+  }
+
+  /**
+   * Record that a relay is polling for this session. Called from the relay
+   * endpoints, which are the only place that knows the program is still alive.
+   */
+  markRelay(sid) {
+    const rec = this.sessions.get(String(sid || ""));
+    if (!rec) return false;
+    rec.relayAt = this.now();
+    rec.lastUsed = rec.relayAt;
+    this.activity();
+    return true;
+  }
+
   tombstone(sid) {
     this.tombstones.delete(sid);
     this.tombstones.set(sid, this.now());

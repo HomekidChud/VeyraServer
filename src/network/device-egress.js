@@ -186,6 +186,11 @@ class DeviceEgress {
     return true;
   }
 
+  /** Forget a session's relay binding (used when a relay is revoked). */
+  unpairSession(sessionId) {
+    return this.sessions.delete(String(sessionId || ""));
+  }
+
   codeForSession(sessionId) {
     const entry = this.sessions.get(String(sessionId || ""));
     if (!entry) return "";

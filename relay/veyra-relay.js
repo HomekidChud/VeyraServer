@@ -20,6 +20,11 @@
  * nothing.
  *
  * Press Ctrl+C to stop. Nothing runs in the background once it exits.
+ *
+ * The relay has no session limit. It keeps working while this program runs —
+ * across browser reloads, new Veyra sessions and server restarts — and the
+ * proxy simply stops using it the moment it stops polling. The only way to end
+ * it early is to stop it here or revoke it in Settings → Veyra VPN.
  * Requires Node 18 or newer (no dependencies).
  *
  * While it runs, the relay prints a pairing link. Opening that link on another
@@ -186,8 +191,9 @@ function refusalMessage(error) {
   if (error.reason === "RELAY_SESSION_GONE") {
     return [
       "",
-      "  That pairing code no longer belongs to a live Veyra session.",
-      "  Open Veyra, copy a fresh relay command from Settings → Veyra VPN, and run the relay again.",
+      "  This relay code is not active any more: it was revoked in Settings,",
+      "  or the pairing never existed. Copy a fresh command from",
+      "  Veyra → Settings → Veyra VPN → Veyra Relay and run the relay again.",
       ""
     ].join("\n");
   }
@@ -219,7 +225,7 @@ async function main() {
     process.exit(1);
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
-  say(`server ${server} · ${POLLERS} connections · Ctrl+C to stop`);
+  say(`server ${server} · ${POLLERS} connections · runs until you stop it (Ctrl+C)`);
   say(`share  ${server}/relay#code=${code}&secret=${encodeURIComponent(secret)}`);
   say("       open that link on another computer to run a relay for this same session");
   say("       the link carries this session's relay credential — send it only to a machine you control");
@@ -232,6 +238,17 @@ async function main() {
     say("!   cannot reach the server — check your connection, but I will keep trying");
   } else {
     say("ready — sites that refused Veyra will now come through your connection");
+    if (health.permanent) {
+      say("permanent — this relay stays paired until you stop it or revoke it in Settings");
+    } else if (health.expiresAt) {
+      say(`temporary — this session's relay ends at ${new Date(health.expiresAt).toLocaleString()} (sign in for a permanent relay)`);
+    }
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      say("stopped — Veyra stops using this relay immediately");
+      process.exit(0);
+    });
   }
   await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i)));
 }
