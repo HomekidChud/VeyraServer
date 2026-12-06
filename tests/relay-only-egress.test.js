@@ -70,7 +70,22 @@ function listen() {
     assert.equal(page.status, 200, "the page is served from the relay answer");
     assert.ok(/through the relay/.test(pageBody), "the relay's document reached the visitor");
     assert.equal(page.headers.get("x-veyra-proxy-mode"), "view");
-    assert.equal(page.headers.get("x-veyra-cache"), null, "a relayed page is never served from Veyra's cache");
+    // The first load is a miss: it was fetched by the relay, so nothing of
+    // Veyra's own is behind it.
+    assert.equal(page.headers.get("x-veyra-cache"), null, "the relay's own page is not a cache hit");
+
+    // The rewrite is the expensive half of a page load (seconds on a small
+    // instance), so the session keeps its own copy and a repeat navigation is
+    // answered without another job. The entry is per session and per variant;
+    // the cross-session tier stays closed to a relay (below).
+    const hit = await fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}`, {
+      headers: { accept: "text/html", "sec-fetch-dest": "empty" }
+    });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get("x-veyra-cache"), "view-hit", "a repeat navigation is served from this session's copy");
+    assert.ok(/through the relay/.test(await hit.text()));
+    const idle = await deviceEgress.poll(code, 400);
+    assert.equal(idle, null, "a cached page queues no relay job");
 
     // Chromium is not a lane for a relayed session: the relay exists so nothing
     // is fetched from Veyra's address, and a hosted browser would do exactly
@@ -88,12 +103,12 @@ function listen() {
     // into the target URL: that sent the code to the site and into canonical
     // URLs and history on every request the app made while paired.
     const codeJob = deviceEgress.poll(code, 8000);
-    const codeRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}&relay=${encodeURIComponent(code)}`, {
+    const codeRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/pairing")}&sid=${encodeURIComponent(sid)}&relay=${encodeURIComponent(code)}`, {
       headers: { accept: "text/html", "sec-fetch-dest": "empty" }
     });
     const codeCarrier = await codeJob;
     assert.ok(codeCarrier && codeCarrier.id, "the page still loads while the code is attached");
-    assert.equal(codeCarrier.url, "https://example.com/", "the relay code never reaches the site");
+    assert.equal(codeCarrier.url, "https://example.com/pairing", "the relay code never reaches the site");
     assert.equal(/relay=/.test(codeCarrier.url), false, "no relay parameter on the outbound request");
     deviceEgress.complete(code, codeCarrier.id, {
       status: 200, headers: { "content-type": "text/html" }, bodyB64: Buffer.from(HTML).toString("base64")
@@ -103,7 +118,7 @@ function listen() {
     // A transport failure is the whole session failing when the relay is the
     // only exit, so the server retries once instead of showing an error page.
     const retryJob = deviceEgress.poll(code, 8000);
-    const retryRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}`, {
+    const retryRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/retry")}&sid=${encodeURIComponent(sid)}`, {
       headers: { accept: "text/html", "sec-fetch-dest": "empty" }
     });
     const firstTry = await retryJob;

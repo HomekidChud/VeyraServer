@@ -351,13 +351,16 @@ const CFG = Object.freeze({
   // Tests drive stubbed upstreams and per-request state transitions, so the
   // rendered-page cache stays off there; it must never outlive a real change.
   viewCacheEnabled: boolEnv("VIEW_CACHE_ENABLED", process.env.VEYRA_ENV !== "test"),
-  viewCacheTtlMs: numberEnv("VIEW_CACHE_TTL_MS", 60000, 1000, 120000),
+  // Three minutes rather than one. A cold render of a large page costs seconds
+  // of CPU on a small instance, so a page that is read twice in a few minutes
+  // should not be rewritten twice.
+  viewCacheTtlMs: numberEnv("VIEW_CACHE_TTL_MS", 180000, 1000, 900000),
   // After the fresh window the page is still served immediately and refreshed
   // in the background, so a revisit minutes later is as quick as a repeat.
-  viewCacheStaleMs: numberEnv("VIEW_CACHE_STALE_MS", 600000, 0, 3600000),
-  viewCacheMaxEntries: numberEnv("VIEW_CACHE_MAX_ENTRIES", 48, 1, 512),
+  viewCacheStaleMs: numberEnv("VIEW_CACHE_STALE_MS", 1800000, 0, 3600000),
+  viewCacheMaxEntries: numberEnv("VIEW_CACHE_MAX_ENTRIES", 128, 1, 512),
   viewCacheMaxBodyBytes: numberEnv("VIEW_CACHE_MAX_BODY_BYTES", 3 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
-  viewCacheMaxTotalBytes: numberEnv("VIEW_CACHE_MAX_TOTAL_BYTES", 32 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
+  viewCacheMaxTotalBytes: numberEnv("VIEW_CACHE_MAX_TOTAL_BYTES", 48 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
   mediaRequestTimeoutMs: numberEnv("MEDIA_REQUEST_TIMEOUT_MS", 20000, 3000, 120000),
   mediaBodyTimeoutMs: numberEnv("MEDIA_BODY_TIMEOUT_MS", 12000, 2000, 120000),
   proxyInlineWarmScanChars: numberEnv("PROXY_INLINE_WARM_SCAN_CHARS", 800000, 10000, 3000000),
@@ -1029,6 +1032,10 @@ function viewCacheGet(key, { allowStale = false } = {}) {
 const viewRevalidating = new Map();
 function scheduleViewRevalidate(req, key) {
   if (!CFG.viewCacheEnabled || viewRevalidating.has(key)) return;
+  // Each revalidation costs a full fetch and rewrite. On a small instance two
+  // at once starve the event loop and every other page waits, so a refresh
+  // waits for the one already running.
+  if (viewRevalidating.size >= 1) return;
   const now = Date.now();
   const last = viewRevalidating.get(key) || 0;
   if (last && now - last < 10000) return;
@@ -4447,6 +4454,12 @@ function rewriteHtml(html, base, sid = "", watchPlayer = null) {
   const $ = cheerio.load(protectedScripts.html, { decodeEntities: false });
   const declaredBase = $("base[href]").first().attr("href");
   const effectiveBase = resolveNavigation(declaredBase, base) || base;
+  // Warm candidates come from this document while its attributes still hold
+  // the site's own URLs. They are used at the end of the function, after every
+  // attribute has been rewritten into a proxy URL.
+  const warmCandidates = extractWarmUrls(html, effectiveBase, sid, {
+    $, inlineBodies: protectedScripts.originals.map(item => item.body)
+  }).filter(item => item.priority >= 72);
   $("base").remove();
   $("meta[http-equiv]").filter((_, el) => String($(el).attr("http-equiv") || "").toLowerCase() === "content-security-policy").remove();
   $("a[href],area[href]").each((_, el) => { const u = resolveNavigation($(el).attr("href"), effectiveBase); if (u) $(el).attr("href", makeViewUrl(u, sid)); });
@@ -4589,7 +4602,7 @@ function rewriteHtml(html, base, sid = "", watchPlayer = null) {
 
   
   
-  const preloadCandidates = extractWarmUrls(html, effectiveBase, sid).filter(item => item.priority >= 72);
+  const preloadCandidates = warmCandidates;
   if (preloadCandidates.length) {
     const preloadMarkup = criticalPreloadHtml(preloadCandidates, effectiveBase, sid);
     if (preloadMarkup) $("head").first().prepend(preloadMarkup);
@@ -8688,7 +8701,7 @@ function warmTypeForUrl(url, hintedType = "") {
   return "asset";
 }
 
-function extractInlineWarmUrls($, base, add) {
+function extractInlineWarmUrls($, base, add, inlineBodies = null) {
   
   let scanned = 0;
   const scanText = (text, priority = 40) => {
@@ -8699,7 +8712,12 @@ function extractInlineWarmUrls($, base, add) {
     while ((m = re.exec(src)) && scanned <= CFG.proxyInlineWarmScanChars * 2) add(m[0], priority, warmTypeForUrl(m[0]));
   };
   $("style").each((_, el) => scanText($(el).html() || "", 82));
-  $("script:not([src])").each((_, el) => scanText($(el).html() || "", 76));
+  // Callers that already hold the document's inline script bodies pass them in,
+  // because inline scripts are tokenised out of the tree before rewriting and
+  // reparsing the whole page just to read them again costs as much as the rest
+  // of the rewrite together on a large document.
+  if (inlineBodies) for (const body of inlineBodies) scanText(body, 76);
+  else $("script:not([src])").each((_, el) => scanText($(el).html() || "", 76));
 }
 
 function criticalPreloadHtml(candidates, base, sid) {
@@ -8721,8 +8739,12 @@ function criticalPreloadHtml(candidates, base, sid) {
   return rows.join("");
 }
 
-function extractWarmUrls(html, base, sid) {
-  const $ = cheerio.load(String(html || ""), { decodeEntities: false });
+function extractWarmUrls(html, base, sid, reuse = null) {
+  // `reuse.$` lets the caller hand over a document it has already parsed and
+  // still un-rewritten; `reuse.inlineBodies` restores the inline scripts that
+  // were tokenised out of it. Without them this parses the page a second time,
+  // which was the single largest cost of rewriting a large document.
+  const $ = reuse?.$ || cheerio.load(String(html || ""), { decodeEntities: false });
   const out = new Map();
   const add = (raw, priority = 20, type = "asset") => {
     const u = resolveResource(raw, base);
@@ -8764,7 +8786,7 @@ function extractWarmUrls(html, base, sid) {
     const raw = $(el).attr("data-src") || $(el).attr("data-original") || $(el).attr("data-lazy-src");
     add(raw, 58, warmTypeForUrl(raw));
   });
-  extractInlineWarmUrls($, base, (raw, priority, type) => add(raw, priority, type));
+  extractInlineWarmUrls($, base, (raw, priority, type) => add(raw, priority, type), reuse?.inlineBodies || null);
   return [...out.values()]
     .sort((a, b) => b.priority - a.priority)
     .slice(0, Math.min(CFG.proxyWarmLimit, 256))
@@ -9288,8 +9310,13 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // plain, non-forced navigations qualify; an explicit no-cache (hard reload),
   // a download, a form postback or a private session always goes upstream.
   const viewCacheRec = sessionManager.peek(sid);
+  // A relay session used to be excluded outright, which meant every navigation
+  // through the relay paid a full cold render even though the entry is keyed by
+  // this session and never shared. Only a relay code that several sessions
+  // share is excluded, because its answers are not this session's own.
+  const viewCacheRelayShared = !!relayCodeFor(sid, viewCacheRec) && deviceEgress.codeShared(relayCodeFor(sid, viewCacheRec));
   const viewCacheUsable = CFG.viewCacheEnabled && mode === "view" && method === "GET" && !download
-    && !formRouting && !!viewCacheRec && !viewCacheRec.incognito && !relayOnlyFor(sid, viewCacheRec)
+    && !formRouting && !!viewCacheRec && !viewCacheRec.incognito && !viewCacheRelayShared
     && !/(?:^|,)\s*(?:no-cache|no-store)\s*(?:,|$)/i.test(String(req.get("Cache-Control") || ""))
     && !/^\s*no-cache\s*$/i.test(String(req.get("Pragma") || ""));
   // Rendering also depends on request-shape inputs the URL itself does not
@@ -9322,7 +9349,11 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // for this site and no credentials on the request.
   let sharedKey = "";
   let jarBefore = null;
-  if (viewCacheUsable && !viewRevalidateOnly && !req.get("Authorization") && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS) && !cookieHeader(sid, canonical)) {
+  // A relayed page must never come from the shared tier: that copy was fetched
+  // from Veyra's address, and the relay exists so the page comes from the
+  // visitor's. The session's own entry above is fine, this cross-session one is
+  // not.
+  if (viewCacheUsable && !viewRevalidateOnly && !relayOnlyFor(sid, viewCacheRec) && !req.get("Authorization") && (!req.veyraPrivateTraffic || SHARED_VIEW_GUESTS) && !cookieHeader(sid, canonical)) {
     sharedKey = sharedViewKey(req, canonical, viewCacheVariant);
     jarBefore = new Set(sessionManager.peek(sid)?.cookies?.keys() || []);
     const shared = sharedViewGet(sharedKey);
@@ -10912,6 +10943,27 @@ async function hydrateNeuralFromMongo() {
 }
 
 let veyraServerStarted = false;
+// A sleeping backend is the slowest possible first page: the platform has to
+// boot the container before it can even answer /health, which is tens of
+// seconds the visitor spends staring at a spinner. Cron from CI is not reliable
+// enough on a free plan (an "every 5 minutes" schedule runs every few hours), so
+// an always-on deployment can keep a sleeping one awake instead: point
+// VEYRA_WARM_URL at the backend and this process pings its /health on a short
+// interval. No-op unless the variable is set, and never on the target itself.
+function startBackendWarm() {
+  const target = String(process.env.VEYRA_WARM_URL || "").trim().replace(/\/+$/, "");
+  if (!target) return;
+  const self = String(process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_API_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (self && self === target) return;
+  const everyMs = Math.max(60000, numberEnv("VEYRA_WARM_INTERVAL_MS", 240000, 60000, 3600000));
+  const ping = () => fetch(`${target}/health`, { headers: { "cache-control": "no-cache", "user-agent": "Veyra-Keepwarm/1.0" }, signal: AbortSignal.timeout(20000) })
+    .then(r => { if (!r.ok) serverLog("warn", "SYSTEM", `Keep-warm ping to ${target} answered ${r.status}`); r.body?.cancel?.(); })
+    .catch(e => serverLog("warn", "SYSTEM", `Keep-warm ping to ${target} failed: ${e.message}`));
+  serverLog("info", "SYSTEM", `Keep-warm enabled: ${target} every ${Math.round(everyMs / 1000)}s`);
+  void ping();
+  setInterval(ping, everyMs).unref();
+}
+
 function startVeyraServer() {
   if (veyraServerStarted) return false;
   veyraServerStarted = true;
@@ -10970,6 +11022,7 @@ function startVeyraServer() {
       for (const w of VEYRA_CONFIG.warnings) serverLog("warn", "CONFIG", w);
       pumpIndexSeeds().catch(e => serverLog("warn", "SEARCH", `Seed startup failed: ${e.message}`));
       if (CFG.indexRefreshMs > 0) setInterval(() => pumpIndexSeeds().catch(e => serverLog("warn", "SEARCH", `Seed scheduler failed: ${e.message}`)), 30000).unref();
+      startBackendWarm();
       
       
       try {
