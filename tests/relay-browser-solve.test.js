@@ -72,7 +72,11 @@ const browser = (() => {
     assert.ok(solved.cookies.some(cookie => cookie.name === "cf_clearance"), "the cookies that cleared it come back too");
     process.stdout.write("relay-browser-solve: the laptop's browser clears the check and its page is what Veyra gets\n");
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    // The browser keeps its own connections open, so closing the fixture server
+    // politely would wait for them and hang the suite (it did: the CI job sat
+    // on this test until it was cancelled). Drop the connections, then end.
+    try { server.closeAllConnections?.(); } catch {}
+    await new Promise(resolve => server.close(() => resolve()));
     process.exit(0);
   }
 })().catch(error => {

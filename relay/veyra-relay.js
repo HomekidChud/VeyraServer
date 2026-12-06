@@ -490,7 +490,7 @@ async function solveInBrowser(url) {
       const domain = String(cookie.domain || "").replace(/^\./, "");
       return domain === host || host.endsWith(`.${domain}`);
     });
-    say(`✓   solved a browser check at ${new URL(url).hostname} — ${(html.length / 1024).toFixed(0)} kB, ${cookies.length} cookie(s)`);
+    say(`✓   solved a browser check at ${new URL(url).hostname} — ${(html.length / 1024).toFixed(1)} kB, ${cookies.length} cookie(s)`);
     return { html, cookies };
   } catch (error) {
     say(`!   browser check at ${new URL(url).hostname} failed: ${error && error.message || error}`);
