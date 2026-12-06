@@ -45,6 +45,11 @@ function digest(secret) {
   return crypto.createHash("sha256").update(String(secret || "")).digest("hex");
 }
 
+/** Newest activity stamp for a row: the merge in `hydrate()` keeps the higher one. */
+function stamp(row) {
+  return Math.max(Number(row?.createdAt) || 0, Number(row?.lastSeenAt) || 0, Number(row?.revokedAt) || 0);
+}
+
 function sameDigest(a, b) {
   const left = Buffer.from(String(a || ""), "hex");
   const right = Buffer.from(String(b || ""), "hex");
@@ -64,28 +69,45 @@ class RelayIdentities {
       .update(String(opts.sealKey || process.env.VEYRA_RELAY_SEAL_KEY || process.env.VEYRA_AUTH_SECRET || "veyra-relay-identities"))
       .digest();
     this.log = opts.log || (() => {});
+    // Optional durable mirror (MongoDB). A container filesystem is replaced on
+    // every deploy, and a relay command the visitor already started has to keep
+    // answering afterwards, so the file is the cache and this is the record.
+    this.persistence = opts.persistence || null;
+    this.ready = Promise.resolve({ source: "file", hydrated: 0 });
     this.byCode = new Map();
     this.writing = Promise.resolve();
     this.load();
   }
 
+  /** Attach the durable mirror and hydrate from it. Resolves once it is safe to answer. */
+  attachPersistence(persistence) {
+    this.persistence = persistence || null;
+    if (!this.persistence?.enabled) return (this.ready = Promise.resolve({ source: "file", hydrated: 0 }));
+    this.ready = this.hydrate();
+    return this.ready;
+  }
+
+  row(raw) {
+    if (!raw?.code || !raw?.secretHash || !CODE_RE.test(raw.code)) return null;
+    return {
+      code: raw.code,
+      secretHash: String(raw.secretHash),
+      sealedSecret: String(raw.sealedSecret || ""),
+      userId: String(raw.userId || ""),
+      role: raw.role === "admin" ? "admin" : "user",
+      origin: String(raw.origin || "").slice(0, 120),
+      createdAt: Number(raw.createdAt) || this.now(),
+      lastSeenAt: Number(raw.lastSeenAt) || 0,
+      revokedAt: Number(raw.revokedAt) || 0
+    };
+  }
+
   load() {
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
-      for (const row of raw.identities || []) {
-        if (!row?.code || !row?.secretHash) continue;
-        if (!CODE_RE.test(row.code)) continue;
-        this.byCode.set(row.code, {
-          code: row.code,
-          secretHash: row.secretHash,
-          sealedSecret: row.sealedSecret || "",
-          userId: row.userId || "",
-          role: row.role === "admin" ? "admin" : "user",
-          origin: String(row.origin || "").slice(0, 120),
-          createdAt: Number(row.createdAt) || this.now(),
-          lastSeenAt: Number(row.lastSeenAt) || 0,
-          revokedAt: Number(row.revokedAt) || 0
-        });
+      for (const candidate of raw.identities || []) {
+        const row = this.row(candidate);
+        if (row) this.byCode.set(row.code, row);
       }
       this.log("info", "RELAY", `Loaded ${this.liveCount()} relay identity/identities.`);
     } catch (error) {
@@ -93,7 +115,33 @@ class RelayIdentities {
     }
   }
 
-  save() {
+  /**
+   * Copy the durable record into the in-memory map. Newest wins per code, so a
+   * revoke or a touch made just before a restart is not undone by an older copy
+   * on the other side, and a code minted during this boot is not replaced.
+   */
+  async hydrate() {
+    try {
+      const remote = await this.persistence?.loadRelayIdentities?.();
+      let merged = 0;
+      for (const candidate of remote?.identities || []) {
+        const row = this.row(candidate);
+        if (!row) continue;
+        const local = this.byCode.get(row.code);
+        if (!local || stamp(row) > stamp(local)) { this.byCode.set(row.code, row); merged += 1; }
+      }
+      if (merged) {
+        await this.save({ mirror: false });
+        this.log("info", "RELAY", `Restored ${merged} relay identity/identities from MongoDB (${this.liveCount()} live).`);
+      }
+      return { source: "mongodb", hydrated: merged };
+    } catch (error) {
+      this.log("warn", "RELAY", `MongoDB relay hydration skipped: ${error.message}`);
+      return { source: "file", hydrated: 0 };
+    }
+  }
+
+  save({ mirror = true } = {}) {
     const rows = [...this.byCode.values()].filter(row => !row.revokedAt);
     const snapshot = JSON.stringify({ version: 1, identities: rows });
     this.writing = this.writing
@@ -102,6 +150,10 @@ class RelayIdentities {
         const tmp = `${this.file}.${process.pid}.tmp`;
         await fs.promises.writeFile(tmp, snapshot, { mode: 0o600 });
         await fs.promises.rename(tmp, this.file);
+      })
+      .then(() => {
+        if (!mirror || !this.persistence?.enabled) return null;
+        return this.persistence.saveRelayIdentities?.({ identities: rows, updatedAt: new Date().toISOString() }) || null;
       })
       .catch(error => this.log("warn", "RELAY", `Could not save relay identities: ${error.message}`));
     return this.writing;
@@ -250,6 +302,7 @@ class RelayIdentities {
     const rows = [...this.byCode.values()].filter(row => !row.revokedAt);
     return {
       stored: this.file,
+      mongo: !!this.persistence?.enabled,
       identities: rows.length,
       accounts: rows.filter(row => !!row.userId).length,
       since: rows.reduce((min, row) => (min && min < row.createdAt ? min : row.createdAt), 0) || null
