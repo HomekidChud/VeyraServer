@@ -194,5 +194,151 @@ const CODE = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
   shared.pruneSessions(sid => sid === "alicesession1234");
   assert.equal(shared.codeShared("sharedrelay123456"), false, "a stale binding no longer counts");
 
+  // ---- WebSockets -------------------------------------------------------
+  // A socket cannot be a request: after the handshake the relay and the server
+  // exchange frames for as long as the page keeps it open.
+  {
+    let wsClock = 5_000;
+    const ws = new DeviceEgress({ timeoutMs: 2_000, staleMs: 30_000, now: () => wsClock });
+    const wsCode = "wssocketcode1234567890abcd";
+    const firstPoll = ws.poll(wsCode, 1_000);
+    assert.equal(ws.connected(wsCode), true);
+
+    const frames = [];
+    const opened = ws.openWebSocket(wsCode, {
+      url: "wss://game.example.com/live",
+      headers: { cookie: "session=abc", origin: "https://game.example.com", host: "evil" },
+      protocols: ["lobby"]
+    }, {
+      onmessage: (data) => frames.push(String(data)),
+      onclose: (code) => frames.push(`close:${code}`)
+    });
+
+    const openJob = await firstPoll;
+    assert.equal(openJob.kind, "ws-open", "the relay is asked to dial the socket");
+    assert.equal(openJob.url, "wss://game.example.com/live");
+    assert.deepEqual(openJob.protocols, ["lobby"], "subprotocols travel with the job");
+    assert.equal(openJob.headers.cookie, "session=abc", "cookies are carried to the socket");
+    assert.equal(openJob.headers.host, undefined, "host is left to the relay's own connection");
+
+    ws.complete(wsCode, openJob.id, { kind: "ws-open", protocol: "lobby" });
+    const handle = await opened;
+    assert.equal(handle.protocol, "lobby", "the negotiated subprotocol comes back");
+
+    // Frames from the site reach the page in order, including a batched burst.
+    ws.complete(wsCode, openJob.id, { kind: "ws-frame", text: "hello" });
+    ws.complete(wsCode, openJob.id, { kind: "ws-frames", frames: [{ text: "a" }, { text: "b" }] });
+    assert.deepEqual(frames, ["hello", "a", "b"], "frames arrive in order");
+
+    // Frames the page sends go out as channel jobs, not as awaited requests.
+    handle.send("ping", false);
+    const sent = await ws.poll(wsCode, 1_000);
+    assert.equal(sent.kind, "ws-send", "an outgoing frame is its own job");
+    assert.equal(sent.id, openJob.id, "it is addressed to the same channel");
+    assert.equal(sent.text, "ping");
+
+    const binary = Buffer.from([1, 2, 3]);
+    handle.send(binary, true);
+    const sentBinary = await ws.poll(wsCode, 1_000);
+    assert.equal(sentBinary.dataB64, binary.toString("base64"), "binary frames survive");
+
+    ws.complete(wsCode, openJob.id, { kind: "ws-close", closeCode: 1001, reason: "bye" });
+    assert.deepEqual(frames.at(-1), "close:1001", "a site close reaches the page");
+    assert.equal(ws.streams.size, 0, "a closed channel is forgotten");
+    assert.equal(handle.send("late"), false, "a closed channel refuses sends");
+
+    // A socket the relay cannot open is an error, not a silent dead page.
+    const secondPoll = ws.poll(wsCode, 1_000);
+    const refused = ws.openWebSocket(wsCode, { url: "wss://blocked.example.com/" }, {});
+    const refusedJob = await secondPoll;
+    ws.complete(wsCode, refusedJob.id, { kind: "ws-error", error: "Cloudflare refused the upgrade" });
+    await assert.rejects(refused, error => error.code === "DEVICE_WS_ERROR");
+
+    // Offline relays never get asked to dial anything.
+    await assert.rejects(
+      ws.openWebSocket("nosuchrelaycode123456789", { url: "wss://game.example.com/" }, {}),
+      error => error.code === "DEVICE_RELAY_OFFLINE"
+    );
+    await assert.rejects(
+      ws.openWebSocket(wsCode, { url: "ws://192.168.1.9:81/" }, {}),
+      error => error.code === "DEVICE_TARGET_REFUSED",
+      "a LAN socket is refused"
+    );
+
+    // A relay that stops answering closes its channels instead of leaving them.
+    const closed = [];
+    const p3 = ws.poll(wsCode, 1_000);
+    const live = ws.openWebSocket(wsCode, { url: "wss://game.example.com/live" }, { onclose: (code) => closed.push(code) });
+    const liveJob = await p3;
+    ws.complete(wsCode, liveJob.id, { kind: "ws-open" });
+    await live;
+    wsClock += 120_000;
+    ws.sweep();
+    assert.deepEqual(closed, [1001], "an abandoned socket is closed");
+    assert.equal(ws.streams.size, 0);
+  }
+
+  // ---- event streams ----------------------------------------------------
+  // A reply that is typed out arrives as a stream; buffering it would leave the
+  // page blank until the answer finished.
+  {
+    const live = new DeviceEgress({ timeoutMs: 2_000, staleMs: 30_000, now: () => 1_000 });
+    const liveCode = "livestreamcode1234567890ab";
+    const firstPoll = live.poll(liveCode, 1_000);
+    const streaming = live.fetch("https://chat.example.com/completions", {
+      method: "POST",
+      headers: { accept: "text/event-stream", "content-type": "application/json" },
+      body: JSON.stringify({ q: "hello" })
+    }, liveCode);
+
+    const streamJob = await firstPoll;
+    assert.equal(streamJob.kind, "stream-open", "an event stream is opened, not buffered");
+    assert.equal(streamJob.method, "POST", "the method is carried");
+    assert.equal(streamJob.url, "https://chat.example.com/completions");
+    assert.equal(Buffer.from(streamJob.body, "base64").toString("utf8"), JSON.stringify({ q: "hello" }), "the POST body travels");
+
+    live.complete(liveCode, streamJob.id, {
+      kind: "stream-open", status: 200, statusText: "OK",
+      headers: { "content-type": "text/event-stream", "content-length": "999" }
+    });
+    const response = await streaming;
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "text/event-stream");
+    assert.equal(response.headers.get("content-length"), null, "length is not carried on a stream");
+
+    const chunks = [];
+    const reading = (async () => {
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return Buffer.concat(chunks).toString("utf8");
+        chunks.push(Buffer.from(value));
+      }
+    })();
+
+    live.complete(liveCode, streamJob.id, { kind: "stream-chunk", dataB64: Buffer.from("data: one\n\n").toString("base64") });
+    live.complete(liveCode, streamJob.id, { kind: "stream-chunk", dataB64: Buffer.from("data: two\n\n").toString("base64") });
+    live.complete(liveCode, streamJob.id, { kind: "stream-end" });
+    assert.equal(await reading, "data: one\n\ndata: two\n\n", "chunks reach the page as they arrive");
+    assert.equal(live.streams.size, 0, "a finished stream is forgotten");
+
+    // A stream that fails after it opened ends the body rather than looking
+    // like a complete, short answer.
+    const failingPoll = live.poll(liveCode, 1_000);
+    const failing = live.fetch("https://chat.example.com/other", { headers: { accept: "text/event-stream" } }, liveCode);
+    const failJob = await failingPoll;
+    live.complete(liveCode, failJob.id, { kind: "stream-open", status: 200, headers: { "content-type": "text/event-stream" } });
+    const failResponse = await failing;
+    live.complete(liveCode, failJob.id, { kind: "stream-error", error: "upstream reset" });
+    await assert.rejects(failResponse.body.getReader().read(), /upstream reset/, "a broken stream is an error, not an empty answer");
+
+    // A stream that cannot be opened fails the request.
+    const badPoll = live.poll(liveCode, 1_000);
+    const bad = live.fetch("https://chat.example.com/nope", { headers: { accept: "text/event-stream" } }, liveCode);
+    const badJob = await badPoll;
+    live.complete(liveCode, badJob.id, { kind: "stream-error", error: "refused" });
+    await assert.rejects(bad, error => error.code === "DEVICE_RELAY_ERROR");
+  }
+
   console.log("VeyraServer device egress checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

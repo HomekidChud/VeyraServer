@@ -11044,6 +11044,20 @@ function startVeyraServer() {
               return cookies ? { cookie: cookies } : {};
             } catch { return {}; }
           },
+          // A relay session's sockets belong to the visitor's machine, not ours.
+          // Anything else would hand the site Veyra's address and bind the
+          // socket to the wrong IP, which is exactly how a relay session ends up
+          // worse than Chromium.
+          openTunnelSocket: ({ sid, target, origin, protocols, headers }) => {
+            if (!relayOnlyFor(sid)) return null;
+            const code = relayCodeFor(sid);
+            if (!code) return null;
+            return deviceEgress.openWebSocket(code, {
+              url: target,
+              protocols,
+              headers: { ...(origin ? { origin } : {}), ...headers }
+            });
+          },
         });
         const attached = wsRelay.attach(httpServer);
         serverLog("info", "WS-RELAY", `WebSocket relay ${attached ? "attached at /ws/relay" : "unavailable (ws library missing)"}.`);

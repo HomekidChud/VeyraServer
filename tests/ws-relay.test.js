@@ -294,6 +294,74 @@ async function waitForClose(ws, label) {
     await close(relayHttp);
   });
 
+  // --- relay-carried socket: dialled by the visitor's machine -------------
+  await test("a relay session's socket is dialled by the relay, never by Veyra", async () => {
+    const relayHttp = http.createServer((req, res) => res.writeHead(404).end());
+    const dialled = [];
+    let handleRef = null;
+    const relay = new WsRelay({
+      sessionManager, vpnManager, forwardHeaders, allowLoopback: true,
+      openTunnelSocket: async ({ sid, target, origin, protocols, headers }) => {
+        dialled.push({ target, origin, protocols, headers });
+        if (dialled.length > 1) throw Object.assign(new Error("Cloudflare refused the upgrade"), { code: "DEVICE_WS_ERROR" });
+        let onmessage = null, onclose = null;
+        handleRef = {
+          protocol: "lobby",
+          send: (data, binary) => { sentFromBrowser.push(binary ? Buffer.from(data) : String(data)); return true; },
+          close: code => { onclose?.(code, "closed"); },
+          get onmessage() { return onmessage; }, set onmessage(fn) { onmessage = fn; },
+          get onclose() { return onclose; }, set onclose(fn) { onclose = fn; }
+        };
+        return handleRef;
+      }
+    });
+    const sentFromBrowser = [];
+    relay.attach(relayHttp);
+    const relayPort = await listen(relayHttp);
+    const sid = sessionManager.mk(`sess-tunnel-${Date.now()}`);
+    const fromUrl = "https://game.example.com/play";
+    const target = "wss://game.example.com/live";
+    const relayUrl = `ws://127.0.0.1:${relayPort}${RELAY_PATH}?url=${encodeURIComponent(target)}&sid=${sid}&from=${encodeURIComponent(fromUrl)}`;
+    const browser = new WsClient(relayUrl, ["lobby"], { headers: { origin: fromUrl } });
+    await waitForOpen(browser, "browser");
+
+    assert.equal(dialled.length, 1, "the relay was asked to dial exactly once");
+    assert.equal(dialled[0].target, target);
+    assert.equal(dialled[0].origin, "https://game.example.com", "the virtual page supplies the Origin");
+    assert.deepEqual(dialled[0].protocols, ["lobby"], "the page's subprotocol is passed on");
+
+    // Nothing was dialled from here: the socket exists only on the relay.
+    assert.equal(relay.active.size, 1);
+
+    // Site → page.
+    const seen = [];
+    browser.on("message", (data, binary) => seen.push(binary ? `bin:${data.length}` : String(data)));
+    handleRef.onmessage("first", false);
+    handleRef.onmessage(Buffer.from([1, 2, 3, 4]), true);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(seen, ["first", "bin:4"], "site frames reach the page, binary included");
+
+    // Page → relay.
+    browser.send("hello");
+    browser.send(Buffer.from([9, 9]));
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(sentFromBrowser, ["hello", Buffer.from([9, 9])], "page frames go out through the relay");
+
+    // A site close ends the page's socket with the same code.
+    const closing = waitForClose(browser, "browser");
+    handleRef.onclose(4001, "gone");
+    const closeInfo = await closing;
+    assert.equal(closeInfo.code, 4001, "the site's close code is preserved");
+    assert.equal(relay.active.size, 0);
+
+    // A relay refusal surfaces to the page instead of hanging.
+    const second = new WsClient(relayUrl);
+    const failed = waitForClose(second, "second");
+    const info = await failed;
+    assert.equal(info.code, 1011, "a refused relay closes the page's socket");
+    await close(relayHttp);
+  });
+
   await close(echoHttp);
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

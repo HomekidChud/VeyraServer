@@ -69,10 +69,11 @@ function isPrivateAddress(address) {
 }
 
 /** A relay is only allowed to reach the public web, never the visitor's LAN. */
-function relayTargetAllowed(rawUrl) {
+function relayTargetAllowed(rawUrl, { websocket = false } = {}) {
   let url;
   try { url = new URL(String(rawUrl || "")); } catch { return false; }
-  if (!/^https?:$/.test(url.protocol)) return false;
+  const protocols = websocket ? /^(?:https?|wss?):$/ : /^https?:$/;
+  if (!protocols.test(url.protocol)) return false;
   if (url.username || url.password) return false;
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!host) return false;
@@ -100,6 +101,24 @@ function sanitizeResponseHeaders(input) {
     if (bytes > MAX_HEADER_BYTES) break;
     out[key] = text;
     seen += 1;
+  }
+  return out;
+}
+
+/** Request headers the relay may be asked to send, bounded and lower-cased. */
+function sanitizeRequestHeaders(input) {
+  const out = {};
+  if (!input || typeof input !== "object") return out;
+  let count = 0;
+  for (const [name, value] of Object.entries(input)) {
+    if (count >= MAX_HEADER_COUNT) break;
+    const key = String(name || "").toLowerCase().trim();
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) continue;
+    if (["host", "connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "content-length"].includes(key)) continue;
+    const text = Array.isArray(value) ? value.join(", ") : String(value ?? "");
+    if (!text || text.length > 4096) continue;
+    out[key] = text;
+    count += 1;
   }
   return out;
 }
@@ -152,6 +171,9 @@ class DeviceEgress {
     this.cache = new Map(); // hash -> { status, statusText, headers, buffer, expiresAt }
     this.cacheBytes = 0;
     this.inflight = new Map(); // hash -> Promise<record>, so duplicates share one job
+    // Long-lived channels: WebSockets, and later any other duplex stream. They
+    // are not request/response jobs, so they live outside `pending`.
+    this.streams = new Map(); // id -> { code, hooks, opened, settled }
     this.metrics = { jobs: 0, completed: 0, failed: 0, timeouts: 0, reused: 0, coalesced: 0 };
   }
 
@@ -333,6 +355,13 @@ class DeviceEgress {
     const state = this.agents.get(key);
     if (!state) return false;
     state.lastSeen = this.now();
+    // A stream event is addressed to a channel, not to a waiting job.
+    if (payload && typeof payload.kind === "string" && payload.kind.startsWith("ws-")) {
+      return this.streamEvent(key, String(id || ""), payload);
+    }
+    if (payload && typeof payload.kind === "string" && payload.kind.startsWith("stream-")) {
+      return this.bytesEvent(key, String(id || ""), payload);
+    }
     const entry = state.pending.get(String(id || ""));
     if (!entry) return false;
     state.pending.delete(String(id));
@@ -341,6 +370,270 @@ class DeviceEgress {
     entry.resolve(payload && typeof payload === "object" ? payload : { error: "Relay sent an empty answer." });
     setImmediate(() => this.drainTunnel(state));
     return true;
+  }
+
+  /**
+   * Open a WebSocket from the visitor's machine.
+   *
+   * A WebSocket cannot be carried by the request/response channel: it is a
+   * bidirectional stream that outlives any single job. So the relay is asked to
+   * dial it (`ws-open`), and after that both directions are frames addressed to
+   * the same channel id: `ws-send` going out, `ws-frame`/`ws-close` coming back.
+   * The relay keeps its own socket; this side never touches the site directly,
+   * which is the entire point — a socket opened here would come from Veyra's
+   * address and be refused exactly like a page would be.
+   */
+  openWebSocket(code, { url, headers = {}, protocols = [] } = {}, hooks = {}) {
+    const key = normalizeRelayCode(code);
+    if (!key || !this.connected(key)) {
+      return Promise.reject(Object.assign(new Error("The Veyra Relay on your computer is not connected."), { code: "DEVICE_RELAY_OFFLINE" }));
+    }
+    if (!relayTargetAllowed(url, { websocket: true })) {
+      return Promise.reject(Object.assign(new Error("The relay only opens sockets to public addresses."), { code: "DEVICE_TARGET_REFUSED" }));
+    }
+    const state = this.agent(key);
+    const id = crypto.randomUUID();
+    const channel = { id, code: key, hooks, closed: false, sent: 0 };
+    this.streams.set(id, channel);
+
+    const opened = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.streams.delete(id);
+        this.closeRelaySocket(key, channel, 1011, "handshake timeout");
+        reject(Object.assign(new Error("The Veyra Relay did not open that WebSocket in time."), { code: "DEVICE_RELAY_TIMEOUT" }));
+      }, Math.max(15000, Math.min(this.timeoutMs, 30000)));
+      channel.settle = (error, value) => {
+        clearTimeout(timer);
+        if (error) { this.streams.delete(id); reject(error); }
+        else resolve(value);
+      };
+    });
+
+    const job = { id, kind: "ws-open", url: String(url), headers: sanitizeRequestHeaders(headers), protocols: protocols.map(p => String(p)).filter(Boolean).slice(0, 8) };
+    this.metrics.jobs += 1;
+    this.dispatchChannel(state, job);
+    return opened;
+  }
+
+  /** Send one frame from the browser to the site, through the relay. */
+  sendRelaySocket(code, channel, data, binary = false) {
+    if (!channel || channel.closed) return false;
+    const state = this.agents.get(normalizeRelayCode(code));
+    if (!state || !this.connected(normalizeRelayCode(code))) return false;
+    const payload = binary
+      ? { kind: "ws-send", id: channel.id, dataB64: Buffer.from(data || []).toString("base64") }
+      : { kind: "ws-send", id: channel.id, text: String(data ?? "") };
+    channel.sent += 1;
+    this.dispatchChannel(state, payload);
+    return true;
+  }
+
+  /** Ask the relay to close the site's socket and forget the channel. */
+  closeRelaySocket(code, channel, closeCode = 1000, reason = "") {
+    if (!channel) return false;
+    if (channel.closed) return true;
+    channel.closed = true;
+    this.streams.delete(channel.id);
+    const state = this.agents.get(normalizeRelayCode(code));
+    if (state) this.dispatchChannel(state, { kind: "ws-close", id: channel.id, closeCode, reason: String(reason || "").slice(0, 120) });
+    return true;
+  }
+
+  /** An event from the relay for one channel. Returns false if it is unknown. */
+  streamEvent(code, id, payload) {
+    const channel = this.streams.get(id);
+    if (!channel) return false;
+    if (payload.kind === "ws-open") {
+      channel.ready = true;
+      channel.protocol = String(payload.protocol || "");
+      // `onmessage`/`onclose` stay writable after open so the caller can wire
+      // them at any point before the first frame arrives.
+      const handle = {
+        id,
+        protocol: channel.protocol,
+        send: (data, binary) => this.sendRelaySocket(code, channel, data, binary),
+        close: (closeCode, reason) => this.closeRelaySocket(code, channel, closeCode, reason),
+        get onmessage() { return channel.hooks.onmessage; },
+        set onmessage(fn) { channel.hooks.onmessage = fn; },
+        get onclose() { return channel.hooks.onclose; },
+        set onclose(fn) { channel.hooks.onclose = fn; }
+      };
+      channel.settle?.(null, handle);
+      return true;
+    }
+    // A burst of frames from the site in one uplink. Delivered in order, so a
+    // page that batches its own messages still sees them as a sequence.
+    if (payload.kind === "ws-frames" && Array.isArray(payload.frames)) {
+      for (const frame of payload.frames.slice(0, 512)) {
+        if (frame && typeof frame === "object") this.streamEvent(code, id, { ...frame, kind: "ws-frame" });
+      }
+      return true;
+    }
+    if (payload.kind === "ws-frame") {
+      const data = payload.dataB64 ? Buffer.from(String(payload.dataB64), "base64") : String(payload.text ?? "");
+      try { channel.hooks.onmessage?.(data, !!payload.dataB64); } catch {}
+      return true;
+    }
+    if (payload.kind === "ws-close") {
+      channel.closed = true;
+      this.streams.delete(id);
+      channel.settle?.(Object.assign(new Error(String(payload.reason || "The site closed the WebSocket.")), { code: "DEVICE_WS_CLOSED" }));
+      try { channel.hooks.onclose?.(Number(payload.closeCode) || 1000, String(payload.reason || "")); } catch {}
+      return true;
+    }
+    if (payload.kind === "ws-error") {
+      channel.closed = true;
+      this.streams.delete(id);
+      const error = Object.assign(new Error(String(payload.error || "The relay could not open that WebSocket.")), { code: String(payload.errorCode || "DEVICE_WS_ERROR") });
+      channel.settle?.(error);
+      try { channel.hooks.onclose?.(1011, error.message); } catch {}
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Hand a channel job to the relay. These are not awaited, because a stream is
+   * not a request: there is no response to wait for. The tunnel is preferred so
+   * a frame is written the moment it exists; pollers carry it otherwise.
+   */
+  dispatchChannel(state, payload) {
+    if (this.tunnelOpen(state) && this.sendTunnel(state, payload)) return;
+    const waiter = state.waiters.values().next().value;
+    if (waiter) waiter.done(payload);
+    else {
+      if (state.queue.length >= MAX_QUEUE_PER_CODE) state.queue.shift();
+      state.queue.push({ job: payload });
+    }
+  }
+
+  /**
+   * Fetch a response as it arrives instead of all at once.
+   *
+   * Server-sent events — a ChatGPT reply being typed out, a live log, a progress
+   * bar — never finish, so collecting them into one buffer means the page shows
+   * nothing until the answer has already been given up on. The relay streams the
+   * body one chunk at a time, and this hands the caller a normal streaming
+   * Response, so the rest of the pipeline cannot tell the difference.
+   */
+  fetchEventStream(url, init = {}, code) {
+    const key = normalizeRelayCode(code);
+    if (!key || !this.connected(key)) {
+      return Promise.reject(Object.assign(new Error("The Veyra Relay on your computer is not connected."), { code: "DEVICE_RELAY_OFFLINE" }));
+    }
+    if (!relayTargetAllowed(url)) {
+      return Promise.reject(Object.assign(new Error("The relay only fetches public HTTP(S) addresses."), { code: "DEVICE_TARGET_REFUSED" }));
+    }
+    const state = this.agent(key);
+    const id = crypto.randomUUID();
+    const method = String(init.method || "GET").toUpperCase();
+    const headers = sanitizeRequestHeaders(init.headers instanceof Headers
+      ? Object.fromEntries(init.headers.entries())
+      : (init.headers || {}));
+    headers["accept-encoding"] = "identity";
+    const body = init.body ? Buffer.from(init.body).toString("base64") : undefined;
+
+    let controller = null;
+    let finished = false;
+    const channel = { id, code: key, finished: false };
+    this.streams.set(id, channel);
+
+    const stream = new ReadableStream({
+      start: c => { controller = c; channel.controller = c; },
+      cancel: () => {
+        // The page navigated away or closed the stream: stop the relay too, or
+        // the visitor's machine keeps pulling bytes nobody will read.
+        channel.finished = true;
+        this.streams.delete(id);
+        this.dispatchChannel(state, { kind: "stream-close", id });
+      }
+    });
+
+    const opened = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        channel.finished = true;
+        this.streams.delete(id);
+        this.dispatchChannel(state, { kind: "stream-close", id });
+        reject(Object.assign(new Error("The Veyra Relay did not open that stream in time."), { code: "DEVICE_RELAY_TIMEOUT" }));
+      }, Math.max(15000, Math.min(this.timeoutMs, 30000)));
+      channel.settle = (error, response) => {
+        clearTimeout(timer);
+        if (error) { channel.finished = true; this.streams.delete(id); reject(error); return; }
+        finished = true;
+        resolve(response);
+      };
+    });
+
+    init.signal?.addEventListener?.("abort", () => {
+      if (channel.finished) return;
+      channel.finished = true;
+      this.streams.delete(id);
+      this.dispatchChannel(state, { kind: "stream-close", id });
+      channel.settle?.(Object.assign(new Error("Operation cancelled."), { code: "OPERATION_CANCELLED" }));
+    }, { once: true });
+
+    this.metrics.jobs += 1;
+    this.dispatchChannel(state, { id, kind: "stream-open", url: String(url), method, headers, body });
+
+    return opened.then(meta => new Response(stream, {
+      // An error status is still a stream — a 401 arrives as an event too — so
+      // the body is handed on regardless and closed by the relay's own end.
+      status: Number(meta.status) || 200,
+      statusText: String(meta.statusText || ""),
+      headers: sanitizeResponseHeaders(meta.headers)
+    }));
+  }
+
+  /** A chunk, the end, or a failure of one streamed response. */
+  bytesEvent(code, id, payload) {
+    const channel = this.streams.get(id);
+    if (!channel) return false;
+    if (payload.kind === "stream-open") {
+      channel.opened = true;
+      channel.settle?.(null, {
+        status: Number(payload.status) || 200,
+        statusText: String(payload.statusText || ""),
+        headers: payload.headers && typeof payload.headers === "object" ? payload.headers : {}
+      });
+      return true;
+    }
+
+    // Chunks can outrun the caller awaiting the open promise, so anything that
+    // arrives early waits in `queue` and is flushed in order.
+    const flush = () => {
+      const target = channel.controller;
+      if (!target || !channel.queue?.length) return;
+      for (const buffer of channel.queue) { try { target.enqueue(new Uint8Array(buffer)); } catch {} }
+      channel.queue = [];
+    };
+
+    if (payload.kind === "stream-chunk") {
+      const buffer = Buffer.from(String(payload.dataB64 || ""), "base64");
+      if (!buffer.length) return true;
+      if (channel.controller) { try { channel.controller.enqueue(new Uint8Array(buffer)); } catch {} }
+      else (channel.queue ||= []).push(buffer);
+      return true;
+    }
+
+    if (payload.kind === "stream-end") {
+      flush();
+      try { channel.controller?.close(); } catch {}
+      channel.finished = true;
+      this.streams.delete(id);
+      return true;
+    }
+
+    if (payload.kind === "stream-error") {
+      channel.finished = true;
+      this.streams.delete(id);
+      const error = Object.assign(new Error(String(payload.error || "The relay's stream failed.")), { code: "DEVICE_RELAY_ERROR" });
+      // Before the response exists there is nothing to fail but the promise;
+      // after it, the reader is told the body ended badly rather than cleanly.
+      if (!channel.opened) channel.settle?.(error);
+      else { try { channel.controller?.error(error); } catch {} }
+      return true;
+    }
+    return false;
   }
 
   /** undici-compatible fetch that goes through the paired relay. */
@@ -360,6 +653,11 @@ class DeviceEgress {
     const method = String(init.method || "GET").toUpperCase();
     const headers = {};
     const source = init.headers instanceof Headers ? init.headers : new Headers(init.headers || {});
+    // An event stream never becomes a buffer: hand it to the streaming path
+    // rather than waiting for a body that will not finish.
+    if (/text\/event-stream/i.test(source.get("accept") || "")) {
+      return this.fetchEventStream(url, init, code);
+    }
     source.forEach((value, name) => {
       const lower = String(name).toLowerCase();
       if (["host", "connection", "content-length", "accept-encoding"].includes(lower)) return;
@@ -493,6 +791,18 @@ class DeviceEgress {
       if (now - state.lastSeen > this.staleMs * 8 && state.pending.size === 0) this.agents.delete(code);
     }
     for (const [key, stamp] of this.hosts) if (now - stamp > 60 * 60_000) this.hosts.delete(key);
+    // A socket whose relay stopped talking is dead: the machine is asleep, the
+    // process quit, or the pairing was revoked. Holding the channel open would
+    // leave the page retrying against nothing.
+    for (const [id, channel] of this.streams) {
+      const state = this.agents.get(channel.code);
+      const alive = state && now - state.lastSeen <= this.staleMs;
+      if (alive) continue;
+      this.streams.delete(id);
+      channel.closed = true;
+      if (channel.controller) { try { channel.controller.error(Object.assign(new Error("The Veyra Relay disconnected."), { code: "DEVICE_RELAY_OFFLINE" })); } catch {} continue; }
+      try { channel.hooks.onclose?.(1001, "The Veyra Relay disconnected."); } catch {}
+    }
     for (const [key, entry] of this.cache) {
       if (entry.expiresAt > now) continue;
       this.cacheBytes -= entry.buffer.length;
