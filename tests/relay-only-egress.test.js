@@ -72,6 +72,41 @@ function listen() {
     assert.equal(page.headers.get("x-veyra-proxy-mode"), "view");
     assert.equal(page.headers.get("x-veyra-cache"), null, "a relayed page is never served from Veyra's cache");
 
+    // The pairing code is Veyra's own query parameter. It must not be merged
+    // into the target URL: that sent the code to the site and into canonical
+    // URLs and history on every request the app made while paired.
+    const codeJob = deviceEgress.poll(code, 8000);
+    const codeRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}&relay=${encodeURIComponent(code)}`, {
+      headers: { accept: "text/html", "sec-fetch-dest": "empty" }
+    });
+    const codeCarrier = await codeJob;
+    assert.ok(codeCarrier && codeCarrier.id, "the page still loads while the code is attached");
+    assert.equal(codeCarrier.url, "https://example.com/", "the relay code never reaches the site");
+    assert.equal(/relay=/.test(codeCarrier.url), false, "no relay parameter on the outbound request");
+    deviceEgress.complete(code, codeCarrier.id, {
+      status: 200, headers: { "content-type": "text/html" }, bodyB64: Buffer.from(HTML).toString("base64")
+    });
+    assert.equal((await codeRequest).status, 200);
+
+    // A transport failure is the whole session failing when the relay is the
+    // only exit, so the server retries once instead of showing an error page.
+    const retryJob = deviceEgress.poll(code, 8000);
+    const retryRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}`, {
+      headers: { accept: "text/html", "sec-fetch-dest": "empty" }
+    });
+    const firstTry = await retryJob;
+    assert.ok(firstTry && firstTry.id, "first attempt reaches the relay");
+    deviceEgress.complete(code, firstTry.id, { error: "connection reset", errorCode: "DEVICE_RELAY_ERROR" });
+    const secondTry = await deviceEgress.poll(code, 8000);
+    assert.ok(secondTry && secondTry.id, "the server retries through the relay instead of giving up");
+    assert.equal(secondTry.url, firstTry.url);
+    deviceEgress.complete(code, secondTry.id, {
+      status: 200, headers: { "content-type": "text/html" }, bodyB64: Buffer.from(HTML).toString("base64")
+    });
+    const retried = await retryRequest;
+    assert.equal(retried.status, 200, "the retry's answer is what the visitor gets");
+    assert.ok(/through the relay/.test(await retried.text()));
+
     // An asset on that page must also leave through the relay, not from Veyra.
     const assetJob = deviceEgress.poll(code, 8000);
     const assetRequest = fetch(`${base}/api/resource?url=${encodeURIComponent("https://example.com/app.js")}&sid=${encodeURIComponent(sid)}`, {
