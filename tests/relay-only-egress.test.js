@@ -72,6 +72,18 @@ function listen() {
     assert.equal(page.headers.get("x-veyra-proxy-mode"), "view");
     assert.equal(page.headers.get("x-veyra-cache"), null, "a relayed page is never served from Veyra's cache");
 
+    // Chromium is not a lane for a relayed session: the relay exists so nothing
+    // is fetched from Veyra's address, and a hosted browser would do exactly
+    // that. The refusal comes before the server's own browser configuration is
+    // consulted, so it is the same answer whether or not a Chromium is running.
+    const chromiumAttempt = await fetch(`${base}/api/browser/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ proxySessionId: sid, url: "https://example.com/" })
+    });
+    assert.equal(chromiumAttempt.status, 409, "a relayed session cannot open Chromium");
+    assert.equal((await chromiumAttempt.json()).code, "BROWSER_DISABLED_RELAY");
+
     // The pairing code is Veyra's own query parameter. It must not be merged
     // into the target URL: that sent the code to the site and into canonical
     // URLs and history on every request the app made while paired.
