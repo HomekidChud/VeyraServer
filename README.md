@@ -358,6 +358,10 @@ Veyra Relay is the only route around a site that refuses Veyra's address, so it 
 - A relay that is polling keeps its browsing session alive past `SESSION_IDLE_TTL_MS` (`SessionManager.markRelay`); when polling stops, the ordinary TTLs apply again. A paid plan's session minutes are a commercial limit and are still enforced.
 - **Relay-first hosts.** `accounts.google.com`, `chess.com` (and subdomains such as `login.chess.com`), `login.microsoftonline.com` and `appleid.apple.com` send their first request — including a sign-in POST — through the relay whenever one is connected, instead of waiting to be refused first (`VEYRA_RELAY_FIRST_HOSTS` overrides the list; an empty value restores retry-after-refusal). Their responses are never cached.
 - An administrator is never gated: relay always works, and `PUT /api/admin/session-policy` accepts `adminTimeLimitMs: 0`, which means no time limit at all.
+
+### Veyra Relay on a phone (Termux)
+
+`relay/veyra-relay.js` also runs on Android through Termux: same script, same command, no build step. The script detects Termux, labels itself `Android (Termux)`, holds a `termux-wake-lock` when the termux-api package provides one (so Android does not freeze it with the screen off), keeps three long polls instead of six, and backs off up to 30 s between retries so a mobile network change does not flood the terminal. Settings → Veyra VPN offers a **Copy for Termux** line that installs Node if needed, downloads the script and starts it. Full steps, expectations and troubleshooting live in [`relay/TERMUX.md`](relay/TERMUX.md).
 - `GET`, `PUT` and `DELETE /api/admin/subscriptions/:account` assign a plan or return an account to Free. `:account` may be a user id or the sign-in email; the body takes `{"plan":"plus"}` and an optional `"sessionMinutes"` override, where `0` means forever.
 - Assignments live in `$VEYRA_DATA_DIR/subscriptions.json` and are mirrored to MongoDB (`subscription_state`) when it is configured, so a deploy does not drop a paid plan. The session policy is saved to `session-policy.json` and restored at boot.
 
