@@ -415,6 +415,9 @@ async function launchBrowser() {
     `--user-data-dir=${profile}`,
     "--no-first-run", "--no-default-browser-check", "--disable-features=Translate,MediaRouter",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    // A challenge page is asked to judge whether this is a real browser. These
+    // keep the fresh profile looking like one instead of a driver.
+    "--disable-blink-features=AutomationControlled", "--lang=en-GB",
     "--window-size=1280,900", "about:blank"
   ];
   if (!BROWSER_VISIBLE) args.unshift("--headless=new", "--disable-gpu", "--mute-audio", "--hide-scrollbars");
