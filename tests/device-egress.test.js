@@ -167,5 +167,32 @@ const CODE = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
   const m2 = missing.poll("missingsession12345", 1_000);
   assert.ok(m2, "after the short window the miss is tried again");
 
+  // A relay code carrying two live sessions is shared between people, so
+  // nothing may be reused through it — not even a plain GET that repeats.
+  const shared = new DeviceEgress({ timeoutMs: 2_000, staleMs: 60_000, now: () => clock });
+  shared.pairSession("alicesession1234", "sharedrelay123456");
+  shared.pairSession("bobsession123456", "sharedrelay123456");
+  assert.equal(shared.codeShared("sharedrelay123456"), true, "two sessions mean a shared relay");
+  assert.equal(shared.codeShared("sharedrelay123456", sid => sid === "alicesession1234"), false, "one live session is not shared");
+  const s1 = shared.poll("sharedrelay123456", 1_000);
+  const sf1 = shared.fetch("https://example.com/shared.json", {}, "sharedrelay123456");
+  const sj1 = await s1;
+  shared.complete("sharedrelay123456", sj1.id, {
+    status: 200, headers: { "content-type": "application/json", "cache-control": "max-age=300" }, bodyB64: Buffer.from("{}").toString("base64")
+  });
+  await sf1;
+  assert.equal(shared.status("sharedrelay123456").cachedResponses, 0, "a shared relay keeps no responses");
+  const s2 = shared.poll("sharedrelay123456", 1_000);
+  const sf2 = shared.fetch("https://example.com/shared.json", {}, "sharedrelay123456");
+  assert.ok(await s2, "a shared relay fetches the same URL again");
+  shared.complete("sharedrelay123456", sj1.id, { status: 200, headers: {}, bodyB64: "" });
+  await sf2.catch(() => {});
+  assert.equal(shared.status("sharedrelay123456").metrics.reused, 0, "no reuse while shared");
+
+  // Bindings for sessions that are gone are pruned, so an ended session does
+  // not look like a second person forever.
+  shared.pruneSessions(sid => sid === "alicesession1234");
+  assert.equal(shared.codeShared("sharedrelay123456"), false, "a stale binding no longer counts");
+
   console.log("VeyraServer device egress checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });
