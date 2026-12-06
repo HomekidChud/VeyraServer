@@ -746,7 +746,8 @@ async function main() {
   say(`server ${server} · ${TUNNEL_ENABLED ? "one tunnel connection" : `${POLLERS} connections`} · runs until you stop it (Ctrl+C)`);
   if (BROWSER_MODE) {
     const found = findBrowser();
-    say(found ? `browser ${BROWSER_VISIBLE ? "windowed" : "headless"} — ${found}` : "browser none found — challenge pages will be shown unsolved");
+    say(found ? `challenge solver — ${found}` : "challenge solver none found — challenge pages will be shown unsolved");
+    if (found) say(`       ${BROWSER_VISIBLE ? "a window" : "headless"}, opened only when a site challenges this relay`);
   } else {
     say("browser off — challenge pages will be shown unsolved (--browser to solve them here)");
   }
