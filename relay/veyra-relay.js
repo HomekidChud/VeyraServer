@@ -62,6 +62,10 @@ const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
 const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELAY_TUNNEL || "1"));
 const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
+// Sites negotiate a WebSocket differently for a browser than for a script, and
+// some (Cloudflare-fronted ones especially) refuse the upgrade outright without
+// a browser user-agent. Sockets carry the same one a page here would.
+const USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // Some sites answer a plain HTTP client with a JavaScript challenge no amount of
 // waiting can clear; only a browser can. The relay already runs on the visitor's
 // own computer, so it can drive that computer's browser instead of asking Veyra
@@ -142,7 +146,188 @@ function rememberCookies(host, setCookieList) {
   }
 }
 
+// ── live sockets ────────────────────────────────────────────────────────────
+// A WebSocket is not a request. Veyra sends `ws-open` once, then frames flow in
+// both directions for as long as the page keeps the socket: `ws-send` going out,
+// `ws-frame` coming back. The socket itself lives here, so the site sees this
+// computer — its address, its cookies, its session — and not Veyra's.
+
+const liveSockets = new Map();     // channel id → MiniSocket
+const frameBatches = new Map();    // channel id → { items, timer }
+
+function socketTarget(raw) {
+  let url;
+  try { url = new URL(String(raw || "")); } catch { return null; }
+  if (!/^wss?:$/.test(url.protocol)) return null;
+  if (url.username || url.password) return null;
+  if (isPrivate(url.hostname)) return null;
+  return url;
+}
+
+function deliverSocket(id, payload) {
+  return answer({}, { id, ...payload }).catch(error => {
+    say(`!   socket frame not delivered (${error && error.message || error})`);
+  });
+}
+
+/**
+ * Frames arrive in bursts — a game sends a dozen in one tick — and one HTTP
+ * round trip each would cost more than the frames themselves. Eight
+ * milliseconds of batching turns the burst into a single uplink.
+ */
+function queueFrame(id, frame) {
+  let batch = frameBatches.get(id);
+  if (!batch) { batch = { items: [], timer: null }; frameBatches.set(id, batch); }
+  batch.items.push(frame);
+  if (batch.timer) return;
+  batch.timer = setTimeout(() => {
+    batch.timer = null;
+    const items = batch.items;
+    batch.items = [];
+    if (!items.length) return;
+    if (items.length === 1) deliverSocket(id, items[0]);
+    else deliverSocket(id, { kind: "ws-frames", frames: items });
+  }, 8);
+}
+
+// ── live event streams ──────────────────────────────────────────────────────
+// Server-sent events are the other thing a request/response pipe cannot carry:
+// the answer starts arriving immediately and never really finishes. Effectively
+// ChatGPT's replies, notifications, live logs and progress bars all arrive this
+// way, and buffering them means the page sits blank until the stream ends — or
+// times out. So the relay opens the stream here and forwards each chunk as it
+// lands.
+
+const liveStreams = new Map(); // channel id → AbortController
+
+function closeEventStream(job) {
+  const controller = liveStreams.get(job.id);
+  if (controller) {
+    try { controller.abort(); } catch {}
+    liveStreams.delete(job.id);
+  }
+  return { __silent: true };
+}
+
+async function openEventStream(job) {
+  const target = allowedTarget(job.url);
+  if (!target) return { id: job.id, kind: "stream-error", error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const headers = { ...(job.headers || {}) };
+  if (!headers.cookie) {
+    const sticky = cookieHeaderFor(target.hostname);
+    if (sticky) headers.cookie = sticky;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(target.href, {
+      method: job.method || "GET",
+      headers,
+      body: job.body ? Buffer.from(job.body, "base64") : undefined,
+      redirect: "manual",
+      signal: controller.signal
+    });
+  } catch (error) {
+    clearTimeout(timer);
+    return { id: job.id, kind: "stream-error", error: String(error && error.message || error), errorCode: "DEVICE_RELAY_ERROR" };
+  }
+  clearTimeout(timer);
+  const outHeaders = {};
+  response.headers.forEach((value, name) => {
+    const lower = String(name).toLowerCase();
+    if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) return;
+    outHeaders[lower] = value;
+  });
+  rememberCookies(target.hostname, response.headers.getSetCookie ? response.headers.getSetCookie() : []);
+  liveStreams.set(job.id, controller);
+  respond(target.href, response.status, 0, 0);
+  // Pump in the background: the handshake answer goes back now, and chunks
+  // follow one uplink at a time, which is also the backpressure — a slow reader
+  // on the other side simply means the next chunk is not read yet.
+  (async () => {
+    try {
+      const reader = response.body?.getReader();
+      if (!reader) { deliverSocket(job.id, { kind: "stream-end" }); return; }
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          await answer({}, { id: job.id, kind: "stream-chunk", dataB64: Buffer.from(value).toString("base64") });
+        }
+      }
+      liveStreams.delete(job.id);
+      deliverSocket(job.id, { kind: "stream-end" });
+    } catch (error) {
+      liveStreams.delete(job.id);
+      deliverSocket(job.id, { kind: "stream-error", error: String(error && error.message || error) });
+    }
+  })();
+  return { id: job.id, kind: "stream-open", status: response.status, statusText: response.statusText, headers: outHeaders };
+}
+
+async function openSiteSocket(job) {
+  const target = socketTarget(job.url);
+  if (!target) return { id: job.id, kind: "ws-error", error: "That address is not a public web socket.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const headers = { ...(job.headers || {}) };
+  if (!headers.cookie) {
+    const sticky = cookieHeaderFor(target.hostname);
+    if (sticky) headers.cookie = sticky;
+  }
+  if (!headers.origin) headers.origin = `${target.protocol === "wss:" ? "https" : "http"}://${target.host}`;
+  if (!headers["user-agent"]) headers["user-agent"] = USER_AGENT;
+  try {
+    const socket = await MiniSocket.connect(target.href, headers, {
+      protocols: job.protocols || [],
+      what: target.host,
+      timeout: 15000
+    });
+    liveSockets.set(job.id, socket);
+    socket.on({
+      message: text => queueFrame(job.id, { kind: "ws-frame", text }),
+      binary: buffer => queueFrame(job.id, { kind: "ws-frame", dataB64: buffer.toString("base64") }),
+      close: () => {
+        liveSockets.delete(job.id);
+        const info = socket.closeInfo || { code: 1000, reason: "" };
+        deliverSocket(job.id, { kind: "ws-close", closeCode: info.code, reason: info.reason });
+      }
+    });
+    respond(target.href, 101, 0, 0);
+    return { id: job.id, kind: "ws-open", protocol: socket.protocol || "" };
+  } catch (error) {
+    say(`!   ${target.host} — ${error && error.message || error}`);
+    return { id: job.id, kind: "ws-error", error: String(error && error.message || error), errorCode: "DEVICE_WS_ERROR" };
+  }
+}
+
+function sendSiteFrame(job) {
+  const socket = liveSockets.get(job.id);
+  if (!socket || socket.closed) {
+    // The page is typing into a socket the site already closed. Tell it once
+    // rather than swallowing the send, or the page waits forever.
+    deliverSocket(job.id, { kind: "ws-close", closeCode: 1000, reason: "The socket is no longer open." });
+    return { __silent: true };
+  }
+  if (job.dataB64) socket.sendBinary(Buffer.from(String(job.dataB64), "base64"));
+  else socket.send(String(job.text ?? ""));
+  return { __silent: true };
+}
+
+function closeSiteSocket(job) {
+  const socket = liveSockets.get(job.id);
+  if (socket) {
+    try { socket.close(Number(job.closeCode) || 1000, String(job.reason || "")); } catch {}
+    liveSockets.delete(job.id);
+  }
+  return { __silent: true };
+}
+
 async function runJob(job) {
+  if (job && job.kind === "stream-open") return openEventStream(job);
+  if (job && job.kind === "stream-close") return closeEventStream(job);
+  if (job && job.kind === "ws-open") return openSiteSocket(job);
+  if (job && job.kind === "ws-send") return sendSiteFrame(job);
+  if (job && job.kind === "ws-close") return closeSiteSocket(job);
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const controller = new AbortController();
@@ -275,30 +460,39 @@ class MiniSocket {
     for (const handler of this.handlers) if (handler.close) handler.close();
   }
   on(handler) { this.handlers.push(handler); }
-  static connect(url, extraHeaders = {}) {
+  /**
+   * Options turn this from a DevTools client into a general WebSocket client:
+   * `protocols` negotiates a subprotocol, `binary` keeps binary frames intact
+   * instead of decoding them as text, and `what` names the thing being dialled
+   * so failures read like sentences rather than debug-port errors.
+   */
+  static connect(url, extraHeaders = {}, options = {}) {
     return new Promise((resolve, reject) => {
       const parsed = new URL(url);
       const host = parsed.hostname.replace(/^\[|\]$/g, "");
       const secure = parsed.protocol === "wss:";
       const port = Number(parsed.port || (secure ? 443 : 80));
       const key = crypto.randomBytes(16).toString("base64");
+      const what = options.what || "the browser's debug port";
+      const protocols = (options.protocols || []).filter(Boolean);
       const socket = secure
-        ? tls.connect({ host, port, servername: host })
+        ? tls.connect({ host, port, servername: host, ALPNProtocols: ["http/1.1"] })
         : net.connect(port, host);
       const extra = Object.entries(extraHeaders)
         .filter(([, value]) => value !== undefined && value !== null && value !== "")
         .map(([name, value]) => `${name}: ${value}\r\n`)
         .join("");
+      const protocolHeader = protocols.length ? `Sec-WebSocket-Protocol: ${protocols.join(", ")}\r\n` : "";
       let handshake = Buffer.alloc(0);
       const fail = error => { try { socket.destroy(); } catch {} reject(error); };
-      socket.setTimeout(15000, () => fail(new Error("the browser's debug port did not answer")));
+      socket.setTimeout(options.timeout || 15000, () => fail(new Error(`${what} did not answer`)));
       socket.once("error", fail);
       socket.once(secure ? "secureConnect" : "connect", () => {
         socket.write(
           `GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
           `Host: ${parsed.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
           `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
-          `${extra}\r\n`
+          `${protocolHeader}${extra}\r\n`
         );
       });
       const onData = chunk => {
@@ -309,9 +503,19 @@ class MiniSocket {
         socket.removeListener("error", fail);
         socket.setTimeout(0);
         const head = handshake.subarray(0, end).toString("latin1");
-        if (!/^HTTP\/1\.1 101/i.test(head)) return fail(new Error("the browser refused the debug connection"));
+        if (!/^HTTP\/1\.1 101/i.test(head)) {
+          const status = (head.split("\r\n")[0] || "").replace(/^HTTP\/\S+\s+/, "");
+          return fail(Object.assign(new Error(`${what} refused the connection${status ? ` (${status})` : ""}`), { status }));
+        }
+        // The accept hash proves the far end actually holds the key we sent,
+        // which a captive portal or a transparent proxy would not.
+        const expected = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+        const accept = /sec-websocket-accept:\s*(\S+)/i.exec(head);
+        if (accept && accept[1].trim() !== expected) return fail(new Error(`${what} answered the handshake incorrectly`));
+        const chosen = /sec-websocket-protocol:\s*([^\r\n]+)/i.exec(head);
         const ws = Object.create(MiniSocket.prototype);
-        ws.socket = socket; ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = ""; ws.closed = false;
+        ws.protocol = chosen ? chosen[1].trim() : "";
+        ws.socket = socket; ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = ""; ws.partialBinary = null; ws.closed = false;
         socket.on("data", rest => { if (!ws.closed) { ws.buffer = Buffer.concat([ws.buffer, rest]); ws.drain(); } });
         socket.on("close", () => ws.end());
         socket.on("error", () => ws.end());
@@ -334,7 +538,19 @@ class MiniSocket {
     if (!this.closed) this.socket.write(Buffer.concat([header, mask, masked]));
   }
   send(text) { this.frame(1, text); }
-  close() { this.frame(8, Buffer.alloc(0)); try { this.socket.destroy(); } catch {} this.end(); }
+  sendBinary(buffer) { this.frame(2, buffer); }
+  close(code = 1000, reason = "") {
+    if (!this.closeInfo) this.closeInfo = { code: Number(code) || 1000, reason: String(reason || "") };
+    try {
+      const payload = Buffer.alloc(2 + Buffer.byteLength(String(reason || "")));
+      payload.writeUInt16BE(Number(code) || 1000, 0);
+      payload.write(String(reason || ""), 2, "utf8");
+      this.frame(8, payload);
+    } catch {}
+    try { this.socket.end(); } catch {}
+    try { this.socket.destroy(); } catch {}
+    this.end();
+  }
   drain() {
     while (this.buffer.length >= 2) {
       const first = this.buffer[0], second = this.buffer[1];
@@ -358,7 +574,20 @@ class MiniSocket {
       }
       this.buffer = this.buffer.subarray(offset + length);
       if (opcode === 9) { this.frame(10, payload); continue; }
-      if (opcode === 8) { this.close(); return; }
+      if (opcode === 8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
+        const reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "";
+        this.close(code, reason);
+        return;
+      }
+      if (opcode === 2) { // binary, possibly in fragments
+        this.partialBinary = this.partialBinary ? Buffer.concat([this.partialBinary, payload]) : Buffer.from(payload);
+        if (!fin) continue;
+        const binary = this.partialBinary;
+        this.partialBinary = null;
+        for (const handler of this.handlers) if (handler.binary) handler.binary(binary);
+        continue;
+      }
       if (opcode !== 0 && opcode !== 1) continue;
       if (opcode === 0 && !this.partial) continue;
       this.partial += payload.toString("utf8");
@@ -633,7 +862,7 @@ async function poller(index) {
       const job = await pollOnce();
       if (!job) continue;
       const result = await runJob(job);
-      await answer(job, result);
+      if (!result || !result.__silent) await answer(job, result);
     } catch (error) {
       if (error instanceof RelayRefused && !refusalPrinted) {
         refusalPrinted = true;
@@ -710,7 +939,10 @@ async function runTunnel() {
           try { message = JSON.parse(text); } catch { return; }
           if (!message || message.type !== "job" || !message.job) return;
           runJob(message.job)
-            .then(result => { try { socket.send(JSON.stringify({ type: "result", result })); } catch {} })
+            .then(result => {
+              if (!result || result.__silent) return;
+              try { socket.send(JSON.stringify({ type: "result", result })); } catch {}
+            })
             .catch(() => {});
         }
       });
@@ -784,7 +1016,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob };
+module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob, MiniSocket };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output

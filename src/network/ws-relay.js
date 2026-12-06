@@ -128,6 +128,65 @@ async function openUpstreamSocket({ vpnManager, sid, host, port, secure, connect
   return tlsSock;
 }
 
+const WS_CONNECTING = 0, WS_OPEN = 1, WS_CLOSED = 3;
+
+/**
+ * A WebSocket the visitor's own machine is holding open for us.
+ *
+ * The shape below is deliberately the small part of `ws` this file actually
+ * uses (readyState, send, close, message/close/error events), so the browser
+ * side of the bridge does not care whether the far end is a socket dialled here
+ * or one dialled by the relay on someone's laptop.
+ */
+class RemoteUpstream extends require("events").EventEmitter {
+  constructor(handle) {
+    super();
+    this.handle = handle;
+    this.readyState = WS_CONNECTING;
+    this.protocol = String(handle.protocol || "");
+    this.early = [];
+    handle.onmessage = (data, isBinary) => {
+      if (this.readyState === WS_CLOSED) return;
+      // A site may speak before the bridge has finished wiring the page side.
+      // Holding those frames for one tick is the difference between a chat
+      // that greets you and one that looks silent.
+      if (this.readyState === WS_CONNECTING) { this.early.push([data, isBinary]); return; }
+      this.emit("message", data, isBinary);
+    };
+    handle.onclose = (code, reason) => {
+      if (this.readyState === WS_CLOSED) return;
+      this.readyState = WS_CLOSED;
+      this.emit("close", Number(code) || 1000, String(reason || ""));
+    };
+    setImmediate(() => {
+      if (this.readyState !== WS_CONNECTING) return;
+      this.readyState = WS_OPEN;
+      this.emit("open");
+      const held = this.early;
+      this.early = [];
+      for (const [data, isBinary] of held) this.emit("message", data, isBinary);
+    });
+  }
+
+  send(data, options = {}, cb) {
+    if (this.readyState !== WS_OPEN) throw Object.assign(new Error("Remote socket is not open."), { code: "WS_NOT_OPEN" });
+    const binary = typeof options === "boolean" ? options : !!options?.binary;
+    const ok = this.handle.send(data, binary);
+    if (cb) setImmediate(cb);
+    if (!ok) throw Object.assign(new Error("The relay dropped that message."), { code: "WS_SEND_FAILED" });
+  }
+
+  close(code = 1000, reason = "") {
+    if (this.readyState === WS_CLOSED) return;
+    this.readyState = WS_CLOSED;
+    try { this.handle.close(code, String(reason || "").slice(0, 120)); } catch {}
+  }
+
+  terminate() { this.close(1006, "terminated"); }
+  ping() {}
+  pong() {}
+}
+
 class WsRelay {
   constructor(deps = {}) {
     this.log = deps.log || (() => {});
@@ -140,6 +199,10 @@ class WsRelay {
     this.handshakeTimeoutMs = deps.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     this.connectTimeoutMs = deps.connectTimeoutMs ?? 12000;
     this.maxSessions = deps.maxSessions ?? MAX_RELAY_SESSIONS;
+    // When a session's traffic is carried by the relay on the visitor's machine,
+    // its WebSockets have to leave from that machine too. Returning null means
+    // "not carried by a relay"; throwing means the relay was tried and failed.
+    this.openTunnelSocket = deps.openTunnelSocket || null;
     this.allowLoopback = !!deps.allowLoopback; // tests/dev only — NEVER enable in production
     this.active = new Set();
     this.stats = { opened: 0, closed: 0, messagesRelayed: 0, bytesRelayed: 0, failures: 0 };
@@ -216,9 +279,28 @@ class WsRelay {
       finish(code, reason);
     };
 
+    // Phase 0: if this session is carried by the relay, the socket is dialled
+    // there. Opening it here would come from Veyra's address, which is the one
+    // thing a relay session exists to avoid.
+    if (this.openTunnelSocket) {
+      let tunnel = null;
+      try {
+        tunnel = await this.openTunnelSocket({ sid, target: target.url.href, fromUrl, origin: upstreamOrigin, protocols: subprotocols, headers: upstreamHeaders });
+      } catch (e) {
+        this.stats.failures++;
+        this.log("warn", "WS-RELAY", `Relay refused ${target.host}: ${e.code || e.message}`);
+        return closeBoth(1011, `Upstream connection failed (${e.code || "RELAY_FAILED"})`);
+      }
+      if (tunnel) {
+        upstream = new RemoteUpstream(tunnel);
+        state.upstream = upstream;
+        this.log("info", "WS-RELAY", `Upstream to ${target.host} opened through this session's relay.`);
+      }
+    }
+
     // Phase 1: resolve the raw socket (SOCKS5/WG/HTTP tunnel or direct).
     try {
-      rawSock = await openUpstreamSocket({
+      if (!upstream) rawSock = await openUpstreamSocket({
         vpnManager: this.vpnManager,
         sid, host: target.host, port: target.port,
         secure: target.secure,
@@ -233,7 +315,7 @@ class WsRelay {
 
     // Phase 2: hand `ws` the pre-warmed socket via createConnection.
     try {
-      upstream = new WebSocket(target.url.href, subprotocols, {
+      if (!upstream) upstream = new WebSocket(target.url.href, subprotocols, {
         createConnection: () => rawSock,
         handshakeTimeout: this.handshakeTimeoutMs,
         perMessageDeflate: false, // avoid CPU/memory cost of per-connection compression
@@ -289,7 +371,10 @@ class WsRelay {
     upstream.once("open", () => {
       clearTimeout(handshakeTimer);
       this.log("info", "WS-RELAY", `Upstream to ${target.host} opened (proto=${upstream.protocol || ""}).`);
-      try { ws.protocol = String(upstream.protocol || ""); } catch {}
+      // Only answer with a subprotocol when the page asked for one; `ws` will
+      // otherwise be forced to announce a protocol the browser never requested,
+      // and a strict client rejects that handshake.
+      if (subprotocols.length) { try { ws.protocol = String(upstream.protocol || ""); } catch {} }
       // Flush anything the page sent before the upstream completed its handshake.
       while (pendingUpstreamSends.length) {
         const { buf, isBinary } = pendingUpstreamSends.shift();
