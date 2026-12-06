@@ -2704,6 +2704,13 @@ async function fetchCached(url, opts = {}) {
   // produces may be written to a cache another request (or another visitor)
   // could read: the copy would be content that left from Veyra's address.
   const relayOnly = relayOnlyFor(sid, rec);
+  // More than one live session on the same relay means people share that
+  // machine, and then nothing fetched through it may be kept: no copy of one
+  // visitor's response may ever be handed to another. Stale bindings are pruned
+  // first so a session that ended does not count as a second person.
+  const relayCode = relayOnly ? relayCodeFor(sid) : "";
+  if (relayCode) deviceEgress.pruneSessions(id => !!sessionManager.peek(id));
+  const relayShared = !!relayCode && deviceEgress.codeShared(relayCode);
   // Relay-first hosts are never cached: their pages carry sign-in state, and a
   // shared copy could show one visitor another visitor's login screen.
   const safeRequest = method === "GET" && !opts.noCache
@@ -2716,7 +2723,7 @@ async function fetchCached(url, opts = {}) {
   // the only exit, so a reload costs nothing instead of another trip through the
   // visitor's uplink. Cookies do not disqualify it here: the jar belongs to the
   // same session that would read the entry back.
-  const relaySafeRequest = relayOnly && method === "GET" && !opts.noCache
+  const relaySafeRequest = relayOnly && !relayShared && method === "GET" && !opts.noCache
     && !opts.beforeRedirect && !opts.private && cacheSafeUrl(normalized)
     && !hasCredentialRequestHeaders(headers) && !headers.has("range");
   const sessionCache = (safeRequest || relaySafeRequest) && CFG.sessionCacheEnabled && canCacheSession(rec);
@@ -2822,7 +2829,7 @@ async function fetchCached(url, opts = {}) {
       // cache here is the session's own (never shared) and, while the relay is
       // the only exit, nothing else could have produced this response for this
       // session — so keeping it is safe and makes a reload nearly instant.
-      const responseCacheable = (!result.viaDevice || only) && cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
+      const responseCacheable = (!result.viaDevice || (only && !relayShared)) && cacheSafeResponse(result, normalized) && cacheSafeUrl(result.finalUrl || normalized)
         && !result.redirectChain?.length && !result.stream && bodyBytes <= CFG.maxCacheBodyBytes;
       if (sessionCache && responseCacheable) cacheSet(proxyCache, key, { response: result, etag: result.etag, lastModified: result.lastModified }, CFG.maxProxyCacheEntries);
       else if (sessionCache) proxyCache.delete(key);
@@ -8731,11 +8738,12 @@ function extractWarmUrls(html, base, sid) {
 
 async function warmPageResources(html, base, sid, externalSignal = null) {
   if (CFG.proxyWarmLimit <= 0 || !html || !base || !CFG.sessionCacheEnabled || !canCacheSession(sessionManager.peek(sid))) return;
-  // The page accelerator exists to make the proxy faster. While a relay is
-  // carrying the session, speculative warming would queue extra jobs on the
-  // visitor's own computer ahead of the page they are waiting for, so it is
-  // skipped; the browser's own requests through the relay are enough.
-  if (relayOnlyFor(sid)) return;
+  // The page accelerator exists to make the proxy faster. A relay-only session
+  // owns its own machine, so warming there fills the session cache before the
+  // browser asks and the assets come back instantly. It is skipped when the
+  // relay is shared, because then nothing is cached and the extra jobs would
+  // only queue ahead of other people's pages.
+  if (relayOnlyFor(sid) && deviceEgress.codeShared(relayCodeFor(sid))) return;
   const candidates = extractWarmUrls(html, base, sid);
   if (!candidates.length) return;
 

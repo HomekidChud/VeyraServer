@@ -182,6 +182,29 @@ class DeviceEgress {
     };
   }
 
+  /** Every session currently paired to one relay code. */
+  sessionsForCode(code) {
+    const key = normalizeRelayCode(code);
+    if (!key) return [];
+    const out = [];
+    for (const [sid, entry] of this.sessions) if (entry?.code === key) out.push(sid);
+    return out;
+  }
+
+  /**
+   * A relay code carrying more than one live session is being shared between
+   * people or machines. Nothing that came through it may be cached then: an
+   * entry is a copy of a response somebody else's browser asked for.
+   */
+  codeShared(code, isLive = () => true) {
+    return this.sessionsForCode(code).filter(sid => isLive(sid)).length > 1;
+  }
+
+  /** Forget bindings whose session no longer exists. */
+  pruneSessions(isLive = () => true) {
+    for (const [sid, entry] of this.sessions) if (!entry || !isLive(sid)) this.sessions.delete(sid);
+  }
+
   /** Bind a session to a relay code (first request that carries the code wins). */
   pairSession(sessionId, code) {
     const sid = String(sessionId || "");
@@ -290,8 +313,10 @@ class DeviceEgress {
     }
     const body = init.body ? Buffer.from(init.body).toString("base64") : undefined;
     // Only a plain GET is reusable: it is the shape a page repeats, and it has
-    // no request body that a share would silently drop.
-    const cacheKey = method === "GET" && !body ? cacheKeyFor(key, method, target, headers) : "";
+    // no request body that a share would silently drop. When the relay code is
+    // shared between sessions nothing is reused at all.
+    const cacheable = !this.codeShared(key);
+    const cacheKey = cacheable && method === "GET" && !body ? cacheKeyFor(key, method, target, headers) : "";
 
     if (cacheKey) {
       const hit = this.cacheLookup(cacheKey);
