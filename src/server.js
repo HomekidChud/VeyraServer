@@ -85,6 +85,14 @@ function relayCodeFor(sid, rec = null) {
 // A session is relay-only while its relay is actually polling. The decision is
 // made once here, so every caller agrees on whether this request may leave
 // Veyra at all.
+// True whenever this session's relay is connected, whatever the mode: while a
+// relay is carrying a session nothing on Veyra's side may open a Chromium page
+// for it, because that browser would leave from Veyra's address.
+function relayActiveFor(sid) {
+  const code = relayCodeFor(sid);
+  return !!code && deviceEgress.connected(code);
+}
+
 function relayOnlyFor(sid, rec = null) {
   if (!sid || RELAY_MODE === "fallback") return false;
   const record = rec || sessionManager.peek(sid);
@@ -798,6 +806,13 @@ app.post('/api/session/:sid/relay/pair', async (req, res) => {
   const verdict = await relayAccessFor(req.body?.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   deviceEgress.pairSession(sid, verdict.code);
+  // The relay is now this session's exit, so any hosted Chromium tab it was
+  // already driving is closed: a page rendered in Veyra's browser would defeat
+  // the relay just as surely as a direct fetch.
+  const paired = sessionManager.peek(sid);
+  for (const browserSid of [...(paired?.browserSessions || [])]) {
+    try { await browserEngine.stop(browserSid); } catch {}
+  }
   res.setHeader('cache-control', 'no-store');
   res.json({ ok: true, code: verdict.code, paired: true, status: deviceEgress.status(verdict.code) });
 });
@@ -7657,6 +7672,9 @@ function browserSessionProof(req) {
 function browserSessionOrThrow(browserSid, req) {
   const s = browserEngine.sessions.get(String(browserSid || ""));
   if (!s) throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
+  if (s.proxySessionId && relayActiveFor(s.proxySessionId)) {
+    throw Object.assign(new Error("Chromium is off while this session browses through the Veyra Relay."), { code: "BROWSER_DISABLED_RELAY", status: 409 });
+  }
   if (s.proxySessionId) {
     requireLiveProxySession(s.proxySessionId);
     if (req && browserSessionProof(req) !== s.proxySessionId) {
@@ -7670,6 +7688,12 @@ function browserSessionOrThrow(browserSid, req) {
 }
 
 app.post('/api/browser/session', async (req, res) => {
+  // Checked before anything else, so a relayed session is told why Chromium is
+  // unavailable rather than whether this server happens to run one at all.
+  const requestedProxySession = String(req.body?.proxySessionId || req.body?.sessionId || "");
+  if (requestedProxySession && relayActiveFor(requestedProxySession)) {
+    return respondError(res, 409, "Chromium is off while this session browses through the Veyra Relay: every page is fetched by that computer instead.", "BROWSER_DISABLED_RELAY");
+  }
   if (!CFG.browserEnabled) return respondError(res, 503, "Chromium browsing is disabled on this server.", "BROWSER_ENGINE_UNAVAILABLE");
   try {
     const proxySessionId = String(req.body?.proxySessionId || req.body?.sessionId || "");
@@ -9795,7 +9819,7 @@ app.post("/api/open", async (req, res) => {
     // A relay-hosted session is loaded by the visitor's own machine; giving the
     // server crawler a go at the same page would fetch it from Veyra's address
     // and can start hosted Chromium, which is exactly what the relay replaces.
-    if (openSid && relayOnlyFor(openSid)) {
+    if (openSid && (relayOnlyFor(openSid) || relayActiveFor(openSid))) {
       req.veyraPrivateTraffic = true;
       return res.set("Cache-Control", "no-store").json({ ok: true, jobId: null, state: "disabled", engineMode, crawlerEnabled: false, relayOnly: true });
     }
@@ -11039,4 +11063,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
