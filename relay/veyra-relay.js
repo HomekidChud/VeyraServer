@@ -797,7 +797,11 @@ function safeHostname(url) {
 // which is how a relay-only session shows a site that needs a real browser
 // without Veyra's hosted lane ever being involved.
 function relayCaps() {
-  return BROWSER_MODE && !browserDisabled ? "render" : "";
+  // Only claim it when this computer actually has a browser to render with: a
+  // machine without one must not be handed work it will fail.
+  if (!BROWSER_MODE || browserDisabled) return "";
+  if (!browserState && !findBrowser()) return "";
+  return "render";
 }
 
 // Render a page in the visitor's own browser. A site that needs a browser — a
