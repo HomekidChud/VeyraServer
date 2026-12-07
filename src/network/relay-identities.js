@@ -59,10 +59,20 @@ function sameDigest(a, b) {
 
 class RelayIdentities {
   constructor(opts = {}) {
+    // The store has to sit where the rest of the account data sits. User
+    // accounts live under VEYRA_DATA_DIR (the mounted persistent disk in a
+    // hosted deployment); a relay file left beside the code is on the container
+    // filesystem, which a deploy replaces. That made a "permanent" relay stop on
+    // the next release even though the disk holding accounts survived, because
+    // its identity had been written to the throwaway path. Default to the same
+    // durable directory, keeping an explicit file or VEYRA_RELAY_STORE first.
     this.file = String(
       opts.file ||
         process.env.VEYRA_RELAY_STORE ||
-        path.join(__dirname, "..", "..", "data", "relay-identities.json")
+        path.join(
+          process.env.VEYRA_DATA_DIR || path.join(__dirname, "..", "..", "data"),
+          "relay-identities.json"
+        )
     );
     this.now = opts.now || (() => Date.now());
     this.sealKey = crypto.createHash("sha256")
