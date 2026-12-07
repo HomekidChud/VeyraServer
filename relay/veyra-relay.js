@@ -131,6 +131,35 @@ function cookieHeaderFor(host) {
   return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
+/**
+ * Join this computer's cookies with the ones Veyra already had.
+ *
+ * Veyra keeps its own cookie jar for the session, so by the time a page loads
+ * its assets it is already sending a cookie header — usually `__cf_bm`, which
+ * Cloudflare sets on the first challenge. The relay's jar is the only place
+ * the solved `cf_clearance` lives, and it used to be attached only when Veyra
+ * sent nothing at all. So from the second request onward the clearance was
+ * dropped, every script and image was challenged again, and the site arrived
+ * with "Just a moment…" documents where its JavaScript should have been.
+ * Nothing in either jar may be thrown away: a name in both keeps this
+ * computer's value, because that is the one the site last handed out here.
+ */
+function mergeCookieHeaders(preferred, existing) {
+  const pairs = new Map();
+  const absorb = (header, overwrite) => {
+    for (const part of String(header || "").split(";")) {
+      const index = part.indexOf("=");
+      if (index <= 0) continue;
+      const name = part.slice(0, index).trim();
+      if (!name) continue;
+      if (overwrite || !pairs.has(name)) pairs.set(name, part.slice(index + 1).trim());
+    }
+  };
+  absorb(existing, true);
+  absorb(preferred, true);
+  return [...pairs].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+
 function rememberCookies(host, setCookieList) {
   const jar = jarFor(host);
   for (const line of setCookieList || []) {
@@ -213,9 +242,13 @@ async function openEventStream(job) {
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, kind: "stream-error", error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const headers = { ...(job.headers || {}) };
-  if (!headers.cookie) {
-    const sticky = cookieHeaderFor(target.hostname);
-    if (sticky) headers.cookie = sticky;
+  // Streams and socket upgrades are requests too, and a challenge checks the
+  // same clearance on them. Replacing instead of merging would leave a live
+  // game or event feed refused while the page itself looked fine.
+  const sticky = cookieHeaderFor(target.hostname);
+  if (sticky) {
+    headers.cookie = mergeCookieHeaders(sticky, headers.cookie || headers.Cookie || "");
+    delete headers.Cookie;
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -270,9 +303,13 @@ async function openSiteSocket(job) {
   const target = socketTarget(job.url);
   if (!target) return { id: job.id, kind: "ws-error", error: "That address is not a public web socket.", errorCode: "DEVICE_TARGET_REFUSED" };
   const headers = { ...(job.headers || {}) };
-  if (!headers.cookie) {
-    const sticky = cookieHeaderFor(target.hostname);
-    if (sticky) headers.cookie = sticky;
+  // Streams and socket upgrades are requests too, and a challenge checks the
+  // same clearance on them. Replacing instead of merging would leave a live
+  // game or event feed refused while the page itself looked fine.
+  const sticky = cookieHeaderFor(target.hostname);
+  if (sticky) {
+    headers.cookie = mergeCookieHeaders(sticky, headers.cookie || headers.Cookie || "");
+    delete headers.Cookie;
   }
   if (!headers.origin) headers.origin = `${target.protocol === "wss:" ? "https" : "http"}://${target.host}`;
   if (!headers["user-agent"]) headers["user-agent"] = USER_AGENT;
@@ -335,9 +372,13 @@ async function runJob(job) {
   const started = Date.now();
   try {
     const requestHeaders = { ...(job.headers || {}) };
-    if (!requestHeaders.cookie && !requestHeaders.Cookie) {
-      const sticky = cookieHeaderFor(target.hostname);
-      if (sticky) requestHeaders.cookie = sticky;
+    // Always merge, never replace: this computer's jar carries the clearance a
+    // solved browser check earned, and Veyra's jar carries the rest. Replacing
+    // one with the other is what made challenged sites load only partly.
+    const sticky = cookieHeaderFor(target.hostname);
+    if (sticky) {
+      requestHeaders.cookie = mergeCookieHeaders(sticky, requestHeaders.cookie || requestHeaders.Cookie || "");
+      delete requestHeaders.Cookie;
     }
     const response = await fetch(target.href, {
       method: job.method || "GET",
@@ -1016,7 +1057,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, rememberCookies, runJob, MiniSocket };
+module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
