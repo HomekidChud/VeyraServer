@@ -28,7 +28,12 @@ const path = require("path");
 const crypto = require("crypto");
 
 const MAX_EXTENSIONS = 8;
-const MAX_BYTES_PER_EXTENSION = 4 * 1024 * 1024;
+// Match the browser app's 16 MB packaged-extension limit. Tampermonkey is
+// ~6 MB, so the old 4 MB ceiling silently dropped it from Chromium sessions
+// even though Fast Proxy installed it. The total guard keeps one request
+// bounded regardless of how the eight slots are filled.
+const MAX_BYTES_PER_EXTENSION = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
 const MAX_FILES_PER_EXTENSION = 4000;
 
 // Reject anything that could escape the extension directory. Chrome accepts
@@ -90,6 +95,8 @@ function normalizeRecords(list) {
   const rejected = [];
   if (!Array.isArray(list)) return { records: [], rejected };
   const out = [];
+  const mb = bytes => Math.round(bytes / 1048576);
+  let acceptedBytes = 0;
   const reject = (name, reason) => rejected.push({ name: String(name || "Unnamed extension").slice(0, 80), reason });
   for (const item of list.slice(0, MAX_EXTENSIONS)) {
     if (!item || typeof item !== "object") { reject("", "the package is not an object"); continue; }
@@ -106,11 +113,13 @@ function normalizeRecords(list) {
       if (!rel) { reject(item.name, `unsafe file path "${String(rawPath).slice(0, 60)}"`); ok = false; break; }
       const buf = decodeContent(files[rawPath]);
       total += buf.length;
-      if (total > MAX_BYTES_PER_EXTENSION) { reject(item.name, "larger than 4 MB"); ok = false; break; }
+      if (total > MAX_BYTES_PER_EXTENSION) { reject(item.name, `larger than ${mb(MAX_BYTES_PER_EXTENSION)} MB`); ok = false; break; }
       decoded.push([rel, buf]);
     }
     if (!ok) continue;
     if (!decoded.some(([rel]) => rel === "manifest.json")) { reject(item.name, "no manifest.json at the root"); continue; }
+    if (acceptedBytes + total > MAX_TOTAL_BYTES) { reject(item.name, `extensions total more than ${mb(MAX_TOTAL_BYTES)} MB`); continue; }
+    acceptedBytes += total;
     decoded.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
     const hash = crypto.createHash("sha256");
     for (const [rel, buf] of decoded) { hash.update(rel); hash.update("\0"); hash.update(buf); hash.update("\0"); }
@@ -181,6 +190,8 @@ function prune(rootDir, keepDirs, maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
 
 module.exports = {
   MAX_EXTENSIONS,
+  MAX_BYTES_PER_EXTENSION,
+  MAX_TOTAL_BYTES,
   configuredExtensionDirs,
   normalizeRecords,
   materializeSessionExtensions,
