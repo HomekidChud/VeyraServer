@@ -6,15 +6,21 @@ const { injectRuntime } = require('../src/server');
 
 const out = injectRuntime('<html><head><title>t</title></head><body><h1>hi</h1></body></html>', 'https://example.com/page', 'sess-test');
 
-// postMessage is an OWN property of each window instance, so the relaxation
-// patch must replace window.postMessage itself. The original
-// Window.prototype.postMessage patch was silently shadowed and never ran,
-// which broke cross-frame SDK handshakes (msstart SDK init timeout).
-assert.match(out, /var nativePM=window\.postMessage;/);
-assert.match(out, /window\.postMessage=function\(message,targetOrigin,transfer\)/);
-assert.match(out, /return nativePM\.call\(this,message,'\*',transfer\)/);
-// Must NOT patch on Window.prototype (shadowed by the own property).
+// window.postMessage must stay native. An earlier relaxation patch replaced
+// it to re-address posts aimed at a site's real origin, but a wrapper executes
+// in the receiving frame's realm, so Chrome reported the receiver as
+// event.source for every message: child frames arrived as self-posts, origin
+// checks saw Veyra's proxy origin, and consent managers refused to bind their
+// buttons. Native postMessage keeps source (and therefore the virtualised
+// event.origin) faithful.
+assert.doesNotMatch(out, /window\.postMessage\s*=/);
+assert.doesNotMatch(out, /var nativePM=window\.postMessage;/);
 assert.doesNotMatch(out, /Window\.prototype\.postMessage\s*=/);
+// The origin fix that replaces the patched postMessage: each frame publishes
+// its own site origin and MessageEvent.origin reports the sender's one.
+assert.match(out, /window\.__VEYRA_ORIGIN__=/);
+assert.match(out, /Object\.getOwnPropertyDescriptor\(proto,'origin'\)/);
+assert.match(out, /if\(s&&s!==window\)\{var o=s\.__VEYRA_ORIGIN__;/);
 
 // Workers constructed from blob:/data: URLs (DRACO decoder, meshopt) must go
 // to the native Worker constructor. resolve() rewrites a blob: URL to its

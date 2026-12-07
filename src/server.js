@@ -3884,12 +3884,14 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     window.WebSocket=ProxiedWebSocket;}}catch{}
   // Same-origin proxied frames still address each other with the site's real
   // origins: MSN posts to its login widget with targetOrigin
-  // Every proxied frame shares one origin, so a message from a child frame is
-  // stamped with Veyra's origin and a site that validates event.origin
-  // (consent managers do, and then refuse to bind their own buttons) rejects
-  // its own frames. Report the sender's published site origin instead. Only a
-  // same-origin sender can be read, which is exactly the proxied-to-proxied
-  // case; the Veyra app itself keeps its real origin.
+  // https://login.live.com, and the MSN Games SDK posts to its configured
+  // parentOrigin (https://www.msn.com). Every proxied frame shares one origin,
+  // so a message from a child frame is stamped with Veyra's origin and a site
+  // that validates event.origin (consent managers do, and then refuse to bind
+  // their own buttons) rejects its own frames. Report the sender's published
+  // site origin instead. Only a same-origin sender can be read, which is
+  // exactly the proxied-to-proxied case; the Veyra app itself keeps its real
+  // origin.
   try{(function(){
     if(!window.MessageEvent||!window.MessageEvent.prototype)return;
     var proto=window.MessageEvent.prototype;
@@ -3904,32 +3906,18 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       return nativeGet.call(this);
     }});
   })()}catch{}
-  // https://login.live.com, and the MSN Games SDK posts to its configured
-  // parentOrigin (https://www.msn.com). Every proxied frame shares the proxy
-  // origin, so the browser drops those messages with a console error and the
-  // handshake the app depends on never completes. When a proxied frame
-  // receives a message addressed to a different absolute origin, relay it
-  // with '*' — the sender already holds the same-origin window handle, so
-  // nothing is disclosed that it could not read directly.
-  try{(function(){
-    // postMessage is an OWN property of each window instance (not on
-    // Window.prototype), so the patch must replace window.postMessage itself —
-    // a Window.prototype-level patch is silently shadowed and never runs.
-    if(!window.__VEYRA_PROXY__)return;
-    var nativePM=window.postMessage;
-    if(typeof nativePM!=='function')return;
-    window.postMessage=function(message,targetOrigin,transfer){
-      try{
-        if(this===window&&arguments.length>=2&&typeof targetOrigin==='string'&&targetOrigin!=='*'&&targetOrigin!=='/'){
-          var u=null;try{u=new URL(targetOrigin,location.href)}catch{}
-          if(u&&/^https?:$/.test(u.protocol)&&u.origin!==location.origin){
-            return nativePM.call(this,message,'*',transfer)
-          }
-        }
-      }catch{}
-      return nativePM.apply(this,arguments)
-    }
-  })()}catch{}
+  // Do NOT wrap window.postMessage here. Wrapping was tried to rescue posts
+  // addressed to a site's real origin (the MSN Games SDK and login.live.com
+  // handshakes): a wrapper running in the receiving frame's realm makes
+  // Chrome report that frame as event.source for every message, so a child
+  // frame's postMessage arrived as a self-post and the origin check above
+  // could never see the real sender. That silently broke origin checks on
+  // every proxied page, including consent managers, which then refused to
+  // bind their own buttons and left a full-page overlay swallowing clicks.
+  // Native postMessage keeps source and origin faithful; a targetOrigin that
+  // names the site's real origin may still be dropped by the browser, which
+  // is the same outcome the site would get from a strict cross-origin parent.
+
   // Some games gate themselves to their publisher's domains by reading
   // location.hostname (PolyTrack: *.msn.com/*.msnfun.com) and halt with an
   // "unofficial version" screen on any other host — including the proxy
