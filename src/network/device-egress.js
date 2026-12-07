@@ -175,6 +175,84 @@ class DeviceEgress {
     // are not request/response jobs, so they live outside `pending`.
     this.streams = new Map(); // id -> { code, hooks, opened, settled }
     this.metrics = { jobs: 0, completed: 0, failed: 0, timeouts: 0, reused: 0, coalesced: 0 };
+    // What just happened on this relay, so Settings → Relay overview can show
+    // it instead of guessing. A ring buffer, not a log: the newest 120 requests
+    // is plenty to see whether a page is being refused, retried or served from
+    // the cache, and it cannot grow with a long browsing session.
+    this.startedAt = this.now();
+    this.firstSeen = new Map(); // code -> timestamp this relay was first seen
+    // Tagged by relay code: one server answers many relays, and one person's
+    // browsing history is not another person's business.
+    this.recent = [];
+    this.counters = new Map(); // code -> { tunnel, poll, blocked, bytes, byHost }
+  }
+
+  countersFor(code) {
+    const key = normalizeRelayCode(code) || "";
+    let counters = this.counters.get(key);
+    if (!counters) {
+      counters = { tunnel: 0, poll: 0, blocked: 0, bytes: 0, byHost: new Map() };
+      this.counters.set(key, counters);
+    }
+    return counters;
+  }
+
+  /** Remember one finished or failed job for the live overview. */
+  noteRequest({ code, url, method = "GET", status = 0, ms = 0, bytes = 0, via = "tunnel", error = "" }) {
+    const key = normalizeRelayCode(code) || "";
+    const counters = this.countersFor(key);
+    let host = "";
+    let path = "";
+    try { const parsed = new URL(url); host = parsed.host; path = parsed.pathname + parsed.search; } catch { path = String(url || ""); }
+    const entry = {
+      code: key,
+      at: this.now(),
+      host,
+      path: path.slice(0, 180),
+      method: String(method || "GET").toUpperCase().slice(0, 8),
+      status: Number(status) || 0,
+      ms: Math.max(0, Math.round(Number(ms) || 0)),
+      bytes: Math.max(0, Math.round(Number(bytes) || 0)),
+      via: via === "poll" ? "poll" : "tunnel"
+    };
+    if (error) entry.error = String(error).slice(0, 160);
+    this.recent.unshift(entry);
+    if (this.recent.length > 240) this.recent.length = 240;
+    counters.bytes += entry.bytes;
+    if (via === "poll") counters.poll += 1; else counters.tunnel += 1;
+    if (entry.status === 403 || entry.status === 429 || entry.status === 503) counters.blocked += 1;
+    if (host) counters.byHost.set(host, (counters.byHost.get(host) || 0) + 1);
+    return entry;
+  }
+
+  /**
+   * The live view of one relay: connection, queue, counters and the last
+   * requests. Deliberately starts from the relay code — never from a session —
+   * because the relay outlives sessions, and Settings has to be able to explain
+   * a relay that is running with no tab open.
+   */
+  overview(code) {
+    const key = normalizeRelayCode(code);
+    const firstSeen = this.firstSeen.get(key) || 0;
+    const counters = this.counters.get(key) || { tunnel: 0, poll: 0, blocked: 0, bytes: 0, byHost: new Map() };
+    const hosts = [...counters.byHost.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([host, count]) => ({ host, count }));
+    return {
+      ...this.status(key),
+      paired: !!key,
+      startedAt: this.startedAt,
+      firstSeenAt: firstSeen || null,
+      upMs: firstSeen ? Math.max(0, this.now() - firstSeen) : 0,
+      sessions: key ? this.sessionsForCode(key) : [],
+      streams: key ? [...this.streams.values()].filter(channel => channel.code === key).length : 0,
+      counters: {
+        tunnel: counters.tunnel, poll: counters.poll, blocked: counters.blocked, bytes: counters.bytes,
+        byHost: hosts
+      },
+      recent: this.recent.filter(entry => entry.code === key).slice(0, 40).map(({ code: _code, ...rest }) => rest)
+    };
   }
 
   agent(code) {
@@ -182,8 +260,9 @@ class DeviceEgress {
     if (!key) return null;
     let state = this.agents.get(key);
     if (!state) {
-      state = { lastSeen: 0, waiters: new Set(), queue: [], pending: new Map(), tunnel: null };
+      state = { code: key, lastSeen: 0, waiters: new Set(), queue: [], pending: new Map(), tunnel: null };
       this.agents.set(key, state);
+      if (!this.firstSeen.has(key)) this.firstSeen.set(key, this.now());
     }
     return state;
   }
@@ -702,6 +781,7 @@ class DeviceEgress {
 
   /** Queue one job and resolve with a plain record other callers can share. */
   dispatch(state, job, signal) {
+    job.relayCode = state.code || job.relayCode;
     const answer = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         state.pending.delete(job.id);
@@ -725,11 +805,34 @@ class DeviceEgress {
     // A burst still has a ceiling: the tunnel is a pipe, not a licence to send
     // five hundred jobs at once and let the relay's browser thrash.
     const tunnelRoom = this.tunnelOpen(state) && state.pending.size < MAX_TUNNEL_INFLIGHT;
-    if (tunnelRoom && this.sendTunnel(state, job)) return answer.then(result => this.recordFrom(result));
+    if (tunnelRoom && this.sendTunnel(state, job)) {
+      job.via = "tunnel";
+      return this.tracked(answer, job);
+    }
+    job.via = "poll";
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(job);
     else state.queue.push({ job });
-    return answer.then(result => this.recordFrom(result));
+    return this.tracked(answer, job);
+  }
+
+  /**
+   * Turn one job's answer into a record while timing it for the overview.
+   * Every build of a record goes through here, so the live view cannot drift
+   * from what the pipeline actually did.
+   */
+  tracked(answer, job) {
+    const startedAt = this.now();
+    return answer
+      .then(result => {
+        const record = this.recordFrom(result);
+        this.noteRequest({ code: job.relayCode, url: job.url, method: job.method, status: record.status, bytes: record.buffer.length, ms: this.now() - startedAt, via: job.via });
+        return record;
+      })
+      .catch(error => {
+        this.noteRequest({ code: job.relayCode, url: job.url, method: job.method, status: 0, ms: this.now() - startedAt, via: job.via, error: error?.code || error?.message || "failed" });
+        throw error;
+      });
   }
 
   /** Validate a relay answer and turn it into a reusable record. */

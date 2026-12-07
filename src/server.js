@@ -699,6 +699,32 @@ app.get('/api/relay/poll', async (req, res) => {
   res.json({ job });
 });
 
+// The live view behind veyra://relay-overview/<secret>/<code>: what the relay
+// is doing right now, request by request. Authenticated exactly like the relay
+// itself (code + secret), so only the person holding the pairing command can
+// watch their own machine's traffic. Nothing here is a browsing capability:
+// paths are host-and-path only, and no header, cookie or body is ever returned.
+app.get('/api/relay/overview', async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  const view = deviceEgress.overview(verdict.code);
+  res.json({
+    ok: true,
+    relay: true,
+    code: verdict.code,
+    plan: verdict.access.plan,
+    permanent: !!verdict.permanent,
+    mode: RELAY_MODE,
+    only: RELAY_MODE !== "fallback" && deviceEgress.connected(verdict.code),
+    engine: RELAY_MODE === "required" ? "relay-required" : RELAY_MODE === "fallback" ? "relay-on-demand" : "relay-preferred",
+    now: Date.now(),
+    server: { version: VEYRA_VERSION, revision: /^[a-f0-9]{40}$/i.test(process.env.RENDER_GIT_COMMIT || "") ? process.env.RENDER_GIT_COMMIT : "" },
+    ...view
+  });
+});
+
 app.get('/api/relay/status', async (req, res) => {
   const verdict = await relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
@@ -6998,7 +7024,14 @@ app.post('/api/session/:sid/prefs', (req, res) => {
   const sid = String(req.params.sid);
   if (sessionManager.checkLimit(sid)) return respondError(res, 410, "Session expired.", "SESSION_EXPIRED");
   let rec; try { rec = sessionManager.touch(sid); } catch (e) { return respondError(res, e.status || 400, e.message, e.code || "SESSION_ERROR"); }
-  rec.prefs = { ...(rec.prefs || {}), ...(typeof req.body?.blockTrackers === "boolean" ? { blockTrackers: req.body.blockTrackers } : {}) };
+  const prefs = { ...(rec.prefs || {}) };
+  if (typeof req.body?.blockTrackers === "boolean") prefs.blockTrackers = req.body.blockTrackers;
+  // The page engine chosen in Settings. `relayOnly: true` pins every request to
+  // the paired relay (nothing escalates to Chromium), `false` is the legacy
+  // opt-out, and absence means "use the relay whenever it is connected".
+  if (typeof req.body?.relayOnly === "boolean") prefs.relayOnly = req.body.relayOnly;
+  if (typeof req.body?.pageEngine === "string" && ["relay", "proxy", "browser", "auto"].includes(req.body.pageEngine)) prefs.pageEngine = req.body.pageEngine;
+  rec.prefs = prefs;
   res.json({ ok: true, prefs: rec.prefs, blocked: rec.blocked || 0 });
 });
 const closeSession = (req, res) => { const closed = sessionManager.close(String(req.params.sid)); res.json({ ok: true, closed }); };
