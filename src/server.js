@@ -10,6 +10,7 @@ const fsp = fs.promises;
 const path = require("path");
 const os = require("os");
 const { BrowserEngine } = require("./browser/browser-engine");
+const chromiumExtensions = require("./browser/extensions");
 const { blockPlaybackPopup } = require("./browser/popup-follow");
 const { pageActionsRuntime } = require("./browser/page-actions-runtime");
 const { VpnManager } = require("./network/vpn");
@@ -7682,6 +7683,10 @@ async function browserVpnProfileForSession(sid) {
 function browserSessionProof(req) {
   return String(req.get("x-veyra-proxy-session") || req.query.proxySessionId || "");
 }
+// Bundles written for earlier sessions are content-addressed and safe to drop
+// after a week; this keeps the data directory from growing without bound.
+let extensionsPruned = false;
+
 function browserSessionOrThrow(browserSid, req) {
   const s = browserEngine.sessions.get(String(browserSid || ""));
   if (!s) throw Object.assign(new Error("Browser session not found."), { code: "BROWSER_SESSION_NOT_FOUND", status: 404 });
@@ -7738,6 +7743,20 @@ app.post('/api/browser/session', async (req, res) => {
     // navigation finish in the background. Waiting on it here meant a slow
     // cold start or a Cloudflare hold blocked this request past the client's
     // timeout, orphaning the session and wedging the engine slot.
+    // Chrome extensions that the browser app sent with this session. They are
+    // written to disk once (content-addressed) and loaded into a dedicated
+    // Chromium profile, where Chrome provides the real chrome.* APIs instead of
+    // the Fast Proxy's content-script shim.
+    const extensionRoot = path.join(CFG.authDataDir, "chromium-extensions");
+    if (!extensionsPruned) {
+      extensionsPruned = true;
+      chromiumExtensions.prune(extensionRoot, [], 7 * 24 * 3600 * 1000);
+    }
+    const uploaded = chromiumExtensions.materializeSessionExtensions(req.body?.extensions, extensionRoot);
+    const extensionDirs = [...chromiumExtensions.configuredExtensionDirs(), ...uploaded.dirs];
+    if (uploaded.details.some(item => !item.ok)) {
+      serverLog("warn", "BROWSER", `Skipped ${uploaded.details.filter(i => !i.ok).length} Chrome extension package(s): ${uploaded.details.filter(i => !i.ok).map(i => `${i.name} (${i.reason})`).join("; ")}`);
+    }
     const createOptions = {
       proxySessionId,
       fastStart: !!req.body?.fastStart,
@@ -7745,7 +7764,8 @@ app.post('/api/browser/session', async (req, res) => {
       awaitNavigation: req.body?.awaitNavigation === true,
       // Callers that only need Chromium to clear a challenge and export
       // cookies can skip the JPEG encode on the navigation path.
-      captureOnNavigate: req.body?.captureOnNavigate !== false
+      captureOnNavigate: req.body?.captureOnNavigate !== false,
+      extensionDirs
     };
     let session;
     try {
@@ -7766,7 +7786,8 @@ app.post('/api/browser/session', async (req, res) => {
     sessionManager.linkBrowser(proxySessionId, session.id);
     
     if (failoverController) failoverController.recordBrowserResult(proxySessionId, true);
-    res.status(201).json({ ok: true, session });
+    const extensionReport = uploaded.details.filter(item => item.ok).map(item => ({ name: item.name, version: item.version }));
+    res.status(201).json({ ok: true, session, extensions: extensionReport, extensionErrors: uploaded.details.filter(item => !item.ok) });
   } catch (e) {
     
     const proxySessionId = String(req.body?.proxySessionId || req.body?.sessionId || "");
@@ -7859,6 +7880,18 @@ app.post('/api/browser/session/:sid/input', async (req, res) => {
     res.json({ ok: true, session });
   }
   catch (e) { respondError(res, e.status || 502, e.message, e.code || "BROWSER_INPUT_ERROR"); }
+});
+app.post('/api/browser/session/:sid/devtools', async (req, res) => {
+  try {
+    browserSessionOrThrow(req.params.sid, req);
+    const method = String(req.body?.method || "").slice(0, 60);
+    if (!method) return respondError(res, 400, "A DevTools method is required.", "BROWSER_DEVTOOLS_METHOD_REQUIRED");
+    const params = req.body?.params && typeof req.body.params === "object" ? req.body.params : {};
+    const result = await browserEngine.devtools(req.params.sid, method, params);
+    res.json({ ok: true, result: result === undefined ? null : result });
+  } catch (e) {
+    respondError(res, e.status || 502, e.message, e.code || "BROWSER_DEVTOOLS_ERROR");
+  }
 });
 app.post('/api/browser/session/:sid/history', async (req, res) => {
   try { browserSessionOrThrow(req.params.sid, req); const session = await browserEngine.history(req.params.sid, String(req.body?.direction || "reload")); res.json({ ok: true, session }); }

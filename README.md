@@ -187,6 +187,32 @@ npm install && npx playwright install chromium
 
 The package runs a browser-binary check on startup. If Chromium is missing, the application reports `BROWSER_ENGINE_UNAVAILABLE`; it does not download Chromium at startup. Install it explicitly in the build image only when browser mode is intentionally enabled.
 
+## Browser lane: DevTools, extensions, and a full Chrome
+
+`npx playwright install chromium` installs two binaries. The stripped
+`chrome-headless-shell` cannot load extensions and presents a weaker browsing
+surface, so the engine now prefers a full Chrome/Chromium build whenever one is
+present and only falls back to the shell when nothing else is installed.
+
+**DevTools on a streamed tab.** `POST /api/browser/session/:sid/devtools` with
+`{ method, params }` installs the same in-page runtime the fast proxy uses
+(`src/browser/devtools-bridge.js`) into the remote page and runs the call there,
+so Elements, Styles, Sources, Application and the element picker behave the same
+in both lanes. `logs.get` is answered from the session's own console and network
+streams, which the page observer already records. The route needs the owning
+proxy session id, like every other browser-session route.
+
+**Real Chrome extensions.** A browser session may send
+`extensions: [{ name, files }]`, where `files` maps relative paths to text or
+`data:` URLs. `src/browser/extensions.js` decodes, hashes and writes each package
+under `VEYRA_DATA_DIR/chromium-extensions/<digest>` (4 MB and 4000 files per
+package, path traversal refused), then the session starts in its own persistent
+Chromium profile with `--load-extension`, so `chrome.storage`,
+`declarativeNetRequest`, `alarms` and background service workers are provided by
+Chrome itself instead of the content-script shim. The profile is deleted when the
+session stops. Operators can pre-install extensions with
+`VEYRA_CHROMIUM_EXTENSIONS` (directories separated by the platform delimiter).
+
 ## Modes
 - `FAST_PROXY`: HTTP fetch + minimal URL/resource rewriting.
 - `BROWSER_ENGINE`: isolated Playwright/Chromium session for pages that need real browser execution.

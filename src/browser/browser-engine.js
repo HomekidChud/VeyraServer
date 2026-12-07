@@ -62,13 +62,21 @@ function resolveChromiumExecutable(playwright) {
       }
     } catch {}
   }
+  const usable = [];
   for (const candidate of candidates) {
     try {
-      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        chromiumExecutableCache.set(cacheKey, candidate);
-        return candidate;
-      }
+      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) usable.push(candidate);
     } catch {}
+  }
+  // chrome-headless-shell is a cut-down binary: no extensions, a different GPU
+  // stack and an easily fingerprinted surface. Prefer a full Chrome/Chromium
+  // whenever one is installed. A shell-only deployment still browses normally;
+  // the extension path then refuses with a clear error instead of half-working.
+  const isShell = candidate => /headless[_-]?shell|chrome-headless-shell/i.test(String(candidate));
+  const chosen = usable.find(candidate => !isShell(candidate)) || usable[0] || '';
+  if (chosen) {
+    chromiumExecutableCache.set(cacheKey, chosen);
+    return chosen;
   }
   return "";
 }
@@ -84,6 +92,9 @@ class BrowserEngine {
     this.playwright = null;
     this.backend = 'local';
     this.sessions = new Map();
+    // Chromium processes started for a session that asked for extensions.
+    // They are not the pooled browser and must be closed explicitly.
+    this.dedicatedBrowsers = new Set();
     this.startPromise = null;
     this.creatingSessions = 0;
     this.browserMajor = undefined;
@@ -216,6 +227,49 @@ class BrowserEngine {
     }
   }
 
+  // The flags a session's Chromium is started with. Shared by the pooled
+  // browser and the dedicated (extension) browser so both behave the same.
+  launchArgs() {
+    return [
+      '--disable-dev-shm-usage',
+      // A real Chrome build that does not advertise automation is far
+      // less likely to be served a managed challenge at all.
+      '--disable-blink-features=AutomationControlled',
+
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-default-apps',
+      '--disable-sync',
+      '--no-first-run',
+      // Streamed pages are often hidden/occluded from Chromium's point of
+      // view; without these, timers, rAF and video decode get throttled.
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--autoplay-policy=no-user-gesture-required',
+      // Keep memory bounded on small hosts so heavy WebGL games (poxel.io etc.)
+      // don't take the whole lane down with an OOM.
+      '--renderer-process-limit=2',
+      '--disable-features=IsolateOrigins,site-per-process,TranslateUI,BackForwardCache',
+      '--disable-site-isolation-trials',
+      '--js-flags=--max-old-space-size=384',
+      '--disk-cache-size=1',
+      '--media-cache-size=1',
+      // No GPU in the container: use software GL so WebGL pages render.
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
+      ...(this.cfg.leanMode ? [
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-print-preview'
+      ] : [])
+    ];
+  }
+
   async ensureBrowser() {
     if (this.cfg.browserEnabled === false) {
       throw Object.assign(new Error('Chromium is disabled. Set VEYRA_CHROMIUM_ENABLED=true to opt in.'), { code: 'BROWSER_ENGINE_UNAVAILABLE' });
@@ -251,44 +305,7 @@ class BrowserEngine {
         this.browser = await this.playwright.chromium.launch({
           headless: this.cfg.browserHeadless !== false,
           executablePath: executable,
-          args: [
-            '--disable-dev-shm-usage',
-            // A real Chrome build that does not advertise automation is far
-            // less likely to be served a managed challenge at all.
-            '--disable-blink-features=AutomationControlled',
-            
-            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-            '--webrtc-ip-handling-policy=disable_non_proxied_udp',
-            '--disable-background-networking',
-            '--disable-component-update',
-            '--disable-default-apps',
-            '--disable-sync',
-            '--no-first-run',
-            // Streamed pages are often hidden/occluded from Chromium's point of
-            // view; without these, timers, rAF and video decode get throttled.
-            '--disable-background-timer-throttling',
-            '--disable-renderer-backgrounding',
-            '--disable-backgrounding-occluded-windows',
-            '--autoplay-policy=no-user-gesture-required',
-            // Keep memory bounded on small hosts so heavy WebGL games (poxel.io etc.)
-            // don't take the whole lane down with an OOM.
-            '--renderer-process-limit=2',
-            '--disable-features=IsolateOrigins,site-per-process,TranslateUI,BackForwardCache',
-            '--disable-site-isolation-trials',
-            '--js-flags=--max-old-space-size=384',
-            '--disk-cache-size=1',
-            '--media-cache-size=1',
-            // No GPU in the container: use software GL so WebGL pages render.
-            '--use-gl=angle',
-            '--use-angle=swiftshader',
-            '--enable-unsafe-swiftshader',
-            '--ignore-gpu-blocklist',
-            ...(this.cfg.leanMode ? [
-              '--disable-gpu',
-              '--disable-extensions',
-              '--disable-print-preview'
-            ] : [])
-          ]
+          args: this.launchArgs()
         });
         const launchedBrowser = this.browser;
         launchedBrowser.on?.('disconnected', () => {
@@ -466,10 +483,43 @@ class BrowserEngine {
       if (extra.storageState) {
         contextOptions.storageState = extra.storageState;
       }
+      // Chrome extensions only run in a persistent profile, and Playwright's
+      // pooled browser hands out incognito contexts that ignore them. A session
+      // that asked for extensions therefore gets its own Chromium: same flags,
+      // same fingerprint masks, plus --load-extension. The profile lives in a
+      // temp directory and is removed when the session stops.
+      const extensionDirs = Array.isArray(extra.extensionDirs)
+        ? extra.extensionDirs.filter(dir => typeof dir === 'string' && dir).slice(0, 8)
+        : [];
       let context = null;
       let page = null;
+      let dedicated = null;
+      let profileDir = '';
       try {
-        context = await browser.newContext(contextOptions);
+        if (extensionDirs.length) {
+          const executable = resolveChromiumExecutable(this.playwright);
+          if (executable && /headless[_-]?shell|chrome-headless-shell/i.test(executable)) {
+            throw Object.assign(new Error('Chrome extensions need a full Chrome or Chromium build; this deployment only has chrome-headless-shell. Install Chromium with `npx playwright install chromium` or set BROWSER_EXECUTABLE_PATH.'), { code: 'BROWSER_EXTENSION_UNAVAILABLE' });
+          }
+          profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veyra-ext-profile-'));
+          const args = this.launchArgs().filter(arg => arg !== '--disable-extensions');
+          args.push(`--disable-extensions-except=${extensionDirs.join(',')}`);
+          args.push(`--load-extension=${extensionDirs.join(',')}`);
+          const persistentOptions = { ...contextOptions };
+          delete persistentOptions.storageState;
+          context = await this.playwright.chromium.launchPersistentContext(profileDir, {
+            headless: this.cfg.browserHeadless !== false,
+            ...(executable ? { executablePath: executable } : {}),
+            args,
+            ...persistentOptions
+          });
+          dedicated = context.browser();
+          this.dedicatedBrowsers.add(dedicated);
+          page = context.pages()[0] || await context.newPage();
+          this.log('info', 'BROWSER', `Chromium started with ${extensionDirs.length} extension(s) loaded natively.`);
+        } else {
+          context = await browser.newContext(contextOptions);
+        }
         // Playwright leaves navigator.webdriver=true and a bare window.chrome,
         // which challenge pages (Cloudflare, OpenAI login) use to escalate to an
         // interactive check. Mask those tells for a normal browser fingerprint.
@@ -506,9 +556,10 @@ class BrowserEngine {
           }
           return route.continue();
         });
-        page = await context.newPage();
+        if (!page) page = await context.newPage();
       } catch (e) {
         await context?.close().catch(() => {});
+        if (profileDir) try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
         throw e;
       }
       const sid = id('bs');
@@ -518,6 +569,9 @@ class BrowserEngine {
         jobId: String(jobId || ''),
         context,
         page,
+        dedicatedBrowser: dedicated || null,
+        profileDir,
+        extensions: extensionDirs,
         createdAt: Date.now(),
         lastUsed: Date.now(),
         leaseLastSeen: Date.now(),
@@ -834,6 +888,54 @@ class BrowserEngine {
     return cdp;
   }
 
+  /**
+   * DevTools for a Chromium-lane tab.
+   *
+   * The Fast Proxy answers DevTools calls with the in-page runtime in
+   * devtools-bridge.js; a streamed Chromium tab has no such channel, which is
+   * why the panel used to sit empty. The same runtime is installed into the
+   * remote page instead, so Elements, Console, Network, Application, Styles
+   * and the element picker behave identically in both lanes.
+   */
+  async devtools(sid, method, params = {}) {
+    const session = this.get(sid);
+    const page = session.page;
+    if (!page || page.isClosed?.()) throw Object.assign(new Error('This Chromium tab has no live page.'), { code: 'BROWSER_PAGE_CLOSED' });
+    // The Console and Network panels poll this while a remote tab is open.
+    // Chromium already records both streams for the session, so serve them
+    // from there instead of installing another observer in the page.
+    if (method === 'logs.get') {
+      return {
+        console: session.console.map(row => ({ time: row.time, level: row.level, message: row.message, url: row.url || '', line: row.line || 0, column: row.column || 0 })),
+        network: session.network.map(row => ({ type: row.type, method: row.method, url: row.url, status: row.status || 0, resourceType: row.resourceType || '', headers: row.headers || {}, error: row.error || undefined, time: row.time }))
+      };
+    }
+    let installed = false;
+    try { installed = await page.evaluate(() => !!(window.__veyraDevtools && window.__veyraDevtools.call)); } catch {}
+    if (!installed) {
+      const { source } = require('./devtools-bridge');
+      try { await page.addScriptTag({ content: source }); } catch (e) {
+        throw Object.assign(new Error(`DevTools could not attach to this page: ${e.message}`), { code: 'BROWSER_DEVTOOLS_UNAVAILABLE' });
+      }
+      await page.evaluate(() => { if (!window.__veyraDevtools && typeof window.installVeyraDevtools === 'function') window.installVeyraDevtools(); }).catch(() => {});
+    }
+    const outcome = await page.evaluate(async ([m, p]) => {
+      try {
+        const bridge = window.__veyraDevtools;
+        if (!bridge || typeof bridge.call !== 'function') return { ok: false, error: 'The DevTools runtime did not start on this page.' };
+        const value = await bridge.call(m, p);
+        return { ok: true, result: value === undefined ? null : value };
+      } catch (e) {
+        return { ok: false, error: String(e && e.message ? e.message : e) };
+      }
+    }, [String(method || ''), params && typeof params === 'object' ? params : {}]);
+    if (!outcome || outcome.ok !== true) {
+      throw Object.assign(new Error(outcome && outcome.error ? outcome.error : 'DevTools call failed.'), { code: 'BROWSER_DEVTOOLS_ERROR' });
+    }
+    session.lastUsed = Date.now();
+    return outcome.result;
+  }
+
   async input(sid, action, { interactive = false } = {}) {
     const s = this.get(sid), p = s.page;
     if (s.status === 'CLOSED') throw new Error('Browser session is closed.');
@@ -923,6 +1025,11 @@ class BrowserEngine {
     if (Object.hasOwn(this.metrics, metricKey)) this.metrics[metricKey] += 1;
     clearTimeout(s.browserPoll);
     await s.context.close().catch(() => {});
+    if (s.dedicatedBrowser) {
+      try { await s.dedicatedBrowser.close(); } catch {}
+      this.dedicatedBrowsers.delete(s.dedicatedBrowser);
+    }
+    if (s.profileDir) { try { fs.rmSync(s.profileDir, { recursive: true, force: true }); } catch {} }
     this.sessions.delete(String(sid));
     if (!this.sessions.size) this.lastSessionClosedAt = Date.now();
     // Never tear the browser down while a session is being created against it;
