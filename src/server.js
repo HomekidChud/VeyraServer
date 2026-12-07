@@ -3537,6 +3537,13 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   try{if(location.hash){const u=new URL(virtualUrl);u.hash=location.hash;virtualUrl=u.href}}catch{}
   window.__VEYRA_PAGE_URL__=virtualUrl;
   window.__VEYRA_PROXY__=true;
+  // The site origin this frame stands for. Every proxied frame shares Veyra's
+  // origin, so a message posted between them arrives carrying Veyra's origin;
+  // a consent manager, payment SDK or ad frame that checks event.origin
+  // against the site it belongs to drops the handshake and leaves its buttons
+  // doing nothing while its overlay swallows every click. Publishing the
+  // virtual origin here lets the receiver name the sender correctly.
+  window.__VEYRA_ORIGIN__=(function(){try{return new URL(virtualUrl).origin}catch{return location.origin}})();
   function unwrap(v){
     let raw=String(v||'');
     for(let i=0;i<3;i++){
@@ -3877,6 +3884,26 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     window.WebSocket=ProxiedWebSocket;}}catch{}
   // Same-origin proxied frames still address each other with the site's real
   // origins: MSN posts to its login widget with targetOrigin
+  // Every proxied frame shares one origin, so a message from a child frame is
+  // stamped with Veyra's origin and a site that validates event.origin
+  // (consent managers do, and then refuse to bind their own buttons) rejects
+  // its own frames. Report the sender's published site origin instead. Only a
+  // same-origin sender can be read, which is exactly the proxied-to-proxied
+  // case; the Veyra app itself keeps its real origin.
+  try{(function(){
+    if(!window.MessageEvent||!window.MessageEvent.prototype)return;
+    var proto=window.MessageEvent.prototype;
+    var d=Object.getOwnPropertyDescriptor(proto,'origin');
+    if(!d||typeof d.get!=='function'||!d.configurable)return;
+    var nativeGet=d.get;
+    Object.defineProperty(proto,'origin',{configurable:true,get:function(){
+      try{
+        var s=this.source;
+        if(s&&s!==window){var o=s.__VEYRA_ORIGIN__;if(typeof o==='string'&&o)return o}
+      }catch(e){}
+      return nativeGet.call(this);
+    }});
+  })()}catch{}
   // https://login.live.com, and the MSN Games SDK posts to its configured
   // parentOrigin (https://www.msn.com). Every proxied frame shares the proxy
   // origin, so the browser drops those messages with a console error and the
