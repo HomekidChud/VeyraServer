@@ -355,7 +355,11 @@ Coverage for VPN failover, kill switch, split tunnelling and capacity/queue beha
 These are the `/api/auth/*` endpoints: signup, login, me, logout-all and sync.
 
 - Passwords are hashed with scrypt, and tokens are HMAC-signed.
-- User data lives in `$VEYRA_DATA_DIR/users.json`.
+- User data lives in `$VEYRA_DATA_DIR/users.json`. Permanent relay identities live in
+  `$VEYRA_DATA_DIR/relay-identities.json` and are mirrored to MongoDB when it is configured,
+  so a relay that is already running keeps answering after a release. `/health` reports
+  `persistence.relayStore` as `mongodb`, `data-dir`, or `app-directory`; only the last one is
+  discarded by a redeploy.
 
 ### Session time limit
 
@@ -436,11 +440,14 @@ The browser admin panel manages a single server's access policy. The policy endp
 | --- | --- | --- |
 | `SESSION_TIME_LIMIT_MS` | `0` | Optional fixed session lifetime before auto-delete; `0` disables the fixed limit |
 | `VEYRA_AUTH_SECRET` | random per boot | Token signing key. **Set this**, or everyone is signed out on restart |
-| `VEYRA_DATA_DIR` | `./data` | Where `users.json` is stored. Point it at a Render persistent disk |
+| `VEYRA_DATA_DIR` | `./data` | Where `users.json` and `relay-identities.json` are stored. Point it at a Render persistent disk |
 | `VEYRA_ALLOW_SIGNUP` | `true` | Set `false` to close registration |
 | `VEYRA_ADMIN_EMAILS` | (none) | Comma-separated admin emails for `/dev` and `#console` |
 
-Render's filesystem is ephemeral. Without a persistent disk mounted at `VEYRA_DATA_DIR`, accounts are lost on each deploy.
+Render's filesystem is ephemeral. Without a persistent disk mounted at `VEYRA_DATA_DIR`, accounts are
+lost on each deploy, and a running permanent relay loses the identity behind its code and stops.
+Set `VEYRA_DATA_DIR` or `MONGODB_URI`; the server logs a warning at boot when relay identities would
+otherwise be written to the replaceable application directory.
 
 ## YouTube playback eligibility
 

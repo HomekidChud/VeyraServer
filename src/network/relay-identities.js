@@ -310,9 +310,18 @@ class RelayIdentities {
 
   report() {
     const rows = [...this.byCode.values()].filter(row => !row.revokedAt);
+    // Where an identity is kept decides whether it survives a release. A MongoDB
+    // mirror is the strongest option; otherwise the file is durable only when it
+    // sits on the configured data directory. The default path is inside the
+    // application directory, which a container deploy replaces, so name it
+    // plainly instead of calling a file "durable" because it exists.
+    const backing = this.persistence?.enabled
+      ? "mongodb"
+      : (process.env.VEYRA_DATA_DIR ? "data-dir" : "app-directory");
     return {
       stored: this.file,
       mongo: !!this.persistence?.enabled,
+      backing,
       identities: rows.length,
       accounts: rows.filter(row => !!row.userId).length,
       since: rows.reduce((min, row) => (min && min < row.createdAt ? min : row.createdAt), 0) || null

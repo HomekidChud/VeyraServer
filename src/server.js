@@ -6492,7 +6492,7 @@ const deployRevision = /^[a-f0-9]{40}$/i.test(process.env.RENDER_GIT_COMMIT || "
 app.get(['/health', '/api/health'], (req, res) => res.set("Cache-Control", "no-store")
   .json({ ok: true, api: "veyra", service: "VeyraServer", version: VEYRA_VERSION,
     uptime: Math.round(process.uptime()), plan: VEYRA_CONFIG.plan.label, time: new Date().toISOString(),
-    persistence: { mode: mongoStore.connected ? "mongodb" : "local", mongoConfigured: mongoStore.enabled, mongoConnected: mongoStore.connected },
+    persistence: { mode: mongoStore.connected ? "mongodb" : "local", mongoConfigured: mongoStore.enabled, mongoConnected: mongoStore.connected, relayStore: relayIdentities.report().backing },
     ...(deployRevision ? { revision: deployRevision } : {}) }));
 
 let vpnProfileHydration, vpnProfileRefreshAt = 0;
@@ -11069,6 +11069,18 @@ function startVeyraServer() {
       serverLog("info", "SYSTEM", `Veyra server listening on ${PORT}`);
       serverLog("info", "CONFIG", `Plan ${VEYRA_CONFIG.plan.label} (${CFG.plan}, ${VEYRA_CONFIG.plan.ramMb}MB / ${VEYRA_CONFIG.plan.cpu} CPU, via ${VEYRA_CONFIG.planSource}) — ${CFG.maxActiveJobs} crawlers × ${CFG.maxActiveFetches} fetches, ${CFG.parseWorkers} parse workers, ${CFG.maxProxySessions} sessions, ${CFG.maxBrowserSessions} browser sessions.`);
       serverLog("info", "MONGO", mongoStore.status().configured ? `MongoDB configured (${CFG.mongoDb}); persistence/cache is fail-open.` : "MongoDB not configured; using local/ephemeral persistence where applicable.");
+      // Say plainly where relay identities live. On a container deploy the
+      // application directory is replaced, so an identity kept there is gone on
+      // the next release and a permanent relay using its code stops. That is a
+      // hosting configuration problem, and it should be visible in the log
+      // rather than discovered when a relay dies.
+      const relayStore = relayIdentities.report();
+      if (relayStore.backing === "app-directory") {
+        serverLog("warn", "RELAY", "Relay identities are stored inside the application directory; a redeploy discards them. Set VEYRA_DATA_DIR to a persistent disk, or MONGODB_URI, so a permanent relay survives a release.");
+      } else {
+        const where = relayStore.backing === "mongodb" ? "MongoDB" : "the configured data directory";
+        serverLog("info", "RELAY", `Relay identities persist via ${where} (${relayStore.identities} live, ${relayStore.accounts} account).`);
+      }
       for (const e of VEYRA_CONFIG.errors) serverLog("error", "CONFIG", e);
       for (const w of VEYRA_CONFIG.warnings) serverLog("warn", "CONFIG", w);
       pumpIndexSeeds().catch(e => serverLog("warn", "SEARCH", `Seed startup failed: ${e.message}`));

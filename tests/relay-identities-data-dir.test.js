@@ -53,12 +53,35 @@ const { RelayIdentities } = require("../src/network/relay-identities");
     const again = second.forUser("acct-durable", { role: "user" });
     assert.equal(again.code, issued.code, "the account gets the same relay code back, not a new one");
     assert.equal(again.secret, issued.secret, "and the same secret, so the running command keeps working");
+    assert.equal(first.report().backing, "data-dir", "the report names the data directory as the backing store");
+
+    // ---- a configured mirror is the strongest backing ---------------------
+    const mirrored = new RelayIdentities({ file: path.join(root, "mirror.json"), log });
+    await mirrored.attachPersistence({
+      enabled: true,
+      loadRelayIdentities: async () => null,
+      saveRelayIdentities: async () => true
+    });
+    assert.equal(mirrored.report().backing, "mongodb", "an attached mirror is reported as MongoDB backing");
 
     // ---- an explicit store path still wins --------------------------------
     const custom = path.join(root, "custom", "relay.json");
     process.env.VEYRA_RELAY_STORE = custom;
     const overridden = new RelayIdentities({ log });
     assert.equal(overridden.file, custom, "VEYRA_RELAY_STORE overrides the default location");
+
+    // ---- no durable configuration is named honestly -----------------------
+    // Nothing can survive a full wipe without a disk or a database; the point
+    // is that the server says so instead of implying the file is durable.
+    delete process.env.VEYRA_RELAY_STORE;
+    delete process.env.VEYRA_DATA_DIR;
+    const ephemeral = new RelayIdentities({ log });
+    assert.equal(
+      ephemeral.report().backing,
+      "app-directory",
+      "an unconfigured store is reported as the replaceable application directory"
+    );
+    process.env.VEYRA_DATA_DIR = dataDir;
   } finally {
     if (previousDataDir === undefined) delete process.env.VEYRA_DATA_DIR;
     else process.env.VEYRA_DATA_DIR = previousDataDir;
