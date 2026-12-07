@@ -694,7 +694,10 @@ app.get('/api/relay/poll', async (req, res) => {
   const code = verdict.code;
   noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
-  const job = await deviceEgress.poll(code, req.query.wait);
+  // The relay tells us what its program can do on every poll: `render` means it
+  // can load a page in the visitor's own browser, which is how a relay-only
+  // session shows a site that needs one instead of falling back to Veyra.
+  const job = await deviceEgress.poll(code, req.query.wait, req.query.caps);
   if (!job) return res.status(204).end();
   res.json({ job });
 });
@@ -2266,12 +2269,18 @@ async function fetchBuffer(url, opts = {}) {
             const h2Fallback = h2Error?.code === H2_UNSUPPORTED || h2Error?.phase === "connect"
               || (h2Error?.code === "H2_STALL" && (method === "GET" || method === "HEAD"));
             if (!h2Fallback) throw h2Error;
-            response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
+            response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}), ...(opts.render ? { render: true, settleMs: opts.settleMs } : {}) });
           }
         } else if (directMode && isGoogleAccountsUrl(current)) {
           response = await requestGoogleAccounts(current, { method, headers: reqHeaders, body: requestBody, agent: GOOGLE_ACCOUNTS_HTTPS_AGENT, signal: controller.signal });
         } else {
-          response = await upstreamFetch(current, { method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody, ...(dispatcher ? { dispatcher } : {}) });
+          response = await upstreamFetch(current, {
+            method, headers: reqHeaders, redirect: "manual", signal: controller.signal, body: requestBody,
+            ...(dispatcher ? { dispatcher } : {}),
+            // Only the relay understands these: it loads the page in the
+            // visitor's own browser instead of fetching bytes.
+            ...(opts.render ? { render: true, settleMs: opts.settleMs } : {})
+          });
         }
         if (sessionId) await storeSetCookies(sessionId, current, response);
         clearTimeout(timer);
@@ -2838,12 +2847,21 @@ async function fetchCached(url, opts = {}) {
     // waits to be refused once before switching.
     const deviceFirst = only || (relayReady && !!sid &&
       ((relayFirst && (method === "GET" || method === "POST")) || deviceEgress.hostMarked(sid, hostNow)));
+    // Rendering in the visitor's own browser is only for a plain document on a
+    // relay that says it can do it, and only when the relay is the session's
+    // exit. Everything else stays a plain relayed fetch.
+    const renderInBrowser = only && !!relayCode && opts.render === true
+      && deviceEgress.renderCapable(relayCode) ? relayCode : "";
     // One attempt, with the relay's own budget: a challenge solved in the
     // visitor's browser outlives the plain HTTP timeout, and retrying a page
     // that is mid-challenge only queues the same work twice.
     const deviceOpts = {
       upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true,
-      timeout: CFG.relayTimeoutMs, retries: 0
+      // A document this session asked to have rendered in the visitor's own
+      // browser: the relay runs its Chrome and hands back the finished page.
+      render: renderInBrowser || undefined,
+      to: renderInBrowser ? Math.max(CFG.relayTimeoutMs, 95000) : undefined,
+      timeout: renderInBrowser ? Math.max(CFG.relayTimeoutMs, 95000) : CFG.relayTimeoutMs, retries: 0
     };
     let result;
     try {
@@ -9320,6 +9338,14 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     || /\.m3u8(?:$|[?#])/i.test(canonical) || /googlevideo\.com/i.test(canonical) || /videoplayback/i.test(canonical)
   );
   if (!safeMethod(method)) return respondError(res, 405, "Unsupported proxy method.", "PROXY_METHOD_NOT_ALLOWED");
+  // A site that needs a real browser, opened in relay-only mode, is rendered by
+  // the relay's own Chrome: the page request asks for it with render=1 and the
+  // host is remembered for the session, so the escaped-path redirect and every
+  // link inside the site keep rendering there instead of dropping to a fetch
+  // that a challenge wall or a WebGL scene will never survive.
+  const renderView = mode === "view" && method === "GET" && !download && !mediaRequest
+    && (String(query.render || "") === "1" || deviceEgress.renderHostMarked(sid, hostOf(canonical)));
+  if (renderView && sid && String(query.render || "") === "1") deviceEgress.markRenderHost(sid, hostOf(canonical));
   // A state-changing request (login, form submit, like, delete) invalidates
   // every cached rendered page for this session.
   // Only mutations that can change what a page renders invalidate the cache.
@@ -9513,7 +9539,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : (chatGPTView ? Math.min(CFG.bodyTimeoutMs, 8000) : CFG.bodyTimeoutMs);
     let result = await browserScheduler.request(null, () => {
       if (record.abort.signal.aborted || sessionManager.checkLimit(sid)) throw Object.assign(new Error("Session deleted."), { code: "SESSION_EXPIRED" });
-      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download });
+      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc || renderView, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download, ...(renderView ? { render: true, settleMs: 2000 } : {}) });
     }, { priority: browserPriority + (mediaRequest ? 30 : 0), host: hostOf(canonical), signal: record.abort.signal });
   // Some HLS CDNs reject synthetic page headers with a non-standard 471 and
   // an empty body. Retry only an un-ranged playlist once without referrer and

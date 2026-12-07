@@ -185,6 +185,51 @@ class DeviceEgress {
     // browsing history is not another person's business.
     this.recent = [];
     this.counters = new Map(); // code -> { tunnel, poll, blocked, bytes, byHost }
+    // What this relay program can do beyond plain fetching. A relay reports it
+    // on every poll and tunnel handshake; a program that predates a capability
+    // simply never claims it, and the server refuses to ask for it.
+    this.caps = new Map(); // code -> Set<string>
+    // Hosts this session asked to have rendered in the visitor's own browser.
+    // Remembered per session so the render survives the escaped-path redirect
+    // and every in-page navigation, not just the first document.
+    this.renderHosts = new Map(); // `${sessionId}|${host}` -> timestamp
+  }
+
+  /** Record the capabilities a relay program announced. */
+  setCaps(code, raw) {
+    const key = normalizeRelayCode(code);
+    if (!key) return;
+    const list = Array.isArray(raw) ? raw : String(raw || "").split(",");
+    const caps = new Set(list.map(value => String(value || "").trim().toLowerCase()).filter(Boolean));
+    if (caps.size) this.caps.set(key, caps);
+  }
+
+  /** Does this relay render pages in the visitor's own browser? */
+  renderCapable(code) {
+    const key = normalizeRelayCode(code);
+    if (!key) return false;
+    if (!this.connected(key)) return false;
+    return !!this.caps.get(key)?.has("render");
+  }
+
+  capabilities(code) {
+    const key = normalizeRelayCode(code);
+    return key ? [...(this.caps.get(key) || [])] : [];
+  }
+
+  /** Ask for this session's host to be rendered by the relay's own browser. */
+  markRenderHost(sessionId, host) {
+    if (!sessionId || !host) return;
+    this.renderHosts.set(`${sessionId}|${host}`, this.now());
+  }
+
+  renderHostMarked(sessionId, host) {
+    if (!sessionId || !host) return false;
+    const key = `${sessionId}|${host}`;
+    const stamp = this.renderHosts.get(key);
+    if (!stamp) return false;
+    if (this.now() - stamp > 30 * 60_000) { this.renderHosts.delete(key); return false; }
+    return true;
   }
 
   countersFor(code) {
@@ -285,6 +330,7 @@ class DeviceEgress {
       waiting: state ? state.waiters.size : 0,
       cachedResponses: this.cache.size,
       tunnel: !!state?.tunnel,
+      caps: state ? this.capabilities(key) : [],
       metrics: { ...this.metrics }
     };
   }
@@ -362,6 +408,7 @@ class DeviceEgress {
   /** Forget bindings whose session no longer exists. */
   pruneSessions(isLive = () => true) {
     for (const [sid, entry] of this.sessions) if (!entry || !isLive(sid)) this.sessions.delete(sid);
+    for (const key of this.renderHosts.keys()) if (!isLive(key.slice(0, key.indexOf("|")))) this.renderHosts.delete(key);
   }
 
   /** Bind a session to a relay code (first request that carries the code wins). */
@@ -409,11 +456,12 @@ class DeviceEgress {
   }
 
   /** Long poll: hand the relay one job, or wait for one to appear. */
-  poll(code, waitMs = 25_000) {
+  poll(code, waitMs = 25_000, caps = "") {
     const key = normalizeRelayCode(code);
     if (!key) return Promise.resolve(null);
     const state = this.agent(key);
     state.lastSeen = this.now();
+    if (caps) this.setCaps(key, caps);
     const next = state.queue.shift();
     if (next) return Promise.resolve(next.job);
     const wait = Math.max(1000, Math.min(Number(waitMs) || 25_000, 28_000));
@@ -751,7 +799,7 @@ class DeviceEgress {
     // Only a plain GET is reusable: it is the shape a page repeats, and it has
     // no request body that a share would silently drop. When the relay code is
     // shared between sessions nothing is reused at all.
-    const cacheable = !this.codeShared(key);
+    const cacheable = !this.codeShared(key) && !init.render;
     const cacheKey = cacheable && method === "GET" && !body ? cacheKeyFor(key, method, target, headers) : "";
 
     if (cacheKey) {
@@ -765,7 +813,18 @@ class DeviceEgress {
       throw Object.assign(new Error("The Veyra Relay queue is full."), { code: "DEVICE_RELAY_BUSY" });
     }
 
+    // A page that needs a real browser is rendered by the relay's own Chrome,
+    // not by Veyra's hosted lane: the whole point of relay-only is that nothing
+    // leaves from Veyra's address. A program that does not advertise `render`
+    // is asked for a plain fetch instead, so an older relay still works.
+    const render = !!init.render && this.renderCapable(key);
     const job = { id: crypto.randomUUID(), url: target, method, headers, body, maxBytes: MAX_BODY_BYTES };
+    if (render) {
+      job.kind = "render";
+      job.render = true;
+      job.settleMs = Math.max(0, Math.min(Number(init.settleMs) || 1500, 8000));
+      job.timeoutMs = Math.max(this.timeoutMs, 90_000);
+    }
     this.metrics.jobs += 1;
     const work = this.dispatch(state, job, init.signal).then(record => {
       if (cacheKey) this.cacheStore(cacheKey, record, target);
@@ -787,7 +846,7 @@ class DeviceEgress {
         state.pending.delete(job.id);
         this.metrics.timeouts += 1;
         reject(Object.assign(new Error("The Veyra Relay did not answer in time."), { code: "DEVICE_RELAY_TIMEOUT" }));
-      }, this.timeoutMs);
+      }, Number(job.timeoutMs) || this.timeoutMs);
       state.pending.set(job.id, { resolve, reject, timer });
       if (signal) {
         signal.addEventListener("abort", () => {

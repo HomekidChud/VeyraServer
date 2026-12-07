@@ -63,6 +63,13 @@ class RelayTunnel {
       return;
     }
     const code = verdict.code;
+    // What this relay program can do (today: `render`, meaning it can load a
+    // page in the visitor's own browser). Sent on the connect URL so the
+    // server never asks a program for work it does not understand.
+    try {
+      const caps = new URLSearchParams(String(req.url || "").split("?")[1] || "").get("caps");
+      if (caps) this.deviceEgress.setCaps(code, caps);
+    } catch {}
     // The device-egress layer talks to the socket directly: it only needs
     // readyState, send and close, which a ws object already has.
     const state = this.deviceEgress.attachTunnel(code, ws);

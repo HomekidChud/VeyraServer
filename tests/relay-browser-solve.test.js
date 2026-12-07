@@ -57,9 +57,16 @@ const browser = (() => {
     return;
   }
 
+  // A page that only exists after its scripts run, which is what "needs a real
+  // browser" means: no fetch of the bytes can produce this markup.
+  const SCRIPTED = `<!doctype html><html><head><title>Game</title></head><body>
+<div id="app">loading</div>
+<script>setTimeout(function () {
+  document.getElementById("app").innerHTML = "<canvas id='scene'></canvas><p>the game is running</p>";
+}, 700);</script></body></html>`;
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(CHALLENGE);
+    res.end(String(req.url || "").startsWith("/scripted") ? SCRIPTED : CHALLENGE);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
@@ -70,6 +77,15 @@ const browser = (() => {
     assert.match(solved.html, /the real page after the check/, "the finished page, not the challenge");
     assert.equal(/Just a moment/.test(solved.html), false, "the challenge is gone from what Veyra receives");
     assert.ok(solved.cookies.some(cookie => cookie.name === "cf_clearance"), "the cookies that cleared it come back too");
+    // Rendering: a site that needs a browser, in relay-only mode, is built by
+    // this computer's browser and handed back as a finished document — never
+    // fetched as bytes and never rendered on Veyra's engine.
+    const rendered = await relay.runJob({ id: "job-render", kind: "render", url: new URL("scripted", url).href, settleMs: 900 });
+    assert.equal(rendered.status, 200, "a render job answers with a page");
+    const renderedHtml = Buffer.from(rendered.bodyB64, "base64").toString("utf8");
+    assert.match(renderedHtml, /the game is running/, "the rendered document contains what the page's scripts built");
+    assert.match(renderedHtml, /canvas id="scene"/, "the DOM the browser created is what Veyra receives");
+    assert.match(relay.relayCaps(), /render/, "the relay advertises the capability so the server can ask for it");
     process.stdout.write("relay-browser-solve: the laptop's browser clears the check and its page is what Veyra gets\n");
   } finally {
     // The browser keeps its own connections open, so closing the fixture server

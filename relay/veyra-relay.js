@@ -365,6 +365,7 @@ async function runJob(job) {
   if (job && job.kind === "ws-open") return openSiteSocket(job);
   if (job && job.kind === "ws-send") return sendSiteFrame(job);
   if (job && job.kind === "ws-close") return closeSiteSocket(job);
+  if (job && job.kind === "render") return renderPage(job);
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const controller = new AbortController();
@@ -791,9 +792,53 @@ function safeHostname(url) {
   try { return new URL(url).hostname; } catch { return ""; }
 }
 
+// What this program can do beyond plain fetching. `render` means the relay can
+// load a page in this computer's browser and hand back the finished document,
+// which is how a relay-only session shows a site that needs a real browser
+// without Veyra's hosted lane ever being involved.
+function relayCaps() {
+  return BROWSER_MODE && !browserDisabled ? "render" : "";
+}
+
+// Render a page in the visitor's own browser. A site that needs a browser — a
+// WebGL scene, a module graph, a service worker — cannot be rebuilt from
+// fetched bytes, and Veyra's hosted browser would answer from Veyra's address.
+// The relay loads the page here instead, waits for it to finish, and returns
+// what the browser built, so the visitor sees their own connection's result.
+async function renderPage(job) {
+  const target = allowedTarget(job.url);
+  if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const started = Date.now();
+  const settleMs = Math.max(0, Math.min(Number(job.settleMs) || 1500, 8000));
+  const timeoutMs = Math.max(BROWSER_TIMEOUT_MS, (Number(job.timeoutMs) || 0) - 15000);
+  const loaded = await loadInBrowser(job.url, { settleMs, timeoutMs });
+  if (!loaded) {
+    say(`!   ${target.hostname} could not be rendered in this computer's browser`);
+    return { id: job.id, error: "This computer's browser could not render that page.", errorCode: "DEVICE_RELAY_RENDER_FAILED" };
+  }
+  rememberCookies(target.hostname, loaded.cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
+  respond(job.url, 200, loaded.html.length, Date.now() - started);
+  say(`✓   rendered ${target.hostname} in this computer's browser`);
+  return {
+    id: job.id,
+    status: 200,
+    statusText: "OK",
+    headers: { "content-type": "text/html; charset=utf-8" },
+    bodyB64: Buffer.from(loaded.html).toString("base64")
+  };
+}
+
 // Open the page in the visitor's browser, wait for the challenge to clear, and
 // return the finished document with the cookies that cleared it.
 async function solveInBrowser(url) {
+  const loaded = await loadInBrowser(url);
+  if (loaded) say(`✓   solved a browser check at ${new URL(url).hostname} — ${(loaded.html.length / 1024).toFixed(1)} kB, ${loaded.cookies.length} cookie(s)`);
+  return loaded;
+}
+
+// Load a page in this computer's browser, wait for it to settle (a challenge
+// page clears, a scripted page paints), and return the document plus cookies.
+async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS } = {}) {
   const browser = await ensureBrowser();
   if (!browser) return null;
   let targetId = "";
@@ -805,7 +850,7 @@ async function solveInBrowser(url) {
     await browser.devtools.send("Page.enable", {}, session);
     await browser.devtools.send("Network.enable", {}, session);
     await browser.devtools.send("Page.navigate", { url }, session);
-    const deadline = Date.now() + BROWSER_TIMEOUT_MS;
+    const deadline = Date.now() + Math.max(5000, timeoutMs);
     let cleared = false;
     while (Date.now() < deadline) {
       await sleep(600);
@@ -822,6 +867,9 @@ async function solveInBrowser(url) {
       say(`!   ${new URL(url).hostname} still shows "${String(last?.result?.value || "a challenge").slice(0, 60)}" in this browser`);
       return null;
     }
+    // A scripted page is "complete" before its first frame is drawn or its data
+    // has arrived; the wait is what turns a skeleton into a usable document.
+    if (settleMs > 0) await sleep(settleMs);
     const dom = await browser.devtools.send("Runtime.evaluate", {
       expression: "'<!doctype html>\\n' + document.documentElement.outerHTML",
       returnByValue: true
@@ -834,10 +882,9 @@ async function solveInBrowser(url) {
       const domain = String(cookie.domain || "").replace(/^\./, "");
       return domain === host || host.endsWith(`.${domain}`);
     });
-    say(`✓   solved a browser check at ${new URL(url).hostname} — ${(html.length / 1024).toFixed(1)} kB, ${cookies.length} cookie(s)`);
     return { html, cookies };
   } catch (error) {
-    say(`!   browser check at ${new URL(url).hostname} failed: ${error && error.message || error}`);
+    say(`!   this computer's browser failed at ${new URL(url).hostname}: ${error && error.message || error}`);
     return null;
   } finally {
     if (targetId) browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {});
@@ -870,7 +917,12 @@ async function refusal(response) {
 }
 
 async function pollOnce() {
-  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000`;
+  // `caps` tells the server what this program can do, so it never sends work an
+  // older relay would not understand — and so a relay-only session can have a
+  // page that needs a real browser rendered here instead of on Veyra's hosted
+  // lane. Without this line the server has to assume plain fetching only.
+  const caps = relayCaps();
+  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000${caps ? `&caps=${encodeURIComponent(caps)}` : ""}`;
   const response = await fetch(url, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } });
   if (response.status === 204) return null;
   if ([401, 402, 410].includes(response.status)) throw await refusal(response);
@@ -954,7 +1006,8 @@ function refusalMessage(error) {
 
 async function runTunnel() {
   const base = server.replace(/\/+$/, "").replace(/^http/, "ws");
-  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}`;
+  const caps = relayCaps();
+  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}`;
   let connected = false;
   let failures = 0;
   while (failures < 3) {
@@ -1020,7 +1073,7 @@ async function main() {
   if (BROWSER_MODE) {
     const found = findBrowser();
     say(found ? `challenge solver — ${found}` : "challenge solver none found — challenge pages will be shown unsolved");
-    if (found) say(`       ${BROWSER_VISIBLE ? "a window" : "headless"}, opened only when a site challenges this relay`);
+    if (found) say(`       ${BROWSER_VISIBLE ? "a window" : "headless"}, opened when a site challenges this relay or needs a real browser`);
   } else {
     say("browser off — challenge pages will be shown unsolved (--browser to solve them here)");
   }
@@ -1057,7 +1110,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket };
+module.exports = { solveInBrowser, renderPage, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
