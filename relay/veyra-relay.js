@@ -953,14 +953,35 @@ async function answer(job, result) {
   if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
 }
 
+// A relay is not the property of one browsing session. A signed-in account's
+// identity is durable, and the program keeps polling after the session that
+// issued its code ends; a new session picks the same relay up. A 410 used to
+// stop the whole program, so an ordinary session end looked like the relay had
+// been disconnected and had to be started again by hand.
+function sessionGone(error) {
+  return error instanceof RelayRefused && (error.status === 410 || error.reason === "RELAY_SESSION_GONE");
+}
+
+let waitingForSession = false;
+function noteWaitingForSession() {
+  if (waitingForSession) return;
+  waitingForSession = true;
+  say("no live session behind this code yet — staying connected, the relay reattaches on its own when a session starts");
+}
+
 async function poller(index) {
   while (true) {
     try {
       const job = await pollOnce();
+      if (waitingForSession) {
+        waitingForSession = false;
+        say("a session picked this relay up again");
+      }
       if (!job) continue;
       const result = await runJob(job);
       if (!result || !result.__silent) await answer(job, result);
     } catch (error) {
+      if (sessionGone(error)) { noteWaitingForSession(); await new Promise(resolve => setTimeout(resolve, 8000)); continue; }
       if (error instanceof RelayRefused && !refusalPrinted) {
         refusalPrinted = true;
         process.stderr.write(`${refusalMessage(error)}\n`);
@@ -1086,7 +1107,10 @@ async function main() {
   say("       the link carries this session's relay credential — send it only to a machine you control");
   const healthResponse = await fetch(`${server}/api/relay/status?code=${encodeURIComponent(code)}`, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } }).catch(() => null);
   if (healthResponse && [401, 402, 410].includes(healthResponse.status)) {
-    throw await refusal(healthResponse);
+    const refused = await refusal(healthResponse);
+    // No session yet is not a refusal to fix by hand: wait for one.
+    if (!sessionGone(refused)) throw refused;
+    noteWaitingForSession();
   }
   const health = healthResponse && healthResponse.ok ? await healthResponse.json().catch(() => null) : null;
   if (!health) {
@@ -1114,7 +1138,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket };
+module.exports = { solveInBrowser, renderPage, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
