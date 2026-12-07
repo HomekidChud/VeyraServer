@@ -7,7 +7,7 @@ const { app, CFG } = require("../src/server");
 
 (async () => {
   assert.equal(CFG.browserEnabled, true, "the Chromium opt-in should be read from the environment");
-  assert.equal(CFG.sessionTimeLimitMs, 0, "the legacy five-minute Render default must migrate to no fixed expiry");
+  assert.equal(CFG.sessionTimeLimitMs, 300000, "guest sessions default to five minutes");
   const server = app.listen(0, "127.0.0.1");
   try {
     await new Promise((resolve, reject) => {
