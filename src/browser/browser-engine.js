@@ -314,8 +314,14 @@ class BrowserEngine {
           this.browser = null;
           this.playwright = null;
           this.browserMajor = undefined;
-          this.sessions.clear();
+          let cleared = 0;
           for (const session of lost) {
+            // A session that asked for extensions runs in its own Chromium, so
+            // the pooled browser dying says nothing about it. Dropping it here
+            // would orphan that process and its profile.
+            if (session.dedicatedBrowser) continue;
+            this.sessions.delete(session.id);
+            cleared += 1;
             session.status = 'ERROR';
             session.error = 'Chromium disconnected unexpectedly.';
             session.screenshot = null;
@@ -326,7 +332,7 @@ class BrowserEngine {
             
             if (this.onCrash) try { this.onCrash(session, 'browser_disconnect'); } catch {}
           }
-          if (lost.length) this.log('warn', 'BROWSER', `Chromium disconnected unexpectedly; cleared ${lost.length} browser session(s).`);
+          if (cleared) this.log('warn', 'BROWSER', `Chromium disconnected unexpectedly; cleared ${cleared} browser session(s).`);
         });
         const elapsed = Date.now() - startAt;
         this.metrics.browserStarts += 1;
@@ -488,38 +494,53 @@ class BrowserEngine {
       // that asked for extensions therefore gets its own Chromium: same flags,
       // same fingerprint masks, plus --load-extension. The profile lives in a
       // temp directory and is removed when the session stops.
-      const extensionDirs = Array.isArray(extra.extensionDirs)
+      let extensionDirs = Array.isArray(extra.extensionDirs)
         ? extra.extensionDirs.filter(dir => typeof dir === 'string' && dir).slice(0, 8)
         : [];
       let context = null;
       let page = null;
       let dedicated = null;
       let profileDir = '';
+      // Extensions are a bonus, never a reason to lose the tab. A deployment
+      // that only has chrome-headless-shell, or a remote browser backend with
+      // no local binary, falls back to a normal context and reports why.
+      let extensionFailure = '';
       try {
         if (extensionDirs.length) {
-          const executable = resolveChromiumExecutable(this.playwright);
-          if (executable && /headless[_-]?shell|chrome-headless-shell/i.test(executable)) {
-            throw Object.assign(new Error('Chrome extensions need a full Chrome or Chromium build; this deployment only has chrome-headless-shell. Install Chromium with `npx playwright install chromium` or set BROWSER_EXECUTABLE_PATH.'), { code: 'BROWSER_EXTENSION_UNAVAILABLE' });
+          try {
+            const executable = resolveChromiumExecutable(this.playwright);
+            if (executable && /headless[_-]?shell|chrome-headless-shell/i.test(executable)) {
+              throw Object.assign(new Error('Chrome extensions need a full Chrome or Chromium build; this deployment only has chrome-headless-shell. Install Chromium with `npx playwright install chromium` or set BROWSER_EXECUTABLE_PATH.'), { code: 'BROWSER_EXTENSION_UNAVAILABLE' });
+            }
+            profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veyra-ext-profile-'));
+            const args = this.launchArgs().filter(arg => arg !== '--disable-extensions');
+            args.push(`--disable-extensions-except=${extensionDirs.join(',')}`);
+            args.push(`--load-extension=${extensionDirs.join(',')}`);
+            const persistentOptions = { ...contextOptions };
+            delete persistentOptions.storageState;
+            context = await this.playwright.chromium.launchPersistentContext(profileDir, {
+              headless: this.cfg.browserHeadless !== false,
+              ...(executable ? { executablePath: executable } : {}),
+              args,
+              ...persistentOptions
+            });
+            dedicated = context.browser();
+            this.dedicatedBrowsers.add(dedicated);
+            page = context.pages()[0] || await context.newPage();
+            this.log('info', 'BROWSER', `Chromium started with ${extensionDirs.length} extension(s) loaded natively.`);
+          } catch (extensionError) {
+            if (context) await context.close().catch(() => {});
+            context = null;
+            dedicated = null;
+            page = null;
+            if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {} }
+            profileDir = '';
+            extensionFailure = extensionError.message || 'Chrome extensions could not be loaded.';
+            extensionDirs = [];
+            this.log('warn', 'BROWSER', `Running without Chrome extensions: ${extensionFailure}`);
           }
-          profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veyra-ext-profile-'));
-          const args = this.launchArgs().filter(arg => arg !== '--disable-extensions');
-          args.push(`--disable-extensions-except=${extensionDirs.join(',')}`);
-          args.push(`--load-extension=${extensionDirs.join(',')}`);
-          const persistentOptions = { ...contextOptions };
-          delete persistentOptions.storageState;
-          context = await this.playwright.chromium.launchPersistentContext(profileDir, {
-            headless: this.cfg.browserHeadless !== false,
-            ...(executable ? { executablePath: executable } : {}),
-            args,
-            ...persistentOptions
-          });
-          dedicated = context.browser();
-          this.dedicatedBrowsers.add(dedicated);
-          page = context.pages()[0] || await context.newPage();
-          this.log('info', 'BROWSER', `Chromium started with ${extensionDirs.length} extension(s) loaded natively.`);
-        } else {
-          context = await browser.newContext(contextOptions);
         }
+        if (!context) context = await browser.newContext(contextOptions);
         // Playwright leaves navigator.webdriver=true and a bare window.chrome,
         // which challenge pages (Cloudflare, OpenAI login) use to escalate to an
         // interactive check. Mask those tells for a normal browser fingerprint.
@@ -572,6 +593,7 @@ class BrowserEngine {
         dedicatedBrowser: dedicated || null,
         profileDir,
         extensions: extensionDirs,
+        extensionFailure,
         createdAt: Date.now(),
         lastUsed: Date.now(),
         leaseLastSeen: Date.now(),

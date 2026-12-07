@@ -734,6 +734,18 @@ function relayAppUrl() {
   // looked like it did nothing and the session kept its own unused relay code.
   return `${appRoot}/browse`;
 }
+// A browser session may carry unpacked Chrome extensions (up to eight packages
+// of 4 MB each), which is far past the 256 kB JSON limit used everywhere else.
+// Parsing this one route first keeps every other endpoint on the small budget;
+// the global parser below then sees the body already read and skips it.
+const browserSessionJson = express.json({ limit: "34mb", verify: (req, res, buf) => {
+  if (buf && buf.length) req.rawBody = buf;
+} });
+app.use((req, res, next) => (
+  req.method === "POST" && /^\/api\/browser\/session\/?$/.test(req.path)
+    ? browserSessionJson(req, res, next)
+    : next()
+));
 app.use(express.json({ limit: "256kb", verify: (req, res, buf) => {
   // Keep the exact bytes for versioned request signatures (v3). Bounded by the
   // same 256 kB parser limit, so this is not an unbounded body copy.
@@ -7786,8 +7798,15 @@ app.post('/api/browser/session', async (req, res) => {
     sessionManager.linkBrowser(proxySessionId, session.id);
     
     if (failoverController) failoverController.recordBrowserResult(proxySessionId, true);
-    const extensionReport = uploaded.details.filter(item => item.ok).map(item => ({ name: item.name, version: item.version }));
-    res.status(201).json({ ok: true, session, extensions: extensionReport, extensionErrors: uploaded.details.filter(item => !item.ok) });
+    // Report what this browser actually loaded, not what was accepted for
+    // writing: an extension can be packaged and still be dropped because this
+    // deployment has no full Chromium.
+    const extensionErrors = uploaded.details.filter(item => !item.ok);
+    if (session.extensionFailure) extensionErrors.push({ name: "Chrome extensions", ok: false, reason: session.extensionFailure });
+    const extensionReport = session.extensionFailure
+      ? []
+      : uploaded.details.filter(item => item.ok).map(item => ({ name: item.name, version: item.version }));
+    res.status(201).json({ ok: true, session, extensions: extensionReport, extensionErrors });
   } catch (e) {
     
     const proxySessionId = String(req.body?.proxySessionId || req.body?.sessionId || "");
