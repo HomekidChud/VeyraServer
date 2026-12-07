@@ -53,6 +53,7 @@ const { WsRelay } = require("./network/ws-relay");
 const { RelayTunnel } = require("./network/relay-tunnel");
 const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
 const { RelayIdentities } = require("./network/relay-identities");
+const { registerPerplexityLink } = require("./perplexity-link");
 const { createRelayFirstPolicy } = require("./network/relay-first-hosts");
 const { relayJoinPage, RELAY_SCRIPT_URL } = require("./relay-page");
 const deviceEgress = new DeviceEgress();
@@ -7712,6 +7713,8 @@ function browserSessionOrThrow(browserSid, req) {
   }
   return s;
 }
+
+registerPerplexityLink(app);
 
 app.post('/api/browser/session', async (req, res) => {
   // Checked before anything else, so a relayed session is told why Chromium is
