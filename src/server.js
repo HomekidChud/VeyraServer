@@ -734,8 +734,9 @@ function relayAppUrl() {
   // looked like it did nothing and the session kept its own unused relay code.
   return `${appRoot}/browse`;
 }
-// A browser session may carry unpacked Chrome extensions (up to eight packages
-// of 4 MB each), which is far past the 256 kB JSON limit used everywhere else.
+// A browser session may carry unpacked Chrome extensions (up to 16 MB each,
+// 24 MB in total per request), which is far past the 256 kB JSON limit used
+// everywhere else.
 // Parsing this one route first keeps every other endpoint on the small budget;
 // the global parser below then sees the body already read and skips it.
 const browserSessionJson = express.json({ limit: "34mb", verify: (req, res, buf) => {

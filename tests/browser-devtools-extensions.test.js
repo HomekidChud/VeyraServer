@@ -61,6 +61,30 @@ test("extension packaging rejects traversal, oversize bundles, and missing manif
   }
 });
 
+test("extension packaging accepts Tampermonkey-sized bundles and still refuses oversize ones", () => {
+  const root = tempRoot();
+  try {
+    assert.ok(chromiumExtensions.MAX_BYTES_PER_EXTENSION >= 8 * 1024 * 1024, "per-package cap fits Tampermonkey");
+    assert.ok(chromiumExtensions.MAX_TOTAL_BYTES >= 16 * 1024 * 1024, "total guard leaves room for a large package");
+
+    const big = "x".repeat(5 * 1024 * 1024);
+    const accepted = chromiumExtensions.materializeSessionExtensions([
+      { name: "Tampermonkey-sized", files: { "manifest.json": MANIFEST, "background.js": big } }
+    ], root);
+    assert.equal(accepted.dirs.length, 1, "a 5 MB extension is written for Chromium");
+    assert.equal(accepted.details[0].ok, true);
+
+    const huge = "x".repeat(17 * 1024 * 1024);
+    const refused = chromiumExtensions.materializeSessionExtensions([
+      { name: "TooBig", files: { "manifest.json": MANIFEST, "background.js": huge } }
+    ], root);
+    assert.equal(refused.dirs.length, 0, "a package over 16 MB is still refused");
+    assert.match(refused.details[0].reason, /larger than 16 MB/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("identical extension bundles reuse one content-addressed directory and decode data URLs", () => {
   const root = tempRoot();
   try {
