@@ -415,7 +415,7 @@ class DeviceEgress {
     if (!key) return null;
     let state = this.agents.get(key);
     if (!state) {
-      state = { code: key, lastSeen: 0, waiters: new Set(), queue: [], pending: new Map(), tunnel: null };
+      state = { code: key, lastSeen: 0, waiters: new Set(), queue: [], pending: new Map(), tunnel: null, script: "" };
       this.agents.set(key, state);
       if (!this.firstSeen.has(key)) this.firstSeen.set(key, this.now());
     }
@@ -441,6 +441,7 @@ class DeviceEgress {
       cachedResponses: this.cache.size,
       tunnel: !!state?.tunnel,
       caps: state ? this.capabilities(key) : [],
+      script: state ? state.script || "" : "",
       metrics: { ...this.metrics }
     };
   }
@@ -566,12 +567,16 @@ class DeviceEgress {
   }
 
   /** Long poll: hand the relay one job, or wait for one to appear. */
-  poll(code, waitMs = 25_000, caps = "") {
+  poll(code, waitMs = 25_000, caps = "", script = "") {
     const key = normalizeRelayCode(code);
     if (!key) return Promise.resolve(null);
     const state = this.agent(key);
     state.lastSeen = this.now();
     if (caps) this.setCaps(key, caps);
+    // Which build of the relay program is running on the visitor's machine. The
+    // supervisor passes its version down to the worker, so this is also the
+    // proof that a self-update landed without anyone touching the terminal.
+    if (script) state.script = String(script).slice(0, 64);
     const next = state.queue.shift();
     if (next) return Promise.resolve(next.job);
     const wait = Math.max(1000, Math.min(Number(waitMs) || 25_000, 28_000));

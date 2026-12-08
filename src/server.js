@@ -720,7 +720,7 @@ app.get('/api/relay/poll', async (req, res) => {
   // The relay tells us what its program can do on every poll: `render` means it
   // can load a page in the visitor's own browser, which is how a relay-only
   // session shows a site that needs one instead of falling back to Veyra.
-  const job = await deviceEgress.poll(code, req.query.wait, req.query.caps);
+  const job = await deviceEgress.poll(code, req.query.wait, req.query.caps, req.query.script);
   if (!job) return res.status(204).end();
   res.json({ job });
 });
@@ -756,7 +756,19 @@ app.get('/api/relay/status', async (req, res) => {
   if (!verdict.ok) return refuseRelay(res, verdict);
   noteRelayLiveness(verdict);
   res.setHeader('cache-control', 'no-store');
-  res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent, mode: RELAY_MODE, only: RELAY_MODE !== "fallback" && deviceEgress.connected(verdict.code) });
+  const relayState = deviceEgress.status(verdict.code);
+  // `script` is the build running on the visitor's machine, `scriptVersion` the
+  // one this server is serving: when they differ the relay is between updates
+  // (it re-checks every minute), and when `script` is empty the program predates
+  // self-updating and needs one last manual start.
+  const currentScript = readRelayScript().version;
+  res.json({
+    ...relayState,
+    plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent, mode: RELAY_MODE,
+    only: RELAY_MODE !== "fallback" && deviceEgress.connected(verdict.code),
+    scriptVersion: currentScript,
+    upToDate: !!relayState.script && relayState.script === currentScript
+  });
 });
 
 // The relay script itself, served by the deployment it talks to. A running relay
@@ -10096,9 +10108,13 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // protection scores exactly that shape as a bot. One browser-shaped retry
   // turns most of these refusals into the file the loader is waiting for, and
   // only a refusal that survives it is reported.
-  // A relay is the session's exit, so nothing is fetched from Veyra's address
-  // to "help" it: a relayed answer that was already refused is final.
-  const assetRetryAllowed = !result.viaDevice && !relayActiveFor(sid, sessionManager.peek(sid));
+  // A relayed refusal is not automatically final: poxel.io's Cloudflare scores a
+  // bare relayed GET of /Build/*.loader.js as a bot and answers "Access denied",
+  // while the very same relay fetches the page and its framework payload fine.
+  // The retry must stay on the relay (never Veyra's address — that is the whole
+  // point of a relay), so a relayed refusal gets the same browser-shaped second
+  // attempt, through the same relay, that a proxied one gets.
+  const assetRetryAllowed = result.viaDevice || !relayActiveFor(sid, sessionManager.peek(sid));
   const blockedAsset = mode === "resource" && !download && assetRetryAllowed &&
     (result.status === 403 || result.status === 503) && /html/i.test(result.contentType || "");
   let assetLifted = false;
@@ -10109,13 +10125,28 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     try { retryHeaders.set("referer", new URL(canonical).origin + "/"); } catch {}
     if (!retryHeaders.has("sec-fetch-site")) retryHeaders.set("sec-fetch-site", "same-origin");
     if (!retryHeaders.has("sec-fetch-mode")) retryHeaders.set("sec-fetch-mode", "no-cors");
-    if (!retryHeaders.has("sec-fetch-dest")) retryHeaders.set("sec-fetch-dest", assetDestinationFor(canonical));
+    // The destination follows the file, not the caller: a Unity loader's fetch()
+    // sends `empty` for its own .wasm, which is exactly the shape bot protection
+    // scores as "not a browser". The retry says what the file is.
+    retryHeaders.set("sec-fetch-dest", assetDestinationFor(canonical));
+    // When the refusal came through the relay, the retry goes back through that
+    // same relay — a different exit would make the browser-shaped attempt the
+    // visitor never asked for.
+    const retryRelayCode = result.viaDevice ? (result.relayCode || relayCodeFor(sid)) : "";
+    const retryVia = retryRelayCode && deviceEgress.connected(retryRelayCode)
+      ? {
+          upstreamFetch: deviceEgress.fetchFor(retryRelayCode), deviceEgress: true,
+          to: Math.max(CFG.relayAssetTimeoutMs, CFG.relayTimeoutMs) + 15_000,
+          bodyTimeoutMs: Math.max(CFG.relayAssetTimeoutMs, CFG.relayTimeoutMs) + 15_000
+        }
+      : {};
     const retried = await (app.locals.veyraProxyFetchBuffer || fetchCached)(canonical, {
       method: "GET", headers: retryHeaders, referrer: sourceUrl || canonical,
       sessionId: sid, requestId: req.veyraRequestId,
       userAgent: sessionManager.chromiumUaFor(sid, canonical) || String(req.get("User-Agent") || "").slice(0, 2000) || undefined,
       limit: CFG.maxProxyBodyBytes, retries: 0, noCache: true,
-      timeout: CFG.requestTimeoutMs, bodyTimeoutMs: CFG.bodyTimeoutMs
+      timeout: retryVia.to || CFG.requestTimeoutMs, bodyTimeoutMs: CFG.bodyTimeoutMs,
+      ...retryVia
     }).catch(() => null);
     if (retried && retried.status >= 200 && retried.status < 300 && !/html/i.test(retried.contentType || "")) {
       result = retried;

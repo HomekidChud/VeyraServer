@@ -72,7 +72,7 @@ const CODE = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
   assert.equal(relay.renderHostMarked("sess-1", "poxel.io"), false, "the mark expires instead of pinning a host forever");
 
   const serverSource = fs.readFileSync(path.join(__dirname, "..", "src", "server.js"), "utf8");
-  assert.match(serverSource, /deviceEgress\.poll\(code, req\.query\.wait, req\.query\.caps\)/, "the poll carries the relay's capabilities");
+  assert.match(serverSource, /deviceEgress\.poll\(code, req\.query\.wait, req\.query\.caps, req\.query\.script\)/, "the poll carries the relay's capabilities and the build it is running");
   assert.match(serverSource, /deviceEgress\.markRenderHost\(sid, hostOf\(canonical\)\)/, "a render request marks the host for the session");
   assert.match(serverSource, /render: renderView \? true : undefined|\.\.\.\(renderView \? \{ render: true, settleMs: 2000 \} : \{\}\)/, "the view fetch asks for a render");
 
