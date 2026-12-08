@@ -25,7 +25,13 @@
 
 const crypto = require("crypto");
 
-const MAX_BODY_BYTES = 12 * 1024 * 1024;
+// A relayed answer is a whole response, and a game payload is not a document:
+// poxel.io's engine is a 25.4 MB wasm file plus an 8.5 MB data archive, so a
+// 12 MiB ceiling made it impossible to load the site at all. The cap is the
+// relay's own (VEYRA_RELAY_MAX_BYTES on the visitor's machine); this side only
+// has to be at least as wide, or it would reject an answer the relay was told
+// was allowed.
+const MAX_BODY_BYTES = Number(process.env.MAX_RELAY_BODY_BYTES || 64 * 1024 * 1024);
 const AGENT_STALE_MS = 45_000;
 // A page can be answered by the relay's own browser (a challenge), which takes
 // longer than a plain fetch; the relay still gives up on its own before this.
@@ -36,9 +42,12 @@ const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024;
 // Every request of a relay-only session queues here, so the ceiling has to
 // cover a busy page (a document plus a hundred assets) without rejecting work.
 const MAX_QUEUE_PER_CODE = 512;
-// Jobs in flight on one tunnel. Enough to saturate a page, small enough that a
-// relay's browser is never asked for more than it can chew at once.
-const MAX_TUNNEL_INFLIGHT = 96;
+// Jobs in flight on one tunnel. The tunnel used to dispatch up to 96 at once,
+// which is more than a home uplink or one browser can answer: a page's assets
+// queued behind each other on the visitor's upload while a challenge solve
+// starved everything else, and every one of them raced the request timeout.
+// A small, honest ceiling keeps the pipe busy without making the relay thrash.
+const MAX_TUNNEL_INFLIGHT = Number(process.env.RELAY_INFLIGHT || 16);
 const MAX_HEADER_COUNT = 64;
 const MAX_HEADER_BYTES = 32 * 1024;
 // A relayed answer is an ordinary HTTP response, so it can be reused for the
@@ -52,7 +61,41 @@ const MAX_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 512;
 const MAX_CACHE_ENTRY_BYTES = 4 * 1024 * 1024;
 const STATIC_TYPE = /^(?:text\/css|text\/javascript|application\/javascript|application\/x-javascript|image\/|font\/|application\/font|audio\/|video\/|application\/wasm|application\/octet-stream)/i;
-const STATIC_PATH = /\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|m4s|wasm|json)\b(?:[?#]|$)/i;
+// Compressed payloads count: engines ship `scene.wasm.br` and `game.data.br`,
+// and the old pattern stopped at the `.wasm`/`.json` only when nothing followed
+// it, so those files were treated as ordinary documents.
+const STATIC_PATH = /\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|m4s|wasm|data|unityweb|pck|bin|json|atlas|bundle)(?:\.(?:br|gz|zst))?(?:[?#]|$)/i;
+// What a browser asks for when it wants a subresource rather than a page.
+const ASSET_DEST = /^(?:script|style|image|font|audio|video|track|manifest|worker|sharedworker|embed|object|empty)$/i;
+const DOCUMENT_DEST = /^(?:document|iframe|frame)$/i;
+// A big asset over a home uplink needs longer than a document does: the relay
+// buffers it, and the answer then travels back up that same line. Shared with
+// the server so the relay's budget, the tunnel's budget and the proxy's own
+// timeout agree instead of all three expiring at different moments.
+const ASSET_TIMEOUT_MS = Number(process.env.RELAY_ASSET_TIMEOUT_MS || 120_000);
+// How much slack the waiting side gives the relay to report its own timeout
+// before the job is declared lost. Without it the server gives up first and
+// the relay's error never reaches the visitor.
+const ASSET_TIMEOUT_SLACK_MS = 15_000;
+
+/** True when this request is a page's subresource rather than a page. */
+function isLargeAssetRequest(rawUrl, headers = {}, { render = false } = {}) {
+  if (render) return false;
+  const dest = String(headers["sec-fetch-dest"] || headers["Sec-Fetch-Dest"] || "").toLowerCase();
+  if (DOCUMENT_DEST.test(dest)) return false;
+  if (ASSET_DEST.test(dest)) return true;
+  try {
+    const url = new URL(String(rawUrl || ""));
+    if (STATIC_PATH.test(`${url.pathname}${url.search}`)) return true;
+  } catch { /* not a URL: leave it to the accept header below */ }
+  const accept = String(headers.accept || headers.Accept || "").toLowerCase();
+  if (!accept) return false;
+  // The proxy's own default accept lists text/html first for every request, so
+  // the presence of html means "a page" and the absence of it plus an asset
+  // type means "a payload".
+  if (/text\/html|application\/xhtml/.test(accept)) return false;
+  return /wasm|octet-stream|application\/x-|image\/|font\/|video\/|audio\//.test(accept);
+}
 
 function normalizeRelayCode(value) {
   const code = String(value || "").trim();
@@ -267,7 +310,10 @@ class DeviceEgress {
       fields,
       viewport,
       settleMs: Math.max(0, Math.min(Number(payload.settleMs) || 1500, 8000)),
-      timeoutMs: Math.max(this.timeoutMs, 75_000)
+      timeoutMs: Math.max(this.timeoutMs, 75_000),
+      // A press is what the visitor is waiting for; the assets behind the page
+      // can wait the second it takes to deliver it.
+      priority: 2
     };
     const record = await this.dispatch(this.agent(key), job);
     this.markRenderHost(String(payload.sessionId || ""), (() => {
@@ -692,10 +738,7 @@ class DeviceEgress {
     if (this.tunnelOpen(state) && this.sendTunnel(state, payload)) return;
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(payload);
-    else {
-      if (state.queue.length >= MAX_QUEUE_PER_CODE) state.queue.shift();
-      state.queue.push({ job: payload });
-    }
+    else this.enqueue(state, payload);
   }
 
   /**
@@ -883,6 +926,20 @@ class DeviceEgress {
     // is asked for a plain fetch instead, so an older relay still works.
     const render = !!init.render && this.renderCapable(key);
     const job = { id: crypto.randomUUID(), url: target, method, headers, body, maxBytes: MAX_BODY_BYTES };
+    // One budget for the whole path of a big asset: the relay's own fetch, the
+    // tunnel's patience, and the proxy's outer timer. A 55 s ceiling is shorter
+    // than a home uplink needs to carry an 8.5 MB payload back up, so the file
+    // the page is waiting on was being cancelled while it was still arriving.
+    const asset = method === "GET" && isLargeAssetRequest(target, headers, { render });
+    if (asset) {
+      job.asset = true;
+      job.deadlineMs = ASSET_TIMEOUT_MS;
+      job.timeoutMs = ASSET_TIMEOUT_MS + ASSET_TIMEOUT_SLACK_MS;
+    }
+    // A page and the press on it come before the assets behind them: an
+    // eighteen-file engine must not push the document the visitor is waiting
+    // for to the back of the queue.
+    job.priority = render ? 3 : (asset ? 0 : 1);
     if (render) {
       job.kind = "render";
       job.render = true;
@@ -935,8 +992,28 @@ class DeviceEgress {
     job.via = "poll";
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(job);
-    else state.queue.push({ job });
+    else this.enqueue(state, job);
     return this.tracked(answer, job);
+  }
+
+  /**
+   * Put a job in the queue, but never behind work that matters less.
+   *
+   * The queue used to be plain FIFO. A page with eighteen engine files therefore
+   * put its own document behind them, and the visitor watched a skeleton while
+   * the files they had not asked for were delivered first. Order is by priority
+   * and, within one priority, by arrival — nothing is starved, because the
+   * document is a single job and the assets behind it still run in order.
+   */
+  enqueue(state, job) {
+    const priority = Number(job.priority) || 0;
+    if (state.queue.length >= MAX_QUEUE_PER_CODE) state.queue.shift();
+    if (priority <= 0) { state.queue.push({ job }); return; }
+    let index = state.queue.length;
+    for (let i = 0; i < state.queue.length; i++) {
+      if ((Number(state.queue[i].job?.priority) || 0) < priority) { index = i; break; }
+    }
+    state.queue.splice(index, 0, { job });
   }
 
   /**
@@ -1042,4 +1119,7 @@ class DeviceEgress {
   }
 }
 
-module.exports = { DeviceEgress, normalizeRelayCode, relayTargetAllowed, sanitizeResponseHeaders, isPrivateAddress, MAX_QUEUE_PER_CODE };
+module.exports = {
+  DeviceEgress, normalizeRelayCode, relayTargetAllowed, sanitizeResponseHeaders, isPrivateAddress,
+  isLargeAssetRequest, MAX_QUEUE_PER_CODE, MAX_BODY_BYTES, ASSET_TIMEOUT_MS
+};

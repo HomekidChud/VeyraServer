@@ -51,7 +51,7 @@ const { isChallengePage, detectChallengeType } = require("./browser/challenge-de
 const { CastServer, InternetConnectionManager } = require("./network/cast-server");
 const { WsRelay } = require("./network/ws-relay");
 const { RelayTunnel } = require("./network/relay-tunnel");
-const { DeviceEgress, normalizeRelayCode } = require("./network/device-egress");
+const { DeviceEgress, normalizeRelayCode, isLargeAssetRequest } = require("./network/device-egress");
 const { RelayIdentities } = require("./network/relay-identities");
 const { registerPerplexityLink } = require("./perplexity-link");
 const { createRelayFirstPolicy } = require("./network/relay-first-hosts");
@@ -308,6 +308,12 @@ const CFG = Object.freeze({
   // that computer to clear a challenge, which takes far longer than a plain
   // fetch. Nothing on Veyra's side is waiting on a network hop of its own.
   relayTimeoutMs: numberEnv("RELAY_TIMEOUT_MS", 55000, 5000, 120000),
+  // A subresource is not a document: a game engine's wasm or data archive is
+  // tens of megabytes, and it has to travel down to the relay and then back up
+  // the visitor's own line. 55 s cancels it mid-flight and the page never
+  // finishes loading. This budget covers the relay's fetch and the tunnel's
+  // patience; the device layer adds its own slack on top.
+  relayAssetTimeoutMs: numberEnv("RELAY_ASSET_TIMEOUT_MS", 120000, 5000, 300000),
   bodyTimeoutMs: numberEnv("BODY_TIMEOUT_MS", 15000, 1000, 120000),
   dnsTimeoutMs: numberEnv("DNS_TIMEOUT_MS", 4000, 500, 30000),
   maxRedirects: numberEnv("MAX_REDIRECTS", 6, 0, 15),
@@ -669,7 +675,13 @@ function noteRelayLiveness(verdict) {
   if (verdict.identity || verdict.permanent) relayIdentities.touch(verdict.code);
 }
 
-app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), async (req, res) => {
+// A relayed answer can be a game engine: 25 MB of wasm cannot travel as one
+// WebSocket frame of base64 JSON without either being refused or blocking
+// every job behind it. Past a few megabytes the relay posts the body here as
+// raw bytes with a small JSON envelope in a header, and only a small answer
+// still goes through the tunnel. The limit is generous because base64 of a
+// 64 MiB body is ~86 MiB; the raw form is half that.
+app.post('/api/relay/result', express.raw({ type: '*/*', limit: '128mb' }), async (req, res) => {
   const verdict = await relayAccessFor(req.query.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   const code = verdict.code;
@@ -680,6 +692,17 @@ app.post('/api/relay/result', express.raw({ type: '*/*', limit: '20mb' }), async
   let raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body || ''), 'utf8');
   if (raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
     try { raw = zlib.gunzipSync(raw, { maxOutputLength: 64 * 1024 * 1024 }); } catch { raw = Buffer.alloc(0); }
+  }
+  // Raw-bytes form: the envelope ({id,status,headers,...}) travels in a header
+  // so the body is not inflated by a third on the way up the visitor's line.
+  const envelope = String(req.get('x-veyra-relay-answer') || '');
+  if (envelope) {
+    let meta = null;
+    try { meta = JSON.parse(envelope); } catch { meta = null; }
+    if (!meta || !meta.id) return res.status(400).json({ error: 'Malformed relay answer.' });
+    const payload = { ...meta, bodyB64: raw.toString('base64') };
+    const accepted = deviceEgress.complete(code, payload.id, payload);
+    return res.json({ ok: accepted });
   }
   let payload = null;
   try { payload = JSON.parse(raw.toString('utf8')); } catch { payload = null; }
@@ -2999,13 +3022,27 @@ async function fetchCached(url, opts = {}) {
     // One attempt, with the relay's own budget: a challenge solved in the
     // visitor's browser outlives the plain HTTP timeout, and retrying a page
     // that is mid-challenge only queues the same work twice.
+    // A subresource gets its own, wider budget: an 8.5 MB data archive has to
+    // come down to the relay and then back up the visitor's line, and the 55 s
+    // document budget expired while it was still moving. The outer timer here
+    // must outlast the relay's own deadline, or the relay's error never arrives
+    // and the visitor sees a silent cancellation instead.
+    const assetHeaders = Object.fromEntries(headers);
+    // Sec-Fetch-Dest is only forwarded upstream when client hints are on, but
+    // it is the one reliable signal that a request is a subresource and not a
+    // page, so the proxy passes it along for its own timing decision.
+    if (opts.secFetchDest) assetHeaders["sec-fetch-dest"] = String(opts.secFetchDest);
+    const assetThroughRelay = deviceFirst && isLargeAssetRequest(normalized, assetHeaders, { render: !!renderInBrowser });
+    const relayBudget = assetThroughRelay
+      ? Math.max(CFG.relayAssetTimeoutMs, CFG.relayTimeoutMs) + 15_000
+      : Math.max(CFG.relayTimeoutMs, renderInBrowser ? 95000 : 0);
     const deviceOpts = {
       upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true,
       // A document this session asked to have rendered in the visitor's own
       // browser: the relay runs its Chrome and hands back the finished page.
       render: renderInBrowser || undefined,
-      to: renderInBrowser ? Math.max(CFG.relayTimeoutMs, 95000) : undefined,
-      timeout: renderInBrowser ? Math.max(CFG.relayTimeoutMs, 95000) : CFG.relayTimeoutMs, retries: 0
+      to: relayBudget,
+      timeout: relayBudget, retries: 0
     };
     let result;
     try {
@@ -3819,6 +3856,15 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       try{width=w.innerWidth||0;height=w.innerHeight||0}catch(err){}
       return {x:Math.round(px),y:Math.round(py),viewport:{width:width,height:height}};
     }
+    // Is this the page itself, or a frame inside it? A selector built in a
+    // consent frame (Funding Choices, a Turnstile container) describes that
+    // frame's own document, and replaying it against the tab's top document
+    // matches something unrelated — or nothing at all. The lifted point already
+    // says where the button is in the page, so only the top document may
+    // contribute a selector or a field list.
+    function inTopDocument(){
+      try{return window===window.top}catch(err){return false}
+    }
     function onArmedClick(e){
       if(!armed)return;
       if(e.button&&e.button!==0)return;
@@ -3827,11 +3873,12 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       try{e.preventDefault();e.stopPropagation();e.stopImmediatePropagation()}catch(err){}
       try{
         var where=pointInPage(Number(e.clientX)||0,Number(e.clientY)||0);
+        var here=inTopDocument();
         topPost({
           type:'veyra:relay-act',url:CANONICAL,sessionId:SESSION_ID,
           x:where.x,y:where.y,viewport:where.viewport,
-          selector:selectorFor(e.target),label:labelOf(e.target),
-          fields:fieldsHere()
+          selector:here?selectorFor(e.target):'',label:labelOf(e.target),
+          fields:here?fieldsHere():[]
         });
       }catch(err){}
     }
@@ -9797,7 +9844,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : (chatGPTView ? Math.min(CFG.bodyTimeoutMs, 8000) : CFG.bodyTimeoutMs);
     let result = await browserScheduler.request(null, () => {
       if (record.abort.signal.aborted || sessionManager.checkLimit(sid)) throw Object.assign(new Error("Session deleted."), { code: "SESSION_EXPIRED" });
-      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc || renderView, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download, ...(renderView ? { render: true, settleMs: 2000 } : {}) });
+      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc || renderView, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download, secFetchDest: String(req.get("Sec-Fetch-Dest") || ""), ...(renderView ? { render: true, settleMs: 2000 } : {}) });
     }, { priority: browserPriority + (mediaRequest ? 30 : 0), host: hostOf(canonical), signal: record.abort.signal });
   // Some HLS CDNs reject synthetic page headers with a non-standard 471 and
   // an empty body. Retry only an un-ranged playlist once without referrer and
