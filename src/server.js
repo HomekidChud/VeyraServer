@@ -90,6 +90,10 @@ function relayCodeFor(sid, rec = null) {
 // True whenever this session's relay is connected, whatever the mode: while a
 // relay is carrying a session nothing on Veyra's side may open a Chromium page
 // for it, because that browser would leave from Veyra's address.
+// Files a relay refused even on the browser-shaped retry, per session, so a
+// reload does not restart a minute-long lift for a file that is not coming.
+const relayAssetRefusals = new Map();
+
 function relayActiveFor(sid) {
   const code = relayCodeFor(sid);
   return !!code && deviceEgress.connected(code);
@@ -10114,7 +10118,16 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // The retry must stay on the relay (never Veyra's address — that is the whole
   // point of a relay), so a relayed refusal gets the same browser-shaped second
   // attempt, through the same relay, that a proxied one gets.
-  const assetRetryAllowed = result.viaDevice || !relayActiveFor(sid, sessionManager.peek(sid));
+  // A file a relay already spent a minute and 25 MB trying to deliver is not
+  // asked for again on the next request: the page reloads, the loader re-asks,
+  // and every ask used to start the whole lift again. Five minutes is short
+  // enough that a clearance earned later is still used.
+  const refusalKey = `${sid}|${canonical}`;
+  const refusalAt = Number(relayAssetRefusals.get(refusalKey) || 0);
+  if (refusalAt && Date.now() - refusalAt > 5 * 60_000) relayAssetRefusals.delete(refusalKey);
+  const recentlyRefused = !!refusalAt && Date.now() - refusalAt <= 5 * 60_000;
+  const assetRetryAllowed = !recentlyRefused &&
+    (result.viaDevice || !relayActiveFor(sid, sessionManager.peek(sid)));
   const blockedAsset = mode === "resource" && !download && assetRetryAllowed &&
     (result.status === 403 || result.status === 503) && /html/i.test(result.contentType || "");
   let assetLifted = false;
@@ -10159,7 +10172,10 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     if (retried && retried.status >= 200 && retried.status < 300 && !/html/i.test(retried.contentType || "")) {
       result = retried;
       assetLifted = true;
+      relayAssetRefusals.delete(refusalKey);
       res.setHeader("X-Veyra-Asset-Lifted", "browser-shaped");
+    } else if (result.viaDevice) {
+      relayAssetRefusals.set(refusalKey, Date.now());
     }
   }
   // Still refused: only a page-critical file (a script, engine payload, data
