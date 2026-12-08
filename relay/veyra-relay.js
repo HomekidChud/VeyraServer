@@ -937,7 +937,29 @@ async function waitForReady(browser, session, timeoutMs) {
   return false;
 }
 
-async function liftAssetInBrowser(job, target, requestHeaders, budgetMs) {
+// One tab per host is shared by every file the page asks for, so two lifts at
+// once raced each other inside it: one navigated the tab while the other ran its
+// fetch, both failed, and the page got a challenge page for the files it needed.
+// Lifts for the same host now queue behind each other; different hosts still run
+// in parallel.
+const liftChains = new Map(); // host -> tail of its queue
+
+function withHostLift(host, run) {
+  const previous = liftChains.get(host) || Promise.resolve();
+  const next = previous.then(run, run);
+  const tail = next.catch(() => {}).finally(() => {
+    if (liftChains.get(host) === tail) liftChains.delete(host);
+  });
+  liftChains.set(host, tail);
+  return next;
+}
+
+function liftAssetInBrowser(job, target, requestHeaders, budgetMs) {
+  if (!BROWSER_MODE) return Promise.resolve(null);
+  return withHostLift(target.hostname, () => liftAssetInTab(job, target, requestHeaders, budgetMs));
+}
+
+async function liftAssetInTab(job, target, requestHeaders, budgetMs) {
   if (!BROWSER_MODE) return null;
   const host = target.hostname;
   const failedAt = liftFailed.get(host);
@@ -973,6 +995,14 @@ async function liftAssetInBrowser(job, target, requestHeaders, budgetMs) {
       tab.origin = target.origin;
       tab.at = Date.now();
     }
+    // Fast path: the tab just cleared this host, so its cookies (cf_clearance
+    // and friends) make an ordinary request from this program the same request
+    // the tab itself would send. Shipping the bytes back through DevTools in
+    // 32 kB base64 slices is what made poxel's 25 MB engine take four minutes;
+    // with the tab's cookies it is a plain download. A challenge answer falls
+    // through to the in-tab fetch below.
+    const fast = await fetchLiftedWithCookies(browser, tab, job, target, requestHeaders, budgetMs).catch(() => null);
+    if (fast) return fast;
     const answer = await browser.devtools.send("Runtime.evaluate", {
       expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders) }),
       awaitPromise: true, returnByValue: true
@@ -1016,6 +1046,45 @@ async function liftAssetInBrowser(job, target, requestHeaders, budgetMs) {
     liftFailed.set(host, Date.now());
     return null;
   }
+}
+
+async function fetchLiftedWithCookies(browser, tab, job, target, requestHeaders, budgetMs) {
+  const jar = await browser.devtools.send("Network.getAllCookies", {}, tab.session).catch(() => null);
+  const host = target.hostname;
+  const cookies = (jar && jar.cookies || []).filter(cookie => {
+    const domain = String(cookie.domain || "").replace(/^\./, "");
+    return domain === host || host.endsWith(`.${domain}`);
+  });
+  if (!cookies.length) return null;
+  const agent = await browser.devtools.send("Runtime.evaluate", { expression: "navigator.userAgent", returnByValue: true }, tab.session)
+    .then(answer => String(answer && answer.result && answer.result.value || ""))
+    .catch(() => "");
+  const headers = {
+    ...liftableHeaders(requestHeaders || {}),
+    cookie: cookies.map(cookie => `${cookie.name}=${cookie.value}`).join("; "),
+    referer: `${target.origin}/`
+  };
+  if (agent) headers["user-agent"] = agent;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(15000, budgetMs));
+  try {
+    const response = await fetch(job.url, { headers, redirect: "follow", signal: controller.signal });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const responseHeaders = {};
+    response.headers.forEach((value, name) => {
+      const lower = String(name).toLowerCase();
+      if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) return;
+      responseHeaders[lower] = value;
+    });
+    if (response.status >= 400 || !bytes.length || looksChallenged(bytes, responseHeaders, response.status)) return null;
+    if (bytes.length > MAX_BODY_BYTES) return tooLarge(job, bytes.length);
+    say(`✓   ${host} — ${(bytes.length / 1024).toFixed(1)} kB fetched with the cleared tab's cookies`);
+    return {
+      status: response.status, statusText: String(response.statusText || "OK"), headers: responseHeaders,
+      bodyB64: bytes.toString("base64"), bytes: bytes.length, lifted: true,
+      finalUrl: String(response.url || job.url).slice(0, 2048)
+    };
+  } catch { return null; } finally { clearTimeout(timer); }
 }
 
 function closeLiftedTabs() {
@@ -1696,7 +1765,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, liftableHeaders, isBigResult, MAX_BODY_BYTES };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
