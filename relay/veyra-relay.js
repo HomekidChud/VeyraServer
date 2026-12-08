@@ -474,8 +474,12 @@ async function runJob(job) {
     // A challenge is not an answer: when the relay can use this computer's own
     // browser, load the page there (same connection, same cookies), let the
     // check finish, and hand Veyra the finished document instead.
-    const wantsDocument = /text\/html|application\/xhtml/i.test(String(requestHeaders.accept || job.headers?.accept || ""))
-      || /text\/html/i.test(String(headers["content-type"] || ""));
+    // Judged by what the page asked for, never by what came back: every
+    // challenge answer is an HTML document, so looking at the response made a
+    // wasm request look like a page. It then went to the document solver, which
+    // loaded the interstitium at the asset's own URL, reported "still shows a
+    // challenge", and the engine never arrived.
+    const wantsDocument = wantsDocumentRequest(target, requestHeaders);
     if (looksChallenged(buffer, headers, response.status)) {
       if (wantsDocument) {
         const solved = await solveChallenge(job.url);
@@ -512,6 +516,21 @@ async function runJob(job) {
     clearTimeout(timer);
     noteHost(target.hostname, -1);
   }
+}
+
+// A page and a subresource are told apart before the answer arrives. The Accept
+// header the page's loader sent is the honest signal; Sec-Fetch-Dest and the
+// file's own extension cover the requests that carry neither.
+const ASSET_EXTENSION = /\.(?:m?js|css|json|wasm|data|br|gz|unityweb|bin|png|jpe?g|gif|webp|avif|ico|svg|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|m4a|vtt|map)(?:$|[?#])/i;
+
+function wantsDocumentRequest(target, requestHeaders = {}) {
+  const accept = String(requestHeaders.accept || "").toLowerCase().trim();
+  if (/text\/html|application\/xhtml/.test(accept)) return true;
+  const dest = String(requestHeaders["sec-fetch-dest"] || "").toLowerCase();
+  if (dest && !["document", "iframe", "frame", "empty"].includes(dest)) return false;
+  if (dest === "empty") return false;
+  if (accept && accept !== "*/*") return false;
+  return !ASSET_EXTENSION.test(String(target?.pathname || ""));
 }
 
 function respond(url, status, bytes, ms) {
@@ -2052,7 +2071,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, wantsDocumentRequest, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
