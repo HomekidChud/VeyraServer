@@ -68,9 +68,18 @@ const browser = (() => {
 <script>setTimeout(function () {
   document.getElementById("app").innerHTML = "<canvas id='scene'></canvas><p>the game is running</p>";
 }, 700);</script></body></html>`;
+  // What the challenge itself can see: the user agent the relay's browser sends,
+  // and whether the tab it opened believes anybody is looking at it. A managed
+  // challenge reads both, and a tab that answers "HeadlessChrome, no focus" is
+  // kept on the interstitial forever — which is exactly what happened on the
+  // visitor's own machine.
+  const PROBE = `<!doctype html><html><head><title>Probe</title></head><body><div id="p"></div>
+<script>document.getElementById("p").textContent =
+  navigator.userAgent + "|" + document.hasFocus() + "|" + document.visibilityState;</script></body></html>`;
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(String(req.url || "").startsWith("/scripted") ? SCRIPTED : CHALLENGE);
+    const path = String(req.url || "");
+    res.end(path.startsWith("/scripted") ? SCRIPTED : path.startsWith("/probe") ? PROBE : CHALLENGE);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
@@ -81,6 +90,16 @@ const browser = (() => {
     assert.match(solved.html, /the real page after the check/, "the finished page, not the challenge");
     assert.equal(/Just a moment/.test(solved.html), false, "the challenge is gone from what Veyra receives");
     assert.ok(solved.cookies.some(cookie => cookie.name === "cf_clearance"), "the cookies that cleared it come back too");
+    // The tab the solver used must look like a window to the page, not a driver:
+    // no "HeadlessChrome" in the user agent, and a foreground tab that reports
+    // having focus.
+    const probe = await relay.solveInBrowser(new URL("probe", url).href);
+    assert.ok(probe, "the probe page loads");
+    const seen = (probe.html.match(/<div id="p">([^<]*)<\/div>/) || [])[1] || "";
+    const [agent, focused, visibility] = String(seen).split("|");
+    assert.equal(/HeadlessChrome/i.test(agent), false, `the challenge must not see a headless user agent (saw "${agent}")`);
+    assert.equal(focused, "true", "the tab reports having focus, or a managed challenge waits forever");
+    assert.equal(visibility, "visible", "and it reports being visible");
     // Rendering: a site that needs a browser, in relay-only mode, is built by
     // this computer's browser and handed back as a finished document — never
     // fetched as bytes and never rendered on Veyra's engine.
