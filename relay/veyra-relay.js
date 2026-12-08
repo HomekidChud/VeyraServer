@@ -830,7 +830,13 @@ function looksChallenged(body, headers = {}, status = 0) {
   if (headers["cf-mitigated"] || headers["x-veyra-challenge"]) return true;
   if (![401, 403, 429, 503].includes(Number(status))) return false;
   const text = Buffer.isBuffer(body) ? body.subarray(0, 200000).toString("utf8") : String(body || "");
-  return /just a moment|challenge-platform|cf-challenge|__cf_chl|attention required|cf-turnstile|checking your browser/i.test(text);
+  // "Access denied" and "used Cloudflare to restrict access" are bot-fight and
+  // managed-rule blocks, not ordinary answers: poxel.io hands them to any plain
+  // Node fetch of /Build/*.loader.js while the page itself loads fine, because
+  // the rule scores the TLS/HTTP fingerprint rather than the headers. Treating
+  // them as a challenge is what lets the asset be re-fetched inside this
+  // computer's real browser, where that fingerprint cannot be seen.
+  return /just a moment|challenge-platform|cf-challenge|__cf_chl|attention required|cf-turnstile|checking your browser|access denied|used cloudflare to restrict access|error code: 1010|cf-error-details|ray id/i.test(text);
 }
 
 function looksChallengedTitle(title) {

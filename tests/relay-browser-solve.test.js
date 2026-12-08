@@ -46,6 +46,10 @@ const browser = (() => {
   assert.equal(relay.looksChallenged(Buffer.from("<title>Just a moment...</title>"), {}, 200), false, "a 200 is an answer, not a challenge");
   assert.equal(relay.looksChallenged(Buffer.from("<h1>Sign in</h1>"), {}, 403), false, "an ordinary refusal stays a refusal");
   assert.equal(relay.looksChallenged(Buffer.from("{}"), { "cf-mitigated": "challenge" }, 403), true, "the header alone is enough");
+  // A managed-rule block is a challenge, not an answer: poxel.io serves it to a
+  // plain Node fetch of its own build file while the page loads fine, and only a
+  // real browser on this computer gets the file.
+  assert.equal(relay.looksChallenged(Buffer.from('<!doctype html><html><head><title>Access denied | poxel.io used Cloudflare to restrict access</title></head></html>'), {}, 403), true, "a Cloudflare managed-rule block counts as a challenge");
 
   // Cookies collected by the browser belong to this computer, not to Veyra.
   relay.rememberCookies("example.com", ["cf_clearance=one; Path=/; Secure", "gone=1; Max-Age=0"]);
