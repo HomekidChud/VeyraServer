@@ -366,6 +366,7 @@ async function runJob(job) {
   if (job && job.kind === "ws-send") return sendSiteFrame(job);
   if (job && job.kind === "ws-close") return closeSiteSocket(job);
   if (job && job.kind === "render") return renderPage(job);
+  if (job && job.kind === "act") return actPage(job);
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const controller = new AbortController();
@@ -798,10 +799,12 @@ function safeHostname(url) {
 // without Veyra's hosted lane ever being involved.
 function relayCaps() {
   // Only claim it when this computer actually has a browser to render with: a
-  // machine without one must not be handed work it will fail.
+  // machine without one must not be handed work it will fail. `act` rides with
+  // `render`: the same browser that built the page is the one that can press
+  // the button on it, and a relay cannot press what it cannot open.
   if (!BROWSER_MODE || browserDisabled) return "";
   if (!browserState && !findBrowser()) return "";
-  return "render";
+  return "render,act";
 }
 
 // Render a page in the visitor's own browser. A site that needs a browser — a
@@ -892,6 +895,257 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     return null;
   } finally {
     if (targetId) browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+// ── acting on a page ───────────────────────────────────────────────────────
+// Rendering hands Veyra a finished document, but a document cannot press its
+// own buttons. A consent wall, a cookie banner or a sign-up form is not a
+// property of the HTML: it lives in the state of the browser that opened the
+// page, in the subscriptions that browser holds. When the visitor clicks in
+// Veyra, the relay presses the same point in the tab it already has open and
+// hands back the page that results, so the click, the consent, the form post
+// and the account it creates all belong to this computer's connection and its
+// cookie jar. Nothing is posted from Veyra's address.
+
+const actingTabs = new Map(); // `${code}|${url}` -> { targetId, session, url, at, viewport }
+const ACT_IDLE_MS = 15 * 60_000;
+
+function clampNumber(value, min, max, fallback = 0) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(number)));
+}
+
+async function applyViewport(browser, session, viewport) {
+  if (!viewport || !viewport.width || !viewport.height) return;
+  const width = clampNumber(viewport.width, 320, 3840, 1280);
+  const height = clampNumber(viewport.height, 240, 2160, 900);
+  await browser.devtools.send("Emulation.setDeviceMetricsOverride", {
+    width, height, deviceScaleFactor: 1, mobile: false
+  }, session).catch(() => {});
+}
+
+/** One reusable tab per page, so a second click lands in the same browser state. */
+async function actingTab(key, url, viewport) {
+  const browser = await ensureBrowser();
+  if (!browser) return null;
+  const existing = actingTabs.get(key);
+  if (existing) {
+    const alive = await browser.devtools.send("Runtime.evaluate", { expression: "1", returnByValue: true }, existing.session).catch(() => null);
+    if (alive) {
+      existing.at = Date.now();
+      await applyViewport(browser, existing.session, viewport || existing.viewport);
+      if (viewport) existing.viewport = viewport;
+      return existing;
+    }
+    actingTabs.delete(key);
+  }
+  const created = await browser.devtools.send("Target.createTarget", { url: "about:blank" });
+  const attached = await browser.devtools.send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
+  const session = attached.sessionId;
+  await browser.devtools.send("Page.enable", {}, session);
+  await browser.devtools.send("Network.enable", {}, session);
+  await applyViewport(browser, session, viewport);
+  const entry = { targetId: created.targetId, session, url: "", at: Date.now(), viewport: viewport || null };
+  actingTabs.set(key, entry);
+  // A tab left open keeps the site signed in for the next click; it must not
+  // keep a browser alive forever on a machine nobody is watching.
+  for (const [name, tab] of actingTabs) {
+    if (Date.now() - tab.at > ACT_IDLE_MS && name !== key) {
+      browser.devtools.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => {});
+      actingTabs.delete(name);
+    }
+  }
+  return entry;
+}
+
+function closeActingTabs() {
+  const browser = browserState;
+  for (const tab of actingTabs.values()) browser?.devtools.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => {});
+  actingTabs.clear();
+}
+
+async function waitForDocument(browser, session, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + Math.max(4000, timeoutMs);
+  let ready = false;
+  while (Date.now() < deadline) {
+    await sleep(400);
+    const probe = await browser.devtools.send("Runtime.evaluate", {
+      expression: "({title: document.title || '', ready: document.readyState || '', text: document.body ? document.body.innerText.length : 0, url: location.href})",
+      returnByValue: true
+    }, session).catch(() => null);
+    const value = probe && probe.result && probe.result.value;
+    if (!value) continue;
+    if (value.ready === "complete" && !looksChallengedTitle(value.title)) { ready = true; break; }
+  }
+  if (!ready) return null;
+  if (settleMs > 0) await sleep(settleMs);
+  return true;
+}
+
+// The point a click should land on. A selector is preferred because Veyra knows
+// which element was pressed; the text is a fallback for a page whose markup
+// changes between the snapshot and this tab.
+const CLICK_SCRIPT = `
+(function(action){
+  function box(el){
+    if(!el) return null;
+    try{el.scrollIntoView({block:'center',inline:'center'})}catch(e){}
+    var r=el.getBoundingClientRect();
+    if(!r||!r.width||!r.height) return null;
+    return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:String((el.innerText||el.value||el.getAttribute('aria-label')||'')).trim().slice(0,120)};
+  }
+  if(action.selector){
+    try{var direct=document.querySelector(action.selector);var b=box(direct);if(b)return b}catch(e){}
+  }
+  var wanted=String(action.text||'').replace(/\\s+/g,' ').trim().toLowerCase();
+  if(!wanted) return null;
+  var pool=Array.prototype.slice.call(document.querySelectorAll('button,[role="button"],a,input[type="submit"],input[type="button"],label,summary'));
+  var best=null;
+  for(var i=0;i<pool.length;i++){
+    var el=pool[i];
+    var label=String((el.innerText||el.value||el.getAttribute('aria-label')||el.getAttribute('title')||'')).replace(/\\s+/g,' ').trim().toLowerCase();
+    if(!label) continue;
+    if(label===wanted){best=el;break}
+    if(!best&&label.indexOf(wanted)>=0) best=el;
+  }
+  return box(best);
+})
+`;
+
+async function clickInTab(browser, session, action) {
+  // The element is tried first: the document Veyra displays is rewritten, so a
+  // point that matches here can be a few characters off in this tab, while the
+  // button's own label or selector still lands on the button.
+  let point = null;
+  if (action.selector || action.text) {
+    const found = await browser.devtools.send("Runtime.evaluate", {
+      expression: `${CLICK_SCRIPT}(${JSON.stringify({ selector: action.selector || "", text: action.text || "" })})`,
+      returnByValue: true
+    }, session).catch(() => null);
+    point = found && found.result && found.result.value;
+  }
+  if (!point && Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y))) {
+    point = { x: Math.round(Number(action.x)), y: Math.round(Number(action.y)) };
+  }
+  if (!point) return null;
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y, button: "none", clickCount: 0 }, session).catch(() => {});
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1 }, session);
+  await sleep(40);
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 }, session);
+  return { x: point.x, y: point.y, label: String(point.text || action.text || action.selector || "").slice(0, 120) };
+}
+
+async function typeInTab(browser, session, action) {
+  const value = String(action.value == null ? "" : action.value);
+  const selector = String(action.selector || "");
+  const focused = await browser.devtools.send("Runtime.evaluate", {
+    expression: `(function(){
+      var el=null;
+      try{el=${selector ? `document.querySelector(${JSON.stringify(selector)})` : "null"}}catch(e){}
+      if(!el){var list=document.querySelectorAll('input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]');el=list[${clampNumber(action.index, 0, 200, 0)}]||null}
+      if(!el) return false;
+      el.focus();
+      try{
+        if(String(el.value)!==undefined&&el.setSelectionRange){el.setSelectionRange(0,(el.value||'').length)}
+        else{var range=document.createRange();range.selectNodeContents(el);var sel=window.getSelection();sel.removeAllRanges();sel.addRange(range)}
+      }catch(e){}
+      return true;
+    })()`,
+    returnByValue: true
+  }, session).catch(() => null);
+  if (!focused || !focused.result || focused.result.value !== true) return false;
+  // Real keystrokes, not a value assignment: a sign-up form built on React or a
+  // consent form built on a framework ignores a value that no input event made.
+  await browser.devtools.send("Input.insertText", { text: value }, session);
+  return true;
+}
+
+async function keyInTab(browser, session, action) {
+  const key = String(action.key || "Enter");
+  const code = String(action.code || (key === "Enter" ? "Enter" : key === "Tab" ? "Tab" : key));
+  const keyCode = key === "Enter" ? 13 : key === "Tab" ? 9 : key === "Escape" ? 27 : 0;
+  await browser.devtools.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode }, session);
+  await sleep(30);
+  await browser.devtools.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode }, session);
+  return true;
+}
+
+async function actPage(job) {
+  const target = allowedTarget(job.url);
+  if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const started = Date.now();
+  const settleMs = Math.max(0, Math.min(Number(job.settleMs) || 1200, 8000));
+  const timeoutMs = Math.max(BROWSER_TIMEOUT_MS, (Number(job.timeoutMs) || 0) - 15000);
+  const key = `${job.relayCode || code}|${target.origin}${target.pathname}`;
+  const tab = await actingTab(key, job.url, job.viewport);
+  if (!tab) return { id: job.id, error: "This computer's browser could not open that page.", errorCode: "DEVICE_RELAY_ACT_FAILED" };
+  const browser = browserState;
+  const pressings = [];
+  try {
+    if (tab.url !== job.url) {
+      await browser.devtools.send("Page.navigate", { url: job.url }, tab.session);
+      tab.url = job.url;
+      const ready = await waitForDocument(browser, tab.session, { timeoutMs });
+      if (!ready) return { id: job.id, error: "This computer's browser never finished that page.", errorCode: "DEVICE_RELAY_ACT_TIMEOUT" };
+    }
+    // Fields first: a click on Submit must post the values the visitor typed,
+    // not the ones the page arrived with.
+    for (const field of Array.isArray(job.fields) ? job.fields.slice(0, 40) : []) {
+      if (!field || !field.selector) continue;
+      await typeInTab(browser, tab.session, { selector: String(field.selector), value: String(field.value == null ? "" : field.value), index: field.index });
+    }
+    for (const action of Array.isArray(job.actions) ? job.actions.slice(0, 20) : []) {
+      const kind = String(action && action.kind || "click").toLowerCase();
+      if (kind === "wait") { await sleep(clampNumber(action.ms, 0, 10000, 400)); continue; }
+      if (kind === "type" || kind === "fill") { await typeInTab(browser, tab.session, action); continue; }
+      if (kind === "key" || kind === "press") { await keyInTab(browser, tab.session, action); continue; }
+      const hit = await clickInTab(browser, tab.session, action);
+      if (hit) pressings.push(hit);
+      await sleep(300);
+    }
+    if (!job.actions || !job.actions.length) {
+      for (const field of Array.isArray(job.fields) ? job.fields.slice(0, 40) : []) {
+        if (!field || !field.selector) continue;
+        if (field.press === "enter") await keyInTab(browser, tab.session, { key: "Enter" });
+      }
+    }
+    // A press can open a navigation or a dialog: let the tab finish before the
+    // document is read, or Veyra receives the page the click left behind.
+    await sleep(500);
+    await waitForDocument(browser, tab.session, { settleMs, timeoutMs: Math.min(timeoutMs, 15000) }).catch(() => null);
+    const dom = await browser.devtools.send("Runtime.evaluate", {
+      expression: "'<!doctype html>\\n' + document.documentElement.outerHTML",
+      returnByValue: true
+    }, tab.session);
+    const html = String(dom && dom.result && dom.result.value || "");
+    const where = await browser.devtools.send("Runtime.evaluate", { expression: "location.href", returnByValue: true }, tab.session).catch(() => null);
+    const finalUrl = String(where && where.result && where.result.value || job.url);
+    const cookieResult = await browser.devtools.send("Network.getAllCookies", {}, tab.session).catch(() => null);
+    const host = target.hostname.replace(/^www\./, "");
+    const cookies = (cookieResult && cookieResult.cookies || []).filter(cookie => {
+      const domain = String(cookie.domain || "").replace(/^\./, "");
+      return domain === host || host.endsWith(`.${domain}`);
+    });
+    rememberCookies(target.hostname, cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
+    tab.at = Date.now();
+    respond(job.url, 200, html.length, Date.now() - started);
+    say(`✓   pressed ${pressings.map(p => p.label || `${p.x},${p.y}`).join(", ") || "the page"} in this computer's browser`);
+    return {
+      id: job.id,
+      status: 200,
+      statusText: "OK",
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bodyB64: Buffer.from(html || "<!doctype html><title>Empty</title>").toString("base64"),
+      acted: pressings,
+      finalUrl,
+      cookies: cookies.map(cookie => ({ name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path || "/", secure: !!cookie.secure }))
+    };
+  } catch (error) {
+    say(`!   this computer's browser could not act on ${target.hostname}: ${error && error.message || error}`);
+    actingTabs.delete(key);
+    return { id: job.id, error: "This computer's browser could not press that.", errorCode: "DEVICE_RELAY_ACT_FAILED" };
   }
 }
 
@@ -1138,7 +1392,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output

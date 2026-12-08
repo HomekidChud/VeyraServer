@@ -2587,6 +2587,76 @@ function searchLaneFor(req, base) {
   return lane ? { service: lane, viaRelay: true } : { service: base, viaRelay: false };
 }
 
+// Press a page in the visitor's own relay browser.
+//
+// A relay renders a document for Veyra to display, but a consent wall or a
+// sign-up form is not part of that document: its buttons act on the browser
+// that opened it. Rather than posting the click from Veyra's address (or
+// leaving a button that does nothing), the app asks the relay to press the same
+// point in the tab it already has, fills it with what the visitor typed, and
+// re-fetches the page. The click, the consent cookie and the form post then all
+// belong to the visitor's computer. Only the owner of the session can ask:
+// a relay code and a session secret are both required.
+function relayActCodeFor(req, sid) {
+  if (RELAY_MODE === "fallback") return "";
+  if (!sid) return "";
+  const rec = sessionManager.peek(sid);
+  if (!rec || !sessionSecretMatches(req, rec)) return "";
+  const code = relayCodeFor(sid, rec);
+  return code && deviceEgress.connected(code) ? code : "";
+}
+app.post("/api/relay/act", async (req, res) => {
+  const sid = normalizeSessionId(req.body?.sid || req.query.sid || req.get("x-veyra-proxy-session") || "");
+  const code = relayActCodeFor(req, sid);
+  if (!code) {
+    return res.status(403).json({
+      ok: false, code: "RELAY_NOT_AVAILABLE",
+      error: "This page can only be pressed on your computer while your relay is connected to this session."
+    });
+  }
+  if (!deviceEgress.actCapable(code)) {
+    return res.status(503).json({
+      ok: false, code: "RELAY_CANNOT_ACT",
+      error: "Your relay is running, but without a browser it cannot press a page. Start it again with the browser enabled."
+    });
+  }
+  let target = "";
+  try {
+    target = normalizeUrl(String(req.body?.url || ""));
+    if (!target) return res.status(400).json({ ok: false, code: "INVALID_URL", error: "A valid public HTTP(S) URL is required." });
+    await assertPublicUrl(target);
+    const record = await deviceEgress.act(code, {
+      url: target,
+      actions: req.body?.actions,
+      fields: req.body?.fields,
+      viewport: req.body?.viewport,
+      settleMs: req.body?.settleMs,
+      sessionId: sid
+    });
+    const pressed = Array.isArray(record.acted) ? record.acted : [];
+    serverLog("info", "relay", `pressed ${pressed.map(hit => hit.label || `${hit.x},${hit.y}`).join(", ") || "a page"} on ${(() => { try { return new URL(target).host; } catch { return target; } })()}`);
+    res.json({
+      ok: true,
+      status: record.status || 200,
+      finalUrl: record.finalUrl || target,
+      acted: pressed,
+      bytes: record.buffer ? record.buffer.length : 0
+    });
+  } catch (error) {
+    const known = String(error?.code || "");
+    const status = known === "DEVICE_RELAY_ACT_EMPTY" || known === "INVALID_URL" ? 400
+      : known === "DEVICE_TARGET_REFUSED" || /^SSRF|PRIVATE_ADDRESS/.test(known) ? 403
+      : known === "DEVICE_RELAY_OFFLINE" || known === "DEVICE_RELAY_NO_ACT" ? 503
+      : known === "DEVICE_RELAY_TIMEOUT" || known === "DEVICE_RELAY_ACT_TIMEOUT" ? 504
+      : 502;
+    res.status(status).json({
+      ok: false,
+      code: /^[A-Z0-9_]{3,40}$/.test(known) ? known : "RELAY_ACT_FAILED",
+      error: String(error?.message || "Your computer could not press that.").slice(0, 300)
+    });
+  }
+});
+
 const acquisitionManager = new AcquisitionManager({
   assertPublicUrl,
   userAgent: CFG.userAgent,
@@ -3688,6 +3758,75 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   function shouldProxy(v){try{const u=new URL(unwrap(v));return /^https?:$/.test(u.protocol)}catch{return false}}
   function proxy(kind,u){const prefix=API_ORIGIN || location.origin;const base=prefix+(kind==='view'?'/api/view?url=':'/api/resource?url=')+encodeURIComponent(u);const from=encodeURIComponent(new URL(virtualUrl).href);return kind==='view'?base+'&sid='+encodeURIComponent(SESSION_ID)+(POPUP_FRAME?'&veyra_popup=1':'')+(watchPlayer?watchMarker(new URL(u,virtualUrl)):''):base+'&from='+from+'&sid='+encodeURIComponent(SESSION_ID)}
   function topPost(msg){try{window.top.postMessage(msg,'*')}catch{}}
+  // ── pressing this page on the visitor's computer ──
+  // A relay-rendered document can be read here but not driven: a consent wall
+  // or a sign-up form belongs to the tab on the visitor's computer, so a click
+  // in this copy changes nothing there. When the app arms this frame, the next
+  // click is reported with what was typed into the page, and the relay presses
+  // the same element in its own tab. A button that used to do nothing now does
+  // what it does on that computer, from that computer's address.
+  (function(){
+    var armed=false;
+    function selectorFor(el){
+      if(!el||el.nodeType!==1)return '';
+      try{
+        if(el.id&&/^[A-Za-z][-\\w]*$/.test(el.id))return '#'+el.id;
+        var parts=[],node=el;
+        while(node&&node.nodeType===1&&parts.length<6){
+          if(node.id&&/^[A-Za-z][-\\w]*$/.test(node.id)){parts.unshift('#'+node.id);break}
+          var name=String(node.nodeName||'').toLowerCase(),index=1,sib=node;
+          while((sib=sib.previousElementSibling)){if(sib.nodeName===node.nodeName)index++}
+          parts.unshift(name+':nth-of-type('+index+')');
+          node=node.parentElement;
+        }
+        var out=parts.join('>');
+        return out&&document.querySelector(out)===el?out:'';
+      }catch(e){return ''}
+    }
+    function fieldsHere(){
+      var out=[];
+      try{
+        var list=document.querySelectorAll('input,textarea,select');
+        for(var i=0;i<list.length&&out.length<40;i++){
+          var el=list[i],type=String(el.type||'').toLowerCase();
+          if(type==='hidden'||type==='submit'||type==='button'||type==='file'||type==='password'&&!el.value)continue;
+          var value=type==='checkbox'||type==='radio'?(el.checked?'on':''):String(el.value==null?'':el.value);
+          if(value==='')continue;
+          out.push({selector:selectorFor(el),value:String(value).slice(0,2000),index:i,order:i});
+        }
+      }catch(e){}
+      return out;
+    }
+    function labelOf(el){
+      try{return String((el&&(el.innerText||el.value||el.getAttribute&&(el.getAttribute('aria-label')||el.getAttribute('title')))||'')).replace(/\\s+/g,' ').trim().slice(0,120)}catch(e){return ''}
+    }
+    function onArmedClick(e){
+      if(!armed)return;
+      if(e.button&&e.button!==0)return;
+      armed=false;
+      try{document.documentElement.style.cursor=''}catch(err){}
+      try{e.preventDefault();e.stopPropagation();e.stopImmediatePropagation()}catch(err){}
+      try{
+        topPost({
+          type:'veyra:relay-act',url:CANONICAL,sessionId:SESSION_ID,
+          x:Math.round(e.clientX||0),y:Math.round(e.clientY||0),
+          selector:selectorFor(e.target),label:labelOf(e.target),
+          viewport:{width:innerWidth||0,height:innerHeight||0},
+          fields:fieldsHere()
+        });
+      }catch(err){}
+    }
+    window.addEventListener('message',function(e){
+      var d=e.data;if(!d||typeof d!=='object')return;
+      if(d.type!=='veyra:relay-act-mode')return;
+      armed=!!d.on;
+      try{document.documentElement.style.cursor=armed?'crosshair':''}catch(err){}
+      try{topPost({type:'veyra:relay-act-armed',url:CANONICAL,on:armed,sessionId:SESSION_ID})}catch(err){}
+    },true);
+    // Capture phase: the page's own handler must not fire, because the press is
+    // not happening in this document at all.
+    document.addEventListener('click',onArmedClick,true);
+  })();
   // Interactive security checks (Cloudflare Turnstile and other "prove you are
   // human" walls) are rendered by the site itself inside this frame. Report
   // them to the app so it can label the check clearly instead of leaving the

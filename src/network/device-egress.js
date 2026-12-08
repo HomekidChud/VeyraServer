@@ -212,6 +212,70 @@ class DeviceEgress {
     return !!this.caps.get(key)?.has("render");
   }
 
+  /**
+   * Does this relay press and type in the visitor's own browser?
+   *
+   * A rendered document can be displayed but not driven: a consent wall's
+   * button lives in the browser that opened it, not in the HTML Veyra was
+   * handed. A relay that can act keeps that tab and presses in it, so the
+   * click (and the cookie it earns) happens on the visitor's connection.
+   */
+  actCapable(code) {
+    const key = normalizeRelayCode(code);
+    if (!key) return false;
+    if (!this.connected(key)) return false;
+    return !!this.caps.get(key)?.has("act");
+  }
+
+  /**
+   * Press a point on a page in the visitor's own browser and return the page
+   * that results. The relay keeps the tab, so the next press lands in the same
+   * browser state instead of a fresh load.
+   */
+  async act(code, payload = {}) {
+    const key = normalizeRelayCode(code);
+    if (!key) throw Object.assign(new Error("A relay code is required."), { code: "DEVICE_RELAY_UNKNOWN" });
+    if (!this.connected(key)) throw Object.assign(new Error("That relay is not connected."), { code: "DEVICE_RELAY_OFFLINE" });
+    if (!this.actCapable(key)) throw Object.assign(new Error("That relay's browser cannot press a page. Start it with --browser on."), { code: "DEVICE_RELAY_NO_ACT" });
+    const actions = (Array.isArray(payload.actions) ? payload.actions : []).slice(0, 20).map(action => ({
+      kind: String(action?.kind || "click").slice(0, 12),
+      x: Number.isFinite(Number(action?.x)) ? Math.round(Number(action.x)) : undefined,
+      y: Number.isFinite(Number(action?.y)) ? Math.round(Number(action.y)) : undefined,
+      selector: String(action?.selector || "").slice(0, 400),
+      text: String(action?.text || "").slice(0, 200),
+      value: action?.value == null ? undefined : String(action.value).slice(0, 2000),
+      key: String(action?.key || "").slice(0, 24),
+      ms: Number.isFinite(Number(action?.ms)) ? Math.max(0, Math.min(Number(action.ms), 10000)) : undefined
+    }));
+    const fields = (Array.isArray(payload.fields) ? payload.fields : []).slice(0, 40).map((field, index) => ({
+      selector: String(field?.selector || "").slice(0, 400),
+      value: field?.value == null ? "" : String(field.value).slice(0, 2000),
+      index: Number.isFinite(Number(field?.index)) ? Math.max(0, Math.min(Number(field.index), 200)) : index,
+      press: field?.press === "enter" ? "enter" : ""
+    })).filter(field => field.selector);
+    const viewport = payload.viewport && typeof payload.viewport === "object"
+      ? { width: Math.max(320, Math.min(Number(payload.viewport.width) || 1280, 3840)), height: Math.max(240, Math.min(Number(payload.viewport.height) || 900, 2160)) }
+      : null;
+    if (!actions.length && !fields.length) {
+      throw Object.assign(new Error("Nothing to press."), { code: "DEVICE_RELAY_ACT_EMPTY" });
+    }
+    const job = {
+      id: crypto.randomUUID(),
+      kind: "act",
+      url: String(payload.url || ""),
+      actions,
+      fields,
+      viewport,
+      settleMs: Math.max(0, Math.min(Number(payload.settleMs) || 1500, 8000)),
+      timeoutMs: Math.max(this.timeoutMs, 75_000)
+    };
+    const record = await this.dispatch(this.agent(key), job);
+    this.markRenderHost(String(payload.sessionId || ""), (() => {
+      try { return new URL(job.url).hostname.replace(/^www\./, ""); } catch { return ""; }
+    })());
+    return record;
+  }
+
   capabilities(code) {
     const key = normalizeRelayCode(code);
     return key ? [...(this.caps.get(key) || [])] : [];
@@ -913,7 +977,12 @@ class DeviceEgress {
       status,
       statusText: String(result.statusText || "").slice(0, 120),
       headers: sanitizeResponseHeaders(result.headers),
-      buffer
+      buffer,
+      // An acted page names where the press left the tab, and which element the
+      // relay's browser actually pressed, so the app can say what happened
+      // instead of reloading and hoping.
+      ...(result.finalUrl ? { finalUrl: String(result.finalUrl).slice(0, 2048) } : {}),
+      ...(Array.isArray(result.acted) ? { acted: result.acted.slice(0, 20) } : {})
     };
   }
 
