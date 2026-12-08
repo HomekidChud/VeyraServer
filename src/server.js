@@ -2513,6 +2513,80 @@ const verticalSearch = createVerticalSearch({
   }
 });
 
+// Search through the visitor's own relay.
+//
+// A connected relay is this session's exit for pages, so a query typed in relay
+// mode must not reach Google or Bing from Veyra's address. A search request
+// names its proxy session (sid) and proves ownership with the session secret,
+// which is the only way a request may send work down someone's relay. Each
+// relay gets its own provider instances: caches, cooldowns and provider health
+// stay separate from the ones Veyra's own address uses.
+const relaySearchLanes = new Map();
+const RELAY_SEARCH_LANE_LIMIT = 6;
+function relaySearchLaneFor(code) {
+  const key = normalizeRelayCode(code);
+  if (!key || !deviceEgress.connected(key)) return null;
+  const existing = relaySearchLanes.get(key);
+  if (existing) { existing.at = Date.now(); return existing; }
+  const upstreamFetch = deviceEgress.fetchFor(key);
+  const lane = { at: Date.now() };
+  lane.web = createWebSearch({
+    fetchText: async (url, opts = {}) => {
+      const r = await fetchBuffer(url, {
+        headers: opts.headers || {}, accept: opts.accept || "application/json",
+        timeout: opts.timeoutMs || 12000, signal: opts.signal, retries: 0,
+        limit: 2 * 1024 * 1024, maxRedirects: opts.maxRedirects, userAgent: opts.userAgent,
+        upstreamFetch, deviceEgress: true, noCache: true
+      });
+      return { ok: r.ok && !r.truncated, status: r.status, text: r.body.toString("utf8"), finalUrl: r.finalUrl, retryAfterMs: r.retryAfterMs };
+    },
+    env: process.env,
+    log: (level, source, message) => serverLog(level, source, message)
+  });
+  lane.vertical = createVerticalSearch({
+    webSearch: (query, opts) => lane.web.search(query, opts),
+    fetchIndiaCatalog,
+    indexedImages: localImageSearch,
+    indexedVideos: localVideoSearch,
+    indexedProducts: (q, offset, limit, region) => localSearch(q, offset, limit, { region, topical: true, requireTerms: true, onlyIndianProducts: true }),
+    fetchText: async (url, opts) => {
+      const r = await fetchBuffer(url, {
+        method: opts.method, body: opts.body, headers: opts.headers, accept: opts.accept || "application/json",
+        timeout: opts.timeoutMs, signal: opts.signal, retries: 0, maxRedirects: 0, limit: 1024 * 1024,
+        userAgent: `VeyraSearch/${VEYRA_VERSION} (+https://github.com/HomekidChud/VeyraServer)`,
+        upstreamFetch, deviceEgress: true, noCache: true
+      });
+      return { ok: r.ok && !r.truncated, status: r.status, text: r.body.toString("utf8"), retryAfterMs: r.retryAfterMs };
+    }
+  });
+  relaySearchLanes.set(key, lane);
+  while (relaySearchLanes.size > RELAY_SEARCH_LANE_LIMIT) {
+    const oldest = [...relaySearchLanes.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!oldest || oldest[0] === key) break;
+    relaySearchLanes.delete(oldest[0]);
+  }
+  return lane;
+}
+// Which relay, if any, should carry this search. Empty means Veyra's own
+// address. relay=0 lets the client opt out while keeping the relay for pages.
+function relaySearchCodeFor(req) {
+  if (RELAY_MODE === "fallback") return "";
+  if (String(req.query.relay || "") === "0") return "";
+  const sid = normalizeSessionId(req.query.sid || req.query.sessionId || req.get("x-veyra-proxy-session") || "");
+  if (!sid) return "";
+  const rec = sessionManager.peek(sid);
+  if (!rec || !sessionSecretMatches(req, rec)) return "";
+  if (rec.prefs?.relayOnly === false) return "";
+  const code = relayCodeFor(sid, rec);
+  return code && deviceEgress.connected(code) ? code : "";
+}
+function searchLaneFor(req, base) {
+  const code = relaySearchCodeFor(req);
+  if (!code) return { service: base, viaRelay: false };
+  const lane = relaySearchLaneFor(code);
+  return lane ? { service: lane, viaRelay: true } : { service: base, viaRelay: false };
+}
+
 const acquisitionManager = new AcquisitionManager({
   assertPublicUrl,
   userAgent: CFG.userAgent,
@@ -8216,6 +8290,11 @@ app.get('/api/search/web', async (req, res) => {
     const lang = String(req.query.lang || "en").slice(0, 35);
     const limit = Math.min(CFG.maxSearchResults, Math.max(1, Math.floor(Number(req.query.limit || 20)) || 20));
     const started = Date.now();
+    // Relay mode sends the query down the visitor's relay; the local index and
+    // the rest of this handler are unchanged, only the upstream transport.
+    const lane = app.locals.veyraWebSearch ? null : searchLaneFor(req, null);
+    const searchService = app.locals.veyraWebSearch || lane?.service?.web || webSearch;
+    const viaRelay = !app.locals.veyraWebSearch && !!lane?.viaRelay;
     const scope = parseSiteScope(q);
     const privacy = searchPrivacy(req.query.privacy);
     if (scope.invalid) return res.json({ ok: true, results: [], provider: "none", siteFilter: { invalid: true }, more: false, source: "web", responseTimeMs: Date.now() - started });
@@ -8249,7 +8328,7 @@ app.get('/api/search/web', async (req, res) => {
       if (!domain || req.query.incognito === "1") results = results.map(({ media, ...row }) => row);
       return res.json({ ok: true, ...publicResult, results, ...(direct ? { status: "ok", provider: !result.provider || result.provider === "none" ? "veyra-navigation" : result.provider } : {}),
         ...(wantsGoogle ? { preferredEngine: "google", googleIncluded: results.some(row => row.source === "google" || row.providers?.includes("google")) } : {}),
-        matchModel: matchModelVersion, ...(scope.active ? { total: null, siteFilter: { include: scope.include, exclude: scope.exclude } } : {}), source: "web", responseTimeMs: Date.now() - started });
+        matchModel: matchModelVersion, ...(scope.active ? { total: null, siteFilter: { include: scope.include, exclude: scope.exclude } } : {}), source: "web", viaRelay, responseTimeMs: Date.now() - started });
     };
     if (feed && (!Number.isSafeInteger(offset) || offset > WEB_FEED_INDEX_OFFSET + CFG.maxIndexDocs || (offset < WEB_FEED_INDEX_OFFSET && offset % WEB_FEED_STEP))) return respondError(res, 400, "Invalid search feed offset.", "INVALID_SEARCH_OFFSET");
     if (feed && selected && offset >= WEB_FEED_INDEX_OFFSET) return respondError(res, 400, "Index offsets are not available for an explicit engine.", "INVALID_SEARCH_OFFSET");
@@ -8259,7 +8338,7 @@ app.get('/api/search/web', async (req, res) => {
     const references = !selected && !offset ? referenceResults(scope, Math.min(3, limit)) : [];
     const inScope = row => allowsSearchResult(privacy, row) && canonicalKey(row.url) && allowsSiteUrl(scope, row.url) && (!row.canonicalUrl || allowsSiteUrl(scope, row.canonicalUrl));
     const [result, discovered] = await Promise.all([
-      (app.locals.veyraWebSearch || webSearch).search(q, { offset, limit, engine: selected, preferGoogle: wantsGoogle, domainBrowse: !!domain, lang, region: req.query.region,
+      searchService.search(q, { offset, limit, engine: selected, preferGoogle: wantsGoogle, domainBrowse: !!domain, lang, region: req.query.region,
         signal: request.signal, noCache: isPrivate || !CFG.globalCacheEnabled, feed, reference: true,
         privateSearch: req.query.incognito === "1" }).catch(error => {
         if (!firstSourcePage && !references.length && !homepage) throw error;
@@ -8360,7 +8439,9 @@ app.get("/api/search/vertical", async (req, res) => {
   const request = requestAbortSignal(req, res);
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(type === "all" ? 12000 : 9000)]);
-    const service = app.locals.veyraVerticalSearch || verticalSearch;
+    const lane = app.locals.veyraVerticalSearch ? null : searchLaneFor(req, null);
+    const service = app.locals.veyraVerticalSearch || lane?.service?.vertical || verticalSearch;
+    const viaRelay = !app.locals.veyraVerticalSearch && !!lane?.viaRelay;
     const options = { page, provider, lang: req.query.lang, region: req.query.region, signal, noCache: req.veyraPrivateTraffic || req.query.incognito === "1" || !CFG.globalCacheEnabled, preview: type === "all", requireThumbnail: thumbnailPreview, domainBrowse: !!domain, privateSearch: req.query.incognito === "1" };
     const scope = parseSiteScope(q);
     const privacy = searchPrivacy(req.query.privacy);
@@ -8374,9 +8455,9 @@ app.get("/api/search/vertical", async (req, res) => {
     if (thumbnailPreview && options.privateSearch) return res.json({ ok: true, type, provider: "none", status: "empty", results: [], nextPage: null });
     if (type !== "all") {
       const result = withMatches(await service.search(type, q, options), type);
-      if (!thumbnailPreview) return res.json({ ok: true, ...result });
+      if (!thumbnailPreview) return res.json({ ok: true, ...result, viaRelay });
       return res.json({ ok: true, type, provider: result.provider, status: result.status,
-        results: result.results.filter(row => row.thumbnail).slice(0, 6), nextPage: null });
+        results: result.results.filter(row => row.thumbnail).slice(0, 6), nextPage: null, viaRelay });
     }
     let cursor = 0;
     const sections = Array(SEARCH_VERTICALS.length);
@@ -8389,7 +8470,7 @@ app.get("/api/search/vertical", async (req, res) => {
         } catch { sections[index] = { type: category, status: "unavailable", results: [] }; }
       }
     }));
-    res.json({ ok: true, type, sections: SEARCH_VERTICALS.map((category, index) => sections[index] || { type: category, status: "unavailable", results: [] }) });
+    res.json({ ok: true, type, sections: SEARCH_VERTICALS.map((category, index) => sections[index] || { type: category, status: "unavailable", results: [] }), viaRelay });
   } catch {
     if (!request.signal.aborted) respondError(res, 502, "This search category is temporarily unavailable.", "SEARCH_CATEGORY_ERROR");
   } finally { request.dispose(); }
