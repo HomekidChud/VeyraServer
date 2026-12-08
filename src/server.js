@@ -870,6 +870,10 @@ app.post('/api/session/:sid/relay/pair', async (req, res) => {
   }
   const verdict = await relayAccessFor(req.body?.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
+  // Pairing is the visitor choosing a relay again, so an earlier Disconnect no
+  // longer keeps this session away from it.
+  const bound = sessionManager.peek(sid);
+  if (bound) bound.relayOff = false;
   deviceEgress.pairSession(sid, verdict.code);
   // The relay is now this session's exit, so any hosted Chromium tab it was
   // already driving is closed: a page rendered in Veyra's browser would defeat
@@ -880,6 +884,32 @@ app.post('/api/session/:sid/relay/pair', async (req, res) => {
   }
   res.setHeader('cache-control', 'no-store');
   res.json({ ok: true, code: verdict.code, paired: true, status: deviceEgress.status(verdict.code) });
+});
+// Letting go of a relay is the visitor's decision, and it is not the same as
+// revoking it: the program on their computer may still be running for their
+// account, and re-connecting should not need a new command. Disconnecting only
+// ends this session's binding, so the next request goes wherever the session's
+// own settings say, and the identity stays alive for a later pairing.
+app.post('/api/session/:sid/relay/unpair', async (req, res) => {
+  const sid = normalizeSessionId(req.params.sid);
+  const rec = sid ? sessionManager.peek(sid) : null;
+  if (!sid || !rec) return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  // This route sits above the legacy session-secret gate (it has to, so the
+  // versioned router can rewrite to it), so it checks the secret itself rather
+  // than letting a session id alone unpair a relay.
+  if (!sessionSecretMatches(req, rec)) {
+    return respondError(res, 403, "This Veyra session needs its session secret. Reload Veyra to start a fresh session.", "SESSION_SECRET_REQUIRED");
+  }
+  deviceEgress.unpairSession(sid);
+  rec.relayCode = '';
+  rec.relaySecret = '';
+  rec.relayPermanent = false;
+  // Remember that this was a decision, not a lost relay: without the flag the
+  // next Settings visit would silently attach the account identity again and
+  // the visitor's Disconnect would never hold.
+  rec.relayOff = true;
+  res.setHeader('cache-control', 'no-store');
+  res.json({ ok: true, unpaired: true });
 });
 // Legacy (unversioned) session routes still work, but only with the session
 // secret. A session id alone must never read a cookie jar or drive a session.
@@ -3135,6 +3165,32 @@ function looksLikeBlockPage(result) {
   const text = body.toString("utf8", 0, 20000);
   if (!/<html|<!doctype/i.test(text)) return false;
   return BLOCK_PAGE_SIGNALS.some(re => re.test(text));
+}
+// A refused image, font or tracker does not stop a page from working, so it
+// never becomes an error strip over a page that otherwise loaded. The decision
+// is made on what the page asked for (its Sec-Fetch-Dest / Accept) and on the
+// file's own extension, because a challenge page answers with text/html.
+const COSMETIC_ASSET_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|m4a|vtt)(?:$|[?#])/i;
+function isCosmeticAsset(url, headers) {
+  try {
+    const dest = String(headers?.get?.("sec-fetch-dest") || "").toLowerCase();
+    if (dest === "image" || dest === "font" || dest === "audio" || dest === "video" || dest === "track") return true;
+    const accept = String(headers?.get?.("accept") || "").toLowerCase();
+    if (accept && !/\*\/\*|json|javascript|wasm|octet-stream|text\/plain|text\/css|xml/.test(accept)
+        && /^(?:image|font|audio|video)\//.test(accept)) return true;
+  } catch {}
+  try { return COSMETIC_ASSET_RE.test(new URL(url).pathname); } catch { return COSMETIC_ASSET_RE.test(String(url || "")); }
+}
+// The same Sec-Fetch-Dest the page's own loader would send, so the retry looks
+// like a subresource request from the document instead of a bare proxy GET.
+function assetDestinationFor(url) {
+  const path = (() => { try { return new URL(url).pathname; } catch { return String(url || ""); } })();
+  if (/\.(?:m?js|jsx|ts)(?:$|[?#])/i.test(path)) return "script";
+  if (/\.css(?:$|[?#])/i.test(path)) return "style";
+  if (/\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)(?:$|[?#])/i.test(path)) return "image";
+  if (/\.(?:woff2?|ttf|otf|eot)(?:$|[?#])/i.test(path)) return "font";
+  if (/\.(?:json|wasm|data|br|gz|unityweb|bin)(?:$|[?#])/i.test(path)) return "empty";
+  return "empty";
 }
 function deviceRefused(result) {
   const status = Number(result?.status || 0);
@@ -7296,8 +7352,8 @@ app.get('/api/session/:sid/relay', async (req, res) => {
   if (!rec) return respondError(res, 404, "Session not found.", "SESSION_NOT_FOUND");
   // A signed-in visitor's relay is permanent: attach the account identity on
   // first look, so sessions created before this existed are upgraded in place.
-  if (rec.userId && !rec.incognito && !rec.relayPermanent) await relayIdentities.ready;
-  if (rec.userId && !rec.incognito && !rec.relayPermanent) {
+  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff) await relayIdentities.ready;
+  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff) {
     const identity = relayIdentities.forUser(rec.userId, { role: rec.role || 'user' });
     if (identity) {
       rec.relayCode = identity.code;
@@ -7306,7 +7362,11 @@ app.get('/api/session/:sid/relay', async (req, res) => {
       deviceEgress.pairSession(sid, identity.code);
     }
   }
-  if (!rec.relayCode || !rec.relaySecret) return respondError(res, 409, "This session has no relay identity.", "RELAY_NOT_ISSUED");
+  if (!rec.relayCode || !rec.relaySecret) {
+    return respondError(res, 409,
+      rec.relayOff ? "You disconnected this session's relay. Connect one to carry this session again." : "This session has no relay identity.",
+      rec.relayOff ? "RELAY_DISCONNECTED" : "RELAY_NOT_ISSUED");
+  }
   res.json({
     ok: true,
     code: rec.relayCode,
@@ -9995,10 +10055,47 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // A site's bot protection can also answer a proxied *asset* with its block
   // page instead of the file (poxel.io's Unity payload is the canonical case:
   // the page paints, the game data 403s, and the page silently stalls at
-  // "93%"). Nothing here can fetch that file — the refusal is made on this
-  // network address — so flag it and let the frame tell the app to explain it.
-  if (mode === "resource" && !download && (result.status === 403 || result.status === 503) &&
-      /html/i.test(result.contentType || "")) {
+  // "93%"). Before telling the visitor the site refused its own files, ask for
+  // the file the way the page itself would: a bare proxied GET of a script or
+  // a wasm payload often carries no Referer and no Sec-Fetch-* trio, and bot
+  // protection scores exactly that shape as a bot. One browser-shaped retry
+  // turns most of these refusals into the file the loader is waiting for, and
+  // only a refusal that survives it is reported.
+  // A relay is the session's exit, so nothing is fetched from Veyra's address
+  // to "help" it: a relayed answer that was already refused is final.
+  const assetRetryAllowed = !result.viaDevice && !relayActiveFor(sid, sessionManager.peek(sid));
+  const blockedAsset = mode === "resource" && !download && assetRetryAllowed &&
+    (result.status === 403 || result.status === 503) && /html/i.test(result.contentType || "");
+  let assetLifted = false;
+  if (blockedAsset) {
+    const retryHeaders = new Headers(headers);
+    retryHeaders.set("accept", "*/*");
+    retryHeaders.delete("accept-language");
+    try { retryHeaders.set("referer", new URL(canonical).origin + "/"); } catch {}
+    if (!retryHeaders.has("sec-fetch-site")) retryHeaders.set("sec-fetch-site", "same-origin");
+    if (!retryHeaders.has("sec-fetch-mode")) retryHeaders.set("sec-fetch-mode", "no-cors");
+    if (!retryHeaders.has("sec-fetch-dest")) retryHeaders.set("sec-fetch-dest", assetDestinationFor(canonical));
+    const retried = await (app.locals.veyraProxyFetchBuffer || fetchCached)(canonical, {
+      method: "GET", headers: retryHeaders, referrer: sourceUrl || canonical,
+      sessionId: sid, requestId: req.veyraRequestId,
+      userAgent: sessionManager.chromiumUaFor(sid, canonical) || String(req.get("User-Agent") || "").slice(0, 2000) || undefined,
+      limit: CFG.maxProxyBodyBytes, retries: 0, noCache: true,
+      timeout: CFG.requestTimeoutMs, bodyTimeoutMs: CFG.bodyTimeoutMs
+    }).catch(() => null);
+    if (retried && retried.status >= 200 && retried.status < 300 && !/html/i.test(retried.contentType || "")) {
+      result = retried;
+      assetLifted = true;
+      res.setHeader("X-Veyra-Asset-Lifted", "browser-shaped");
+    }
+  }
+  // Still refused: only a page-critical file (a script, engine payload, data
+  // archive or stylesheet) stops the page from working. A refused image, font
+  // or tracker is cosmetic, and reporting it covered a working page with an
+  // error strip.
+  const refusedCritical = blockedAsset && !assetLifted && result.status !== 304 &&
+    (result.status === 403 || result.status === 503) && /html/i.test(result.contentType || "") &&
+    !isCosmeticAsset(canonical, headers);
+  if (refusedCritical) {
     res.setHeader("X-Veyra-Challenge", "resource-blocked");
     res.setHeader("X-Veyra-Canonical-URL", canonical);
   }
