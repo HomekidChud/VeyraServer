@@ -1045,26 +1045,73 @@ async function liftAssetInTab(job, target, requestHeaders, budgetMs) {
     if (fast) return fast;
     const key = `${job.id || "asset"}-${Date.now()}`;
     const fetchStarted = Date.now();
-    const answer = await browser.devtools.send("Runtime.evaluate", {
-      expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders), key }),
-      awaitPromise: true, returnByValue: true
-    }, tab.session, Math.max(20000, budgetMs)).catch(error => ({ __error: error }));
-    if (!answer || answer.__error) throw answer?.__error || new Error("the tab gave no answer");
-    const value = answer.result && answer.result.value;
-    if (!value || !value.ok) throw new Error(String(value && value.error || "the tab refused the request"));
-    const status = Number(value.status) || 0;
-    const total = Number(value.length) || 0;
+    // One fetch inside the tab, with the asset's own headers. Returned rather
+    // than thrown so a refusal can be retried against a fresh page load.
+    const fetchInTab = async (liftKey) => {
+      const answer = await browser.devtools.send("Runtime.evaluate", {
+        expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders), key: liftKey }),
+        awaitPromise: true, returnByValue: true
+      }, tab.session, Math.max(20000, budgetMs)).catch(error => ({ __error: error }));
+      if (!answer || answer.__error) throw answer?.__error || new Error("the tab gave no answer");
+      const value = answer.result && answer.result.value;
+      if (!value || !value.ok) throw new Error(String(value && value.error || "the tab refused the request"));
+      return value;
+    };
+    let value = await fetchInTab(key);
+    let status = Number(value.status) || 0;
+    let total = Number(value.length) || 0;
+    // A block inside the tab is usually the rule reacting to a page that has
+    // only just started loading: Cloudflare settles a fresh tab for a moment
+    // before it will serve its own build files to it. Stand the tab on the
+    // origin again and ask once more — poxel.io's 25 MB engine comes through on
+    // that second ask, while the same block would otherwise be reported as the
+    // site refusing its own file.
+    if ((status >= 400 || !total) && Date.now() - fetchStarted < budgetMs - 30000) {
+      await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(key), returnByValue: true }, tab.session, 5000).catch(() => {});
+      say(`    ${host} answered ${status || "nothing"} inside the tab — standing the tab on the origin and asking once more`);
+      await browser.devtools.send("Page.navigate", { url: `${target.origin}/` }, tab.session, 20000).catch(() => {});
+      await waitForReady(browser, tab.session, Math.min(20000, Math.max(5000, budgetMs - (Date.now() - fetchStarted)))).catch(() => {});
+      await sleep(1200);
+      const retryKey = `${key}-retry`;
+      value = await fetchInTab(retryKey);
+      status = Number(value.status) || 0;
+      total = Number(value.length) || 0;
+      if (status >= 400 || !total) {
+        await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(retryKey), returnByValue: true }, tab.session, 5000).catch(() => {});
+        say(`    ${host} answered ${status || "nothing"} inside the tab — leaving the original answer alone`);
+        liftFailed.set(host, Date.now());
+        return null;
+      }
+      // Read the retry's copy out; the first key was already dropped.
+      const headersRetry = {};
+      for (const [name, raw] of Object.entries(value.headers || {})) {
+        const lower = String(name).toLowerCase();
+        if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) continue;
+        headersRetry[lower] = String(raw);
+      }
+      if (total > MAX_BODY_BYTES) {
+        await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(retryKey), returnByValue: true }, tab.session, 5000).catch(() => {});
+        return tooLarge(job, total);
+      }
+      const retried = await readLiftedBody(browser, tab.session, retryKey, total, fetchStarted);
+      await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(retryKey), returnByValue: true }, tab.session, 5000).catch(() => {});
+      if (!retried.length || looksChallenged(retried, headersRetry, status)) {
+        liftFailed.set(host, Date.now());
+        return null;
+      }
+      liftFailed.delete(host);
+      say(`✓   ${host} — ${(retried.length / 1024).toFixed(1)} kB fetched inside the cleared tab in ${((Date.now() - fetchStarted) / 1000).toFixed(1)}s (second ask)`);
+      return {
+        status, statusText: String(value.statusText || "OK"), headers: headersRetry,
+        bodyB64: retried.toString("base64"), bytes: retried.length, lifted: true,
+        finalUrl: String(value.url || job.url).slice(0, 2048)
+      };
+    }
     const headers = {};
     for (const [name, raw] of Object.entries(value.headers || {})) {
       const lower = String(name).toLowerCase();
       if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) continue;
       headers[lower] = String(raw);
-    }
-    if (status >= 400 || !total) {
-      await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(key), returnByValue: true }, tab.session, 5000).catch(() => {});
-      say(`    ${host} answered ${status || "nothing"} inside the tab — leaving the original answer alone`);
-      liftFailed.set(host, Date.now());
-      return null;
     }
     // Refuse an impossible size before spending a minute reading it out.
     if (total > MAX_BODY_BYTES) {
