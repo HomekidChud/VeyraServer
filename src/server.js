@@ -10122,7 +10122,15 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const retryHeaders = new Headers(headers);
     retryHeaders.set("accept", "*/*");
     retryHeaders.delete("accept-language");
-    try { retryHeaders.set("referer", new URL(canonical).origin + "/"); } catch {}
+    // The page's own origin, not the file's URL: fetchCached writes
+    // `referrer` into the Referer header, so passing the canonical asset URL
+    // (which is what happened when the request carried no `from`) made the
+    // browser-shaped retry look exactly like the hotlink it was meant to stop
+    // being, and the block page came back a second time.
+    const retryReferrer = (() => {
+      try { return new URL(canonical).origin + "/"; } catch { return sourceUrl || ""; }
+    })();
+    retryHeaders.set("referer", retryReferrer);
     if (!retryHeaders.has("sec-fetch-site")) retryHeaders.set("sec-fetch-site", "same-origin");
     if (!retryHeaders.has("sec-fetch-mode")) retryHeaders.set("sec-fetch-mode", "no-cors");
     // The destination follows the file, not the caller: a Unity loader's fetch()
@@ -10141,7 +10149,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
         }
       : {};
     const retried = await (app.locals.veyraProxyFetchBuffer || fetchCached)(canonical, {
-      method: "GET", headers: retryHeaders, referrer: sourceUrl || canonical,
+      method: "GET", headers: retryHeaders, referrer: retryReferrer,
       sessionId: sid, requestId: req.veyraRequestId,
       userAgent: sessionManager.chromiumUaFor(sid, canonical) || String(req.get("User-Agent") || "").slice(0, 2000) || undefined,
       limit: CFG.maxProxyBodyBytes, retries: 0, noCache: true,

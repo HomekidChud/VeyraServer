@@ -40,7 +40,10 @@ subscriptions.describe = () => ({ plan: "admin", label: "Administrator", relay: 
     app.locals.veyraProxyFetchBuffer = async (target, options = {}) => {
       const dest = String(new URL(target).pathname);
       calls.push({ dest, referer: String(options.headers?.get?.("referer") || options.referrer || options.headers?.referer || ""), secDest: String(options.headers?.get?.("sec-fetch-dest") || options.headers?.["sec-fetch-dest"] || "") });
-      if (calls.length === 1) {
+      // The site only serves the file to a request that names the page as its
+      // Referer — the reason a bare fetch gets a block page in the first place.
+      const referer = String(options.headers?.get?.("referer") || options.headers?.referer || options.referrer || "");
+      if (!/^https:\/\/poxel\.io\/$/.test(referer)) {
         return { status: 403, finalUrl: target, contentType: "text/html", body: Buffer.from('<!doctype html><html><head><title>Access denied</title></head><body>Access denied | poxel.io used Cloudflare to restrict access</body></html>') };
       }
       return { status: 200, finalUrl: target, contentType: "application/javascript", body: Buffer.from("console.log('build');"), headers: {} };
@@ -55,7 +58,7 @@ subscriptions.describe = () => ({ plan: "admin", label: "Administrator", relay: 
     assert.match(assetBody.toString(), /console\.log\('build'\)/);
     assert.equal(asset.headers.get("x-veyra-asset-lifted"), "browser-shaped");
     assert.equal(calls.length, 2, "exactly one retry, even though the relay is the session's exit");
-    assert.match(calls[1].referer, /^https:\/\/poxel\.io\/?/, "the retry carries the Referer the page itself would send");
+    assert.equal(calls[1].referer, "https://poxel.io/", "the retry carries the page's own Referer, not the file's URL");
     assert.equal(calls[1].secDest, "script", "and the Sec-Fetch-Dest of a script");
 
     // The retry keeps the relay as the exit: no direct Veyra fetch is opened.
