@@ -57,6 +57,15 @@ assert.match(serverSource, /type:'veyra:relay-act',url:CANONICAL/,
   "the page reports the press to the app so the relay can do it");
 assert.match(serverSource, /document\.addEventListener\('click',onArmedClick,true\);/,
   "the click must be captured before the page's own handler acts on it");
+// A consent dialog is usually a frame of its own. A point inside that frame is
+// not a point in the page, so the press has to be lifted into the top page's
+// coordinates before it is replayed on the visitor's computer.
+assert.match(serverSource, /function pointInPage\(x,y\)\{[\s\S]*?px\+=r\.left;py\+=r\.top;/,
+  "a press inside a frame is reported in the top page's own coordinates");
+assert.match(serverSource, /x:where\.x,y:where\.y,viewport:where\.viewport/,
+  "the reported point and the page size the point belongs to travel together");
+assert.match(serverSource, /kids\[k\]\.postMessage\(d,'\*'\)/,
+  "arming the page must reach the frames a consent wall lives in");
 
 (async () => {
   const { app, deviceEgress } = require("../src/server");

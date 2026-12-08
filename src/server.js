@@ -3800,6 +3800,25 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     function labelOf(el){
       try{return String((el&&(el.innerText||el.value||el.getAttribute&&(el.getAttribute('aria-label')||el.getAttribute('title')))||'')).replace(/\\s+/g,' ').trim().slice(0,120)}catch(e){return ''}
     }
+    // A consent wall or a sign-up form is often not in the document at all: it
+    // is a frame of its own, sometimes a frame the site cannot reach across
+    // origins. A point in frame coordinates would land on the wrong thing in
+    // the tab on the visitor's computer, so the point is lifted into the top
+    // page's own coordinates, the space every copy of this page shares.
+    function pointInPage(x,y){
+      var px=x,py=y,w=window;
+      for(var guard=0;guard<20;guard++){
+        var fe=null;
+        try{fe=w.frameElement}catch(err){fe=null}
+        if(!fe||w===window.top)break;
+        var r=fe.getBoundingClientRect();
+        px+=r.left;py+=r.top;
+        w=w.parent;
+      }
+      var width=0,height=0;
+      try{width=w.innerWidth||0;height=w.innerHeight||0}catch(err){}
+      return {x:Math.round(px),y:Math.round(py),viewport:{width:width,height:height}};
+    }
     function onArmedClick(e){
       if(!armed)return;
       if(e.button&&e.button!==0)return;
@@ -3807,11 +3826,11 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       try{document.documentElement.style.cursor=''}catch(err){}
       try{e.preventDefault();e.stopPropagation();e.stopImmediatePropagation()}catch(err){}
       try{
+        var where=pointInPage(Number(e.clientX)||0,Number(e.clientY)||0);
         topPost({
           type:'veyra:relay-act',url:CANONICAL,sessionId:SESSION_ID,
-          x:Math.round(e.clientX||0),y:Math.round(e.clientY||0),
+          x:where.x,y:where.y,viewport:where.viewport,
           selector:selectorFor(e.target),label:labelOf(e.target),
-          viewport:{width:innerWidth||0,height:innerHeight||0},
           fields:fieldsHere()
         });
       }catch(err){}
@@ -3821,6 +3840,10 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       if(d.type!=='veyra:relay-act-mode')return;
       armed=!!d.on;
       try{document.documentElement.style.cursor=armed?'crosshair':''}catch(err){}
+      // A consent dialog in its own frame only reports a press if that frame is
+      // armed too, and the app can only reach the top frame of this page.
+      var kids=[];try{kids=Array.prototype.slice.call(window.frames)}catch(err){kids=[]}
+      for(var k=0;k<kids.length;k++){try{kids[k].postMessage(d,'*')}catch(err){}}
       try{topPost({type:'veyra:relay-act-armed',url:CANONICAL,on:armed,sessionId:SESSION_ID})}catch(err){}
     },true);
     // Capture phase: the page's own handler must not fire, because the press is

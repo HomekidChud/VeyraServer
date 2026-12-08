@@ -1131,7 +1131,8 @@ async function actPage(job) {
     rememberCookies(target.hostname, cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
     tab.at = Date.now();
     respond(job.url, 200, html.length, Date.now() - started);
-    say(`✓   pressed ${pressings.map(p => p.label || `${p.x},${p.y}`).join(", ") || "the page"} in this computer's browser`);
+    if (pressings.length) say(`✓   pressed ${pressings.map(p => p.label || `${p.x},${p.y}`).join(", ")} in this computer's browser`);
+    else say(`!   nothing to press on ${target.hostname} — the page did not show that control`);
     return {
       id: job.id,
       status: 200,
