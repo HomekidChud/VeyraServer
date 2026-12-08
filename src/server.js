@@ -759,6 +759,41 @@ app.get('/api/relay/status', async (req, res) => {
   res.json({ ...deviceEgress.status(verdict.code), plan: verdict.access.plan, relay: true, permanent: !!verdict.permanent, mode: RELAY_MODE, only: RELAY_MODE !== "fallback" && deviceEgress.connected(verdict.code) });
 });
 
+// The relay script itself, served by the deployment it talks to. A running relay
+// asks for this file, compares its hash with the copy it is running, and swaps
+// itself over when they differ — so a relay started once keeps picking up fixes
+// without the visitor restarting it by hand. Raw GitHub used to be the only
+// source, and its CDN cache made "push, wait for the edge" part of the workflow.
+const RELAY_SCRIPT_PATH = path.join(__dirname, "..", "relay", "veyra-relay.js");
+let relayScriptCache = { at: 0, mtimeMs: -1, text: "", version: "" };
+function readRelayScript() {
+  try {
+    const stat = fs.statSync(RELAY_SCRIPT_PATH);
+    if (stat.mtimeMs !== relayScriptCache.mtimeMs) {
+      const text = fs.readFileSync(RELAY_SCRIPT_PATH, "utf8");
+      relayScriptCache = {
+        at: Date.now(), mtimeMs: stat.mtimeMs, text,
+        version: crypto.createHash("sha256").update(text).digest("hex").slice(0, 12)
+      };
+    }
+    return relayScriptCache;
+  } catch { return { at: Date.now(), mtimeMs: -1, text: "", version: "" }; }
+}
+// A relay asks this one small question on a timer; the full script only comes
+// down when the answer says it changed.
+app.get("/api/relay/version", (req, res) => {
+  const script = readRelayScript();
+  res.setHeader("cache-control", "no-store");
+  res.json({ ok: true, version: script.version, url: `${req.protocol}://${req.get("host")}/relay/veyra-relay.js` });
+});
+app.get(["/relay/veyra-relay.js", "/relay/veyra-relay"], (req, res) => {
+  const script = readRelayScript();
+  if (!script.text) return respondError(res, 404, "This server has no relay script to hand out.", "RELAY_SCRIPT_MISSING");
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("content-type", "application/javascript; charset=utf-8");
+  res.setHeader("x-veyra-relay-version", script.version);
+  res.send(script.text);
+});
 // The relay prints this link once it is running so a second computer can join
 // the same session without typing the code. The code travels in the fragment,
 // which never reaches the server, so the page hands it to the app in the
