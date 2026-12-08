@@ -781,7 +781,14 @@ async function launchBrowser() {
     "--disable-blink-features=AutomationControlled", "--lang=en-GB",
     "--window-size=1280,900", "about:blank"
   ];
-  if (!BROWSER_VISIBLE) args.unshift("--headless=new", "--disable-gpu", "--mute-audio", "--hide-scrollbars");
+  if (!BROWSER_VISIBLE) {
+    // Headless Chrome announces itself in its own user agent ("HeadlessChrome"),
+    // and a managed challenge that reads that never finishes: it keeps the
+    // interstitial up until the relay gives up and reports "still shows a
+    // challenge". The relay already speaks as a desktop Chrome, so the quiet
+    // browser does too, and the challenge sees the same browser a window would be.
+    args.unshift(`--user-agent=${USER_AGENT}`, "--headless=new", "--disable-gpu", "--mute-audio", "--hide-scrollbars");
+  }
   const child = spawn(binary, args, { stdio: "ignore" });
   const stop = () => { try { child.kill(); } catch {} try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} };
   process.once("exit", stop);
@@ -841,6 +848,29 @@ function looksChallenged(body, headers = {}, status = 0) {
 
 function looksChallengedTitle(title) {
   return /just a moment|attention required|checking your browser|please wait/i.test(String(title || ""));
+}
+
+// A challenge that gave up, or a managed rule that answered instead of the
+// site. These are not pages: handing one back as "solved" is what made the
+// relay report a 27 kB document with zero cookies and then keep failing on the
+// files that page needs.
+function looksBlockedAnswer(body, title = "") {
+  const text = Buffer.isBuffer(body) ? body.subarray(0, 200000).toString("utf8") : String(body || "");
+  const head = `${String(title || "")}\n${text}`;
+  return /\baccess denied\b|used cloudflare to restrict access|\byou have been blocked\b|\berror 10[12]\d\b|cf-error-details|ray id:/i.test(head);
+}
+
+// A tab made through DevTools is not a tab somebody is looking at, and a window
+// the relay opens can land behind whatever the visitor has in front. A managed
+// challenge reads both: it wants a foreground tab that reports having focus. So
+// every tab the relay makes is activated, brought to the front and given focus
+// emulation — the difference between a window that is merely open and one the
+// site will accept an answer in.
+async function presentTab(browser, targetId, session) {
+  if (!browser) return;
+  if (targetId) await browser.devtools.send("Target.activateTarget", { targetId }).catch(() => {});
+  await browser.devtools.send("Emulation.setFocusEmulationEnabled", { enabled: true }, session).catch(() => {});
+  await browser.devtools.send("Page.bringToFront", {}, session).catch(() => {});
 }
 
 // A window is only possible on a desktop with a display; a Linux box reached
@@ -978,6 +1008,28 @@ async function waitForReady(browser, session, timeoutMs) {
   return false;
 }
 
+// "Complete" is not "cleared": a challenge page finishes loading and then its
+// script has to earn the right to the real document. Waiting for the title to
+// stop saying "Just a moment" (and for the clearance cookie to appear) is what
+// tells a lifted tab it may ask for the site's own files.
+async function waitOutChallenge(browser, session, timeoutMs) {
+  const deadline = Date.now() + Math.max(3000, timeoutMs);
+  let title = "";
+  while (Date.now() < deadline) {
+    const probe = await browser.devtools.send("Runtime.evaluate", {
+      expression: "({title: document.title || '', ready: document.readyState || '', cleared: /(?:^|;\\s*)cf_clearance=/.test(document.cookie || '')})",
+      returnByValue: true
+    }, session).catch(() => null);
+    const value = probe && probe.result && probe.result.value;
+    if (!value) { await sleep(400); continue; }
+    title = String(value.title || "");
+    const answered = value.ready === "complete" && title && !looksChallengedTitle(title) && !looksBlockedAnswer("", title);
+    if (answered || value.cleared) return true;
+    await sleep(500);
+  }
+  return false;
+}
+
 // One tab per host is shared by every file the page asks for, so two lifts at
 // once raced each other inside it: one navigated the tab while the other ran its
 // fetch, both failed, and the page got a challenge page for the files it needed.
@@ -1025,14 +1077,22 @@ async function liftAssetInTab(job, target, requestHeaders, budgetMs) {
       tab = { targetId: created.targetId, session: attached.sessionId, origin: "", at: Date.now() };
       await browser.devtools.send("Page.enable", {}, tab.session);
       await browser.devtools.send("Network.enable", {}, tab.session);
+      await presentTab(browser, tab.targetId, tab.session);
       liftTabs.set(host, tab);
       fresh = true;
     }
     // The tab has to stand on the asset's own origin: a fetch from anywhere
     // else is cross-origin and the browser blocks it before Cloudflare is asked.
     if (fresh || tab.origin !== target.origin) {
+      await presentTab(browser, tab.targetId, tab.session);
       await browser.devtools.send("Page.navigate", { url: `${target.origin}/` }, tab.session);
       await waitForReady(browser, tab.session, Math.min(20000, budgetMs));
+      // A tab that is still on the interstitial cannot fetch its own build
+      // files: every ask comes back as the challenge page, which the loader
+      // then parses as a wasm. Give the check the moment it needs first, and
+      // say so when it never clears instead of blaming the file.
+      const cleared = await waitOutChallenge(browser, tab.session, Math.min(15000, Math.max(4000, budgetMs / 4)));
+      if (!cleared) say(`!   ${host} — the tab is still on a browser check, so its files cannot be re-fetched yet`);
       tab.origin = target.origin;
       tab.at = Date.now();
     }
@@ -1259,17 +1319,25 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     const session = attached.sessionId;
     await browser.devtools.send("Page.enable", {}, session);
     await browser.devtools.send("Network.enable", {}, session);
+    await presentTab(browser, targetId, session);
     await browser.devtools.send("Page.navigate", { url }, session);
     const deadline = Date.now() + Math.max(5000, timeoutMs);
     let cleared = false;
     while (Date.now() < deadline) {
       await sleep(600);
       const probe = await browser.devtools.send("Runtime.evaluate", {
-        expression: "({title: document.title || '', ready: document.readyState || '', text: document.body ? document.body.innerText.length : 0})",
+        expression: "({title: document.title || '', ready: document.readyState || '', text: document.body ? document.body.innerText.length : 0, blocked: /access denied|used cloudflare to restrict access|you have been blocked|error 10[12]\\d/i.test((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 4000) : ''))})",
         returnByValue: true
       }, session).catch(() => null);
       const value = probe && probe.result && probe.result.value;
       if (!value) continue;
+      if (value.blocked) {
+        // A managed rule that answered instead of the site. Returning it would
+        // hand Veyra a block page as though the check had been passed, with no
+        // clearance for the files that page then asks for.
+        say(`!   ${new URL(url).hostname} answered with a block page in this browser — that is a rule on the site, not a check this computer can pass`);
+        return null;
+      }
       if (value.ready === "complete" && value.text > 0 && !looksChallengedTitle(value.title)) { cleared = true; break; }
     }
     if (!cleared) {
@@ -1349,6 +1417,7 @@ async function actingTab(key, url, viewport) {
   const session = attached.sessionId;
   await browser.devtools.send("Page.enable", {}, session);
   await browser.devtools.send("Network.enable", {}, session);
+  await presentTab(browser, created.targetId, session);
   await applyViewport(browser, session, viewport);
   const entry = { targetId: created.targetId, session, url: "", at: Date.now(), viewport: viewport || null };
   actingTabs.set(key, entry);
@@ -1983,7 +2052,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
