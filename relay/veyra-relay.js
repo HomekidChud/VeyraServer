@@ -1545,7 +1545,11 @@ async function pollOnce() {
   // page that needs a real browser rendered here instead of on Veyra's hosted
   // lane. Without this line the server has to assume plain fetching only.
   const caps = relayCaps();
-  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000${caps ? `&caps=${encodeURIComponent(caps)}` : ""}`;
+  // `script` is the build this process is running. The supervisor stamps it into
+  // the child's environment, so the server can show "up to date" without anyone
+  // reading a terminal — and prove that a self-update actually landed.
+  const build = process.env.VEYRA_RELAY_SOURCE || "";
+  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}`;
   const response = await fetch(url, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } });
   if (response.status === 204) return null;
   if ([401, 402, 410].includes(response.status)) throw await refusal(response);
