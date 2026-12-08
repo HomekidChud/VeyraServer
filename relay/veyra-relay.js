@@ -60,8 +60,19 @@ const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
 // One socket instead of a poll per request. Polling stays as the fallback.
 const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELAY_TUNNEL || "1"));
-const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 12 * 1024 * 1024);
+// A relayed answer is a whole response, and a game engine is not a document:
+// poxel.io ships a 25.4 MB wasm file and an 8.5 MB data archive, so the old
+// 12 MiB ceiling made it impossible to load. 64 MiB covers an ordinary engine
+// payload while still refusing something that would exhaust a small machine.
+const MAX_BODY_BYTES = Number(process.env.VEYRA_RELAY_MAX_BYTES || 64 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_TIMEOUT_MS || 20000);
+// Past this an answer is not sent as one WebSocket frame of base64 JSON: it is
+// posted to /api/relay/result as raw bytes with a small envelope, because a
+// 34 MB frame either gets refused or blocks every job queued behind it.
+const BIG_RESULT_BYTES = Number(process.env.VEYRA_RELAY_BIG_RESULT_BYTES || 6 * 1024 * 1024);
+// How long a request may spend fetching a large asset. The server asks for this
+// per job (`deadlineMs`); the default matches its asset budget.
+const ASSET_TIMEOUT_MS = Number(process.env.VEYRA_RELAY_ASSET_TIMEOUT_MS || 120000);
 // Sites negotiate a WebSocket differently for a browser than for a script, and
 // some (Cloudflare-fronted ones especially) refuse the upgrade outright without
 // a browser user-agent. Sockets carry the same one a page here would.
@@ -359,6 +370,54 @@ function closeSiteSocket(job) {
   return { __silent: true };
 }
 
+// How many plain fetches this computer is running right now, per host. A
+// browser solve is expensive and holds the machine's CPU, so it waits for the
+// fetches already in flight to that host to finish instead of starving them
+// into their own timeout — that is what made a page load, time out, then load.
+const inFlightByHost = new Map();
+function noteHost(name, delta) {
+  const next = (inFlightByHost.get(name) || 0) + delta;
+  if (next > 0) inFlightByHost.set(name, next);
+  else inFlightByHost.delete(name);
+}
+
+async function waitForHostIdle(name, ms, keep = 0) {
+  const deadline = Date.now() + Math.max(0, ms);
+  // `keep` is the caller's own fetch: it counts itself as in flight, so waiting
+  // for a count of zero would always burn the whole window.
+  while ((inFlightByHost.get(name) || 0) > keep && Date.now() < deadline) await sleep(120);
+}
+
+/** Read a response body up to a hard ceiling without buffering past it. */
+async function readCapped(response, cap) {
+  if (!response.body) return { buffer: Buffer.alloc(0) };
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value ? value.length : 0;
+    if (total > cap) {
+      try { await reader.cancel(); } catch {}
+      return { tooLarge: true, bytes: total };
+    }
+    if (value) chunks.push(Buffer.from(value));
+  }
+  return { buffer: Buffer.concat(chunks, total) };
+}
+
+function tooLarge(job, bytes) {
+  const size = (Number(bytes || 0) / (1024 * 1024)).toFixed(1);
+  const limit = (MAX_BODY_BYTES / (1024 * 1024)).toFixed(0);
+  say(`!   ${safeHostname(job.url)} — ${size} MB exceeds the ${limit} MB relay limit`);
+  return {
+    id: job.id,
+    error: `That file is ${size} MB, larger than the ${limit} MB this relay will carry.`,
+    errorCode: "DEVICE_RESPONSE_TOO_LARGE"
+  };
+}
+
 async function runJob(job) {
   if (job && job.kind === "stream-open") return openEventStream(job);
   if (job && job.kind === "stream-close") return closeEventStream(job);
@@ -370,8 +429,12 @@ async function runJob(job) {
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  // A large asset gets the server's own budget for it; a document keeps the
+  // short one, because a page that has not answered in 20 s is not going to.
+  const budgetMs = Math.max(5000, Math.min(Number(job.deadlineMs) || REQUEST_TIMEOUT_MS, 300000));
+  const timer = setTimeout(() => controller.abort(), budgetMs);
   const started = Date.now();
+  noteHost(target.hostname, 1);
   try {
     const requestHeaders = { ...(job.headers || {}) };
     // Always merge, never replace: this computer's jar carries the clearance a
@@ -389,8 +452,17 @@ async function runJob(job) {
       redirect: "manual",
       signal: controller.signal
     });
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > MAX_BODY_BYTES) return { id: job.id, error: "That page is too large to relay.", errorCode: "DEVICE_RESPONSE_TOO_LARGE" };
+    // A body declared bigger than the ceiling is refused before it is
+    // downloaded. Reading 25 MB only to throw it away is what looked like a
+    // tab that simply died with no answer at all.
+    const declared = Number(response.headers.get("content-length") || 0);
+    if (declared > MAX_BODY_BYTES) {
+      try { await response.body?.cancel(); } catch {}
+      return tooLarge(job, declared);
+    }
+    const read = await readCapped(response, MAX_BODY_BYTES);
+    if (read.tooLarge) return tooLarge(job, read.bytes);
+    const buffer = read.buffer;
     const headers = {};
     response.headers.forEach((value, name) => {
       const lower = String(name).toLowerCase();
@@ -404,26 +476,41 @@ async function runJob(job) {
     // check finish, and hand Veyra the finished document instead.
     const wantsDocument = /text\/html|application\/xhtml/i.test(String(requestHeaders.accept || job.headers?.accept || ""))
       || /text\/html/i.test(String(headers["content-type"] || ""));
-    if (wantsDocument && looksChallenged(buffer, headers, response.status)) {
-      const solved = await solveChallenge(job.url);
-      if (solved) {
-        rememberCookies(target.hostname, solved.cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
-        return {
-          id: job.id,
-          status: 200,
-          statusText: "OK",
-          headers: { "content-type": "text/html; charset=utf-8" },
-          bodyB64: Buffer.from(solved.html).toString("base64")
-        };
+    if (looksChallenged(buffer, headers, response.status)) {
+      if (wantsDocument) {
+        const solved = await solveChallenge(job.url);
+        if (solved) {
+          rememberCookies(target.hostname, solved.cookies.map(cookie => `${cookie.name}=${cookie.value}; Path=${cookie.path || "/"}`));
+          return {
+            id: job.id,
+            status: 200,
+            statusText: "OK",
+            headers: { "content-type": "text/html; charset=utf-8" },
+            bodyB64: Buffer.from(solved.html).toString("base64"),
+            bytes: Buffer.byteLength(solved.html)
+          };
+        }
+      } else {
+        // A subresource behind the same wall: the challenge is answered to this
+        // program as an HTML page, which the page's loader then parses as if it
+        // were a script or a wasm file. Re-fetch it inside the tab that already
+        // cleared the check — same origin, same cookies, same fingerprint — and
+        // hand back the bytes the loader is actually waiting for.
+        const lifted = await liftAssetInBrowser(job, target, requestHeaders, budgetMs);
+        if (lifted) {
+          respond(job.url, lifted.status, Buffer.byteLength(lifted.bodyB64, "base64"), Date.now() - started);
+          return { ...lifted, id: job.id };
+        }
       }
     }
-    return { id: job.id, status: response.status, statusText: response.statusText, headers, bodyB64: buffer.toString("base64") };
+    return { id: job.id, status: response.status, statusText: response.statusText, headers, bodyB64: buffer.toString("base64"), bytes: buffer.length };
   } catch (error) {
     const reason = controller.signal.aborted ? "timed out" : String(error && error.message || error);
     say(`!   ${target.hostname} — ${reason}`);
     return { id: job.id, error: reason, errorCode: controller.signal.aborted ? "DEVICE_RELAY_TIMEOUT" : "DEVICE_RELAY_ERROR" };
   } finally {
     clearTimeout(timer);
+    noteHost(target.hostname, -1);
   }
 }
 
@@ -662,12 +749,14 @@ class DevTools {
       }
     });
   }
-  send(method, params = {}, sessionId = "") {
+  send(method, params = {}, sessionId = "", timeoutMs = 30000) {
     const id = this.next++;
     return new Promise((resolve, reject) => {
+      // A page-context fetch of a 25 MB engine takes longer than a CDP call
+      // normally does, so the caller can widen the wait for that one call.
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new Error(`${method} timed out`));
-      }, 30000);
+      }, Math.max(1000, Number(timeoutMs) || 30000));
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -792,6 +881,149 @@ function solveChallenge(url) {
 function safeHostname(url) {
   try { return new URL(url).hostname; } catch { return ""; }
 }
+
+// ── challenged subresources ─────────────────────────────────────────────────
+// A Cloudflare-fronted site answers the document to a browser that solved the
+// check, then answers every script, wasm and data file behind it with "Just a
+// moment…" in HTML if the request came from a plain HTTP client. That HTML was
+// being handed back as if it were the payload, so the loader parsed garbage and
+// the engine never started. The challenge solver only ran for documents, so an
+// asset could never recover.
+//
+// The repair is to make the request from inside the tab that already has
+// clearance: same origin, same cookies, same TLS fingerprint as the request
+// that was allowed in the first place.
+const liftTabs = new Map(); // host -> { targetId, session, origin, at }
+const liftFailed = new Map(); // host -> timestamp of the last failed attempt
+const LIFT_RETRY_MS = 60_000;
+const LIFT_IDLE_MS = 10 * 60_000;
+
+const ASSET_FETCH_SCRIPT = args => `(async function(a){
+  try {
+    const r = await fetch(a.url, { credentials: 'include', cache: 'no-store', redirect: 'follow', headers: a.headers || {} });
+    const buf = new Uint8Array(await r.arrayBuffer());
+    const parts = [];
+    const chunk = 0x8000;
+    for (let i = 0; i < buf.length; i += chunk) parts.push(String.fromCharCode.apply(null, buf.subarray(i, i + chunk)));
+    const h = {};
+    try { r.headers.forEach(function (v, k) { h[k] = v; }); } catch (e) {}
+    return { ok: true, status: r.status, statusText: r.statusText, url: r.url, headers: h, bodyB64: btoa(parts.join('')) };
+  } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+})(${JSON.stringify(args)})`;
+
+// Headers a page is not allowed to set. The tab supplies them itself, and
+// handing fetch a `cookie` header only throws.
+function liftableHeaders(headers = {}) {
+  const out = {};
+  const forbidden = /^(?:cookie|referer|origin|host|connection|content-length|accept-encoding|transfer-encoding|te|upgrade|user-agent|sec-|proxy-)/i;
+  for (const [name, value] of Object.entries(headers)) {
+    if (forbidden.test(name)) continue;
+    if (typeof value !== "string" || !value || value.length > 2000) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+async function waitForReady(browser, session, timeoutMs) {
+  const deadline = Date.now() + Math.max(3000, timeoutMs);
+  while (Date.now() < deadline) {
+    const probe = await browser.devtools.send("Runtime.evaluate", {
+      expression: "({ready:document.readyState,url:location.href})", returnByValue: true
+    }, session).catch(() => null);
+    const value = probe && probe.result && probe.result.value;
+    if (value && value.ready === "complete") { await sleep(250); return true; }
+    await sleep(300);
+  }
+  return false;
+}
+
+async function liftAssetInBrowser(job, target, requestHeaders, budgetMs) {
+  if (!BROWSER_MODE) return null;
+  const host = target.hostname;
+  const failedAt = liftFailed.get(host);
+  if (failedAt && Date.now() - failedAt < LIFT_RETRY_MS) return null;
+  const browser = await ensureBrowser().catch(() => null);
+  if (!browser) return null;
+  // A solve holds the machine's CPU. Doing it while this host's own fetches are
+  // still in flight starves them into their timeouts, which is why a page used
+  // to work, then not work, then work again.
+  await waitForHostIdle(host, Math.min(6000, budgetMs), 1);
+  try {
+    let tab = liftTabs.get(host);
+    if (tab) {
+      const alive = await browser.devtools.send("Runtime.evaluate", { expression: "1", returnByValue: true }, tab.session).catch(() => null);
+      if (alive) tab.at = Date.now();
+      else { liftTabs.delete(host); tab = null; }
+    }
+    let fresh = false;
+    if (!tab) {
+      const created = await browser.devtools.send("Target.createTarget", { url: "about:blank" });
+      const attached = await browser.devtools.send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
+      tab = { targetId: created.targetId, session: attached.sessionId, origin: "", at: Date.now() };
+      await browser.devtools.send("Page.enable", {}, tab.session);
+      await browser.devtools.send("Network.enable", {}, tab.session);
+      liftTabs.set(host, tab);
+      fresh = true;
+    }
+    // The tab has to stand on the asset's own origin: a fetch from anywhere
+    // else is cross-origin and the browser blocks it before Cloudflare is asked.
+    if (fresh || tab.origin !== target.origin) {
+      await browser.devtools.send("Page.navigate", { url: `${target.origin}/` }, tab.session);
+      await waitForReady(browser, tab.session, Math.min(20000, budgetMs));
+      tab.origin = target.origin;
+      tab.at = Date.now();
+    }
+    const answer = await browser.devtools.send("Runtime.evaluate", {
+      expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders) }),
+      awaitPromise: true, returnByValue: true
+    }, tab.session, Math.max(20000, budgetMs)).catch(error => ({ __error: error }));
+    if (!answer || answer.__error) throw answer?.__error || new Error("the tab gave no answer");
+    const value = answer.result && answer.result.value;
+    if (!value || !value.ok) throw new Error(String(value && value.error || "the tab refused the request"));
+    const status = Number(value.status) || 0;
+    const bytes = Buffer.from(String(value.bodyB64 || ""), "base64");
+    const headers = {};
+    for (const [name, raw] of Object.entries(value.headers || {})) {
+      const lower = String(name).toLowerCase();
+      if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) continue;
+      headers[lower] = String(raw);
+    }
+    if (status >= 400 || !bytes.length || looksChallenged(bytes, headers, status)) {
+      // The tab is still being challenged, or this refusal was real. Remember
+      // it for a minute so a page with sixty blocked assets does not relaunch
+      // anything sixty times, and let the original answer through untouched.
+      liftFailed.set(host, Date.now());
+      return null;
+    }
+    liftFailed.delete(host);
+    // A tab left open keeps the clearance warm for the rest of the engine's
+    // files, but it must not keep a browser alive on a machine nobody watches.
+    for (const [name, entry] of liftTabs) {
+      if (Date.now() - entry.at > LIFT_IDLE_MS && name !== host) {
+        browser.devtools.send("Target.closeTarget", { targetId: entry.targetId }).catch(() => {});
+        liftTabs.delete(name);
+      }
+    }
+    if (bytes.length > MAX_BODY_BYTES) return tooLarge(job, bytes.length);
+    say(`✓   ${host} — ${(bytes.length / 1024).toFixed(1)} kB fetched inside the cleared tab`);
+    return {
+      status, statusText: String(value.statusText || "OK"), headers,
+      bodyB64: bytes.toString("base64"), bytes: bytes.length, lifted: true,
+      finalUrl: String(value.url || job.url).slice(0, 2048)
+    };
+  } catch (error) {
+    say(`!   ${host} — could not re-fetch that file inside this computer's browser (${error && error.message || error})`);
+    liftFailed.set(host, Date.now());
+    return null;
+  }
+}
+
+function closeLiftedTabs() {
+  const browser = browserState;
+  for (const tab of liftTabs.values()) browser?.devtools.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => {});
+  liftTabs.clear();
+}
+
 
 // What this program can do beyond plain fetching. `render` means the relay can
 // load a page in this computer's browser and hand back the finished document,
@@ -964,6 +1196,9 @@ function closeActingTabs() {
   const browser = browserState;
   for (const tab of actingTabs.values()) browser?.devtools.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => {});
   actingTabs.clear();
+  // Tabs kept to re-fetch challenged files are not presses; they close with
+  // the same sweep so a solved challenge does not leave a browser window open.
+  closeLiftedTabs();
 }
 
 async function waitForDocument(browser, session, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS } = {}) {
@@ -1079,11 +1314,15 @@ async function actPage(job) {
   const settleMs = Math.max(0, Math.min(Number(job.settleMs) || 1200, 8000));
   const timeoutMs = Math.max(BROWSER_TIMEOUT_MS, (Number(job.timeoutMs) || 0) - 15000);
   const key = `${job.relayCode || code}|${target.origin}${target.pathname}`;
-  const tab = await actingTab(key, job.url, job.viewport);
-  if (!tab) return { id: job.id, error: "This computer's browser could not open that page.", errorCode: "DEVICE_RELAY_ACT_FAILED" };
   const browser = browserState;
   const pressings = [];
+  // Opening the tab belongs inside the try: it can fail (a browser that will not
+  // start, a page that will not attach), and when it sat outside, the rejection
+  // travelled up to a tunnel that dropped it, so the press produced no answer at
+  // all and the visitor waited out the whole timeout for nothing.
   try {
+    const tab = await actingTab(key, job.url, job.viewport);
+    if (!tab) return { id: job.id, error: "This computer's browser could not open that page.", errorCode: "DEVICE_RELAY_ACT_FAILED" };
     if (tab.url !== job.url) {
       await browser.devtools.send("Page.navigate", { url: job.url }, tab.session);
       tab.url = job.url;
@@ -1141,12 +1380,19 @@ async function actPage(job) {
       bodyB64: Buffer.from(html || "<!doctype html><title>Empty</title>").toString("base64"),
       acted: pressings,
       finalUrl,
+      bytes: Buffer.byteLength(html || ""),
       cookies: cookies.map(cookie => ({ name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path || "/", secure: !!cookie.secure }))
     };
   } catch (error) {
     say(`!   this computer's browser could not act on ${target.hostname}: ${error && error.message || error}`);
     actingTabs.delete(key);
-    return { id: job.id, error: "This computer's browser could not press that.", errorCode: "DEVICE_RELAY_ACT_FAILED" };
+    return {
+      id: job.id,
+      // Say what actually failed: "could not press that" with no reason is the
+      // experience of a click that silently does nothing.
+      error: `This computer's browser could not press that: ${String(error && error.message || error).slice(0, 200)}`,
+      errorCode: "DEVICE_RELAY_ACT_FAILED"
+    };
   }
 }
 
@@ -1208,6 +1454,51 @@ async function answer(job, result) {
   if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
 }
 
+// A big answer does not travel as one WebSocket frame: base64 would inflate it
+// by a third and the frame would hold up every job queued behind it on the
+// tunnel. Past a few megabytes the body is posted here as raw bytes with a
+// small JSON envelope in a header, which the server turns straight into a job
+// result. Compression is skipped for a payload that already is compressed
+// (wasm, data archives, images): gzipping those only burns CPU.
+function isBigResult(result) {
+  if (!result || result.__silent) return false;
+  const bytes = Number(result.bytes) || Buffer.byteLength(String(result.bodyB64 || ""), "base64");
+  return bytes > BIG_RESULT_BYTES;
+}
+
+async function answerRaw(job, result) {
+  const body = Buffer.from(String(result.bodyB64 || ""), "base64");
+  const meta = { ...result };
+  delete meta.bodyB64;
+  delete meta.bytes;
+  const compress = body.length < 8 * 1024 * 1024;
+  const payload = compress ? zlib.gzipSync(body, { level: 6 }) : body;
+  const response = await fetch(`${server}/api/relay/result?code=${encodeURIComponent(code)}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/octet-stream",
+      ...(compress ? { "content-encoding": "gzip" } : {}),
+      "x-veyra-relay-answer": JSON.stringify(meta),
+      "x-veyra-relay-secret": secret
+    },
+    body: payload
+  });
+  if (!response.ok) throw new Error(`Server rejected the answer (${response.status})`);
+  say(`↑   ${(body.length / 1024).toFixed(1)} kB delivered over HTTP (too big for the tunnel frame)`);
+}
+
+/** Send one answer the way that fits it: frame if small, HTTP if not. */
+async function deliver(job, result) {
+  if (!result || result.__silent) return;
+  if (!isBigResult(result)) return answer(job, result);
+  try {
+    await answerRaw(job, result);
+  } catch (error) {
+    say(`!   could not deliver a large answer over HTTP (${error && error.message || error}) — trying the tunnel`);
+    await answer(job, result);
+  }
+}
+
 // A relay is not the property of one browsing session. A signed-in account's
 // identity is durable, and the program keeps polling after the session that
 // issued its code ends; a new session picks the same relay up. A 410 used to
@@ -1234,7 +1525,7 @@ async function poller(index) {
       }
       if (!job) continue;
       const result = await runJob(job);
-      if (!result || !result.__silent) await answer(job, result);
+      await deliver(job, result);
     } catch (error) {
       if (sessionGone(error)) { noteWaitingForSession(); await new Promise(resolve => setTimeout(resolve, 8000)); continue; }
       if (error instanceof RelayRefused && !refusalPrinted) {
@@ -1313,11 +1604,23 @@ async function runTunnel() {
           try { message = JSON.parse(text); } catch { return; }
           if (!message || message.type !== "job" || !message.job) return;
           runJob(message.job)
-            .then(result => {
+            .then(async result => {
               if (!result || result.__silent) return;
+              if (isBigResult(result)) { await deliver(message.job, result); return; }
               try { socket.send(JSON.stringify({ type: "result", result })); } catch {}
             })
-            .catch(() => {});
+            // A job that throws used to vanish here: the server then waited out
+            // its whole timeout, which is exactly the "clicked consent and
+            // nothing happened" experience. An error is still an answer.
+            .catch(error => {
+              const failure = {
+                id: message.job.id,
+                error: String(error && error.message || error || "The relay job failed.").slice(0, 300),
+                errorCode: String(error && error.code || "DEVICE_RELAY_ERROR")
+              };
+              try { socket.send(JSON.stringify({ type: "result", result: failure })); }
+              catch { deliver(message.job, failure).catch(() => {}); }
+            });
         }
       });
       // The server counts a relay as live only while it hears from it; a quiet
@@ -1393,7 +1696,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, liftableHeaders, isBigResult, MAX_BODY_BYTES };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output

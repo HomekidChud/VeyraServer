@@ -24,7 +24,10 @@ let WebSocketServer = null;
 try { ({ WebSocketServer } = require("ws")); } catch {}
 
 const TUNNEL_PATH = "/ws/device-relay";
-const MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
+// A frame is still bounded, but a big asset is not sent as one: past a few
+// megabytes the relay posts the answer over HTTP instead, because a 34 MB JSON
+// frame of base64 would either be refused here or block every job behind it.
+const MAX_PAYLOAD_BYTES = Number(process.env.RELAY_TUNNEL_MAX_PAYLOAD || 32 * 1024 * 1024);
 
 class RelayTunnel {
   constructor({ deviceEgress, authorize, log = () => {} } = {}) {
