@@ -898,18 +898,53 @@ const liftFailed = new Map(); // host -> timestamp of the last failed attempt
 const LIFT_RETRY_MS = 60_000;
 const LIFT_IDLE_MS = 10 * 60_000;
 
+// The tab fetches the file and keeps the bytes on the page; the relay then reads
+// them back in slices. One evaluate that handed back a 34 MB base64 string
+// stalled the protocol for minutes, and while it stalled the relay stopped
+// answering the server — which looked exactly like the relay had crashed. A few
+// megabytes per message keeps that connection responsive.
+const LIFT_READ_CHUNK = Number(process.env.VEYRA_RELAY_READ_CHUNK || 2 * 1024 * 1024);
 const ASSET_FETCH_SCRIPT = args => `(async function(a){
   try {
     const r = await fetch(a.url, { credentials: 'include', cache: 'no-store', redirect: 'follow', headers: a.headers || {} });
     const buf = new Uint8Array(await r.arrayBuffer());
-    const parts = [];
-    const chunk = 0x8000;
-    for (let i = 0; i < buf.length; i += chunk) parts.push(String.fromCharCode.apply(null, buf.subarray(i, i + chunk)));
     const h = {};
     try { r.headers.forEach(function (v, k) { h[k] = v; }); } catch (e) {}
-    return { ok: true, status: r.status, statusText: r.statusText, url: r.url, headers: h, bodyB64: btoa(parts.join('')) };
+    (window.__veyraLift = window.__veyraLift || {})[a.key] = buf;
+    return { ok: true, status: r.status, statusText: r.statusText, url: r.url, headers: h, length: buf.length };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 })(${JSON.stringify(args)})`;
+
+const LIFT_READ_EXPR = (key, offset, length) => `(function(k, o, n){
+  const all = window.__veyraLift && window.__veyraLift[k];
+  if (!all) return { ok: false };
+  const part = all.subarray(o, o + n);
+  let s = '';
+  for (let i = 0; i < part.length; i += 0x8000) s += String.fromCharCode.apply(null, part.subarray(i, i + 0x8000));
+  return { ok: true, b64: btoa(s), length: part.length };
+})(${JSON.stringify(key)}, ${Number(offset) || 0}, ${Number(length) || 0})`;
+
+const LIFT_DROP_EXPR = key => `(function(k){ if (window.__veyraLift) delete window.__veyraLift[k]; return true; })(${JSON.stringify(key)})`;
+
+async function readLiftedBody(browser, session, key, total, startedAt) {
+  const parts = [];
+  let offset = 0;
+  while (offset < total) {
+    const want = Math.min(LIFT_READ_CHUNK, total - offset);
+    const answer = await browser.devtools.send("Runtime.evaluate", {
+      expression: LIFT_READ_EXPR(key, offset, want), returnByValue: true
+    }, session, 120000);
+    const value = answer && answer.result && answer.result.value;
+    if (!value || !value.ok) throw new Error("the page let go of the file before it was read out");
+    const chunk = Buffer.from(String(value.b64 || ""), "base64");
+    if (!chunk.length) break;
+    parts.push(chunk);
+    offset += chunk.length;
+  }
+  const bytes = Buffer.concat(parts);
+  say(`    read ${(bytes.length / 1048576).toFixed(1)} MB back in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+  return bytes;
+}
 
 // Headers a page is not allowed to set. The tab supplies them itself, and
 // handing fetch a `cookie` header only throws.
@@ -997,28 +1032,42 @@ async function liftAssetInTab(job, target, requestHeaders, budgetMs) {
     }
     // Fast path: the tab just cleared this host, so its cookies (cf_clearance
     // and friends) make an ordinary request from this program the same request
-    // the tab itself would send. Shipping the bytes back through DevTools in
-    // 32 kB base64 slices is what made poxel's 25 MB engine take four minutes;
-    // with the tab's cookies it is a plain download. A challenge answer falls
-    // through to the in-tab fetch below.
+    // the tab itself would send. Carrying a 25 MB engine back through DevTools
+    // is what made it take four minutes; with the tab's cookies it is a plain
+    // download. A challenge answer falls through to the in-tab fetch below.
     const fast = await fetchLiftedWithCookies(browser, tab, job, target, requestHeaders, budgetMs).catch(() => null);
     if (fast) return fast;
+    const key = `${job.id || "asset"}-${Date.now()}`;
+    const fetchStarted = Date.now();
     const answer = await browser.devtools.send("Runtime.evaluate", {
-      expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders) }),
+      expression: ASSET_FETCH_SCRIPT({ url: job.url, headers: liftableHeaders(requestHeaders), key }),
       awaitPromise: true, returnByValue: true
     }, tab.session, Math.max(20000, budgetMs)).catch(error => ({ __error: error }));
     if (!answer || answer.__error) throw answer?.__error || new Error("the tab gave no answer");
     const value = answer.result && answer.result.value;
     if (!value || !value.ok) throw new Error(String(value && value.error || "the tab refused the request"));
     const status = Number(value.status) || 0;
-    const bytes = Buffer.from(String(value.bodyB64 || ""), "base64");
+    const total = Number(value.length) || 0;
     const headers = {};
     for (const [name, raw] of Object.entries(value.headers || {})) {
       const lower = String(name).toLowerCase();
       if (["content-length", "content-encoding", "transfer-encoding", "connection"].includes(lower)) continue;
       headers[lower] = String(raw);
     }
-    if (status >= 400 || !bytes.length || looksChallenged(bytes, headers, status)) {
+    if (status >= 400 || !total) {
+      await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(key), returnByValue: true }, tab.session, 5000).catch(() => {});
+      say(`    ${host} answered ${status || "nothing"} inside the tab — leaving the original answer alone`);
+      liftFailed.set(host, Date.now());
+      return null;
+    }
+    // Refuse an impossible size before spending a minute reading it out.
+    if (total > MAX_BODY_BYTES) {
+      await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(key), returnByValue: true }, tab.session, 5000).catch(() => {});
+      return tooLarge(job, total);
+    }
+    const bytes = await readLiftedBody(browser, tab.session, key, total, fetchStarted);
+    await browser.devtools.send("Runtime.evaluate", { expression: LIFT_DROP_EXPR(key), returnByValue: true }, tab.session, 5000).catch(() => {});
+    if (!bytes.length || looksChallenged(bytes, headers, status)) {
       // The tab is still being challenged, or this refusal was real. Remember
       // it for a minute so a page with sixty blocked assets does not relaunch
       // anything sixty times, and let the original answer through untouched.
@@ -1035,7 +1084,7 @@ async function liftAssetInTab(job, target, requestHeaders, budgetMs) {
       }
     }
     if (bytes.length > MAX_BODY_BYTES) return tooLarge(job, bytes.length);
-    say(`✓   ${host} — ${(bytes.length / 1024).toFixed(1)} kB fetched inside the cleared tab`);
+    say(`✓   ${host} — ${(bytes.length / 1024).toFixed(1)} kB fetched inside the cleared tab in ${((Date.now() - fetchStarted) / 1000).toFixed(1)}s`);
     return {
       status, statusText: String(value.statusText || "OK"), headers,
       bodyB64: bytes.toString("base64"), bytes: bytes.length, lifted: true,
@@ -1706,6 +1755,111 @@ async function runTunnel() {
   return connected;
 }
 
+// ---------------------------------------------------------------------------
+// Staying alive and staying current
+//
+// A relay is meant to be started once. Before this, every fix meant asking the
+// visitor to stop it and run the command again, and any crash in the middle of
+// a big download left it silently gone — the server simply stopped hearing from
+// it. So the process the visitor starts is now a small supervisor: it runs the
+// relay as a child, restarts it when it dies, and swaps it for a newly published
+// script when the server's copy changes. The only things that end it are a
+// deliberate stop and a refusal the visitor has to act on (no paid plan, or a
+// code that was revoked).
+const RELAY_UPDATE_MS = Number(process.env.VEYRA_RELAY_UPDATE_MS || 60000);
+const RELAY_RAW_URL = "https://raw.githubusercontent.com/HomekidChud/VeyraServer/main/relay/veyra-relay.js";
+const WORKER_MODE = process.env.VEYRA_RELAY_WORKER === "1";
+const EXIT_RESTART = 74; // worker was asked to step aside for a newer script
+const EXIT_STOP = 2;     // bad arguments: a supervisor must not loop on those
+const EXIT_REFUSED = 78; // server said no for a reason the visitor must fix
+
+async function fetchRelayScript() {
+  const sources = [`${server}/relay/veyra-relay.js`, RELAY_RAW_URL];
+  for (const url of sources) {
+    try {
+      const response = await fetch(url, { headers: { accept: "text/javascript", "cache-control": "no-cache" }, signal: AbortSignal.timeout(20000) });
+      if (!response.ok) continue;
+      const text = await response.text();
+      // A captive portal or an error page is not a relay script, and writing one
+      // to disk would break the next restart.
+      if (text.length < 5000 || !/function main\(/.test(text) || !/Veyra Relay/.test(text)) continue;
+      return { text, version: crypto.createHash("sha256").update(text).digest("hex").slice(0, 12) };
+    } catch { /* try the next source */ }
+  }
+  return null;
+}
+
+function workerFile(version) {
+  return path.join(os.tmpdir(), `veyra-relay-${version}.js`);
+}
+
+// The version a relay acts on is the hash of the bytes it downloaded, not a
+// number the server promises. Asking the small version endpoint first would be
+// cheaper, but then one disagreement between that number and the script it
+// serves would restart the relay on every tick, forever. About 80 kB a minute
+// is nothing next to a transfer loop.
+async function checkForUpdate(currentVersion) {
+  const latest = await fetchRelayScript();
+  return latest && latest.version !== currentVersion ? latest.version : "";
+}
+
+async function supervise() {
+  const args = process.argv.slice(2);
+  let version = "";
+  let file = "";
+  let child = null;
+  let stopping = false;
+  let backoff = 1000;
+  const stop = () => {
+    stopping = true;
+    if (child) { try { child.kill("SIGTERM"); } catch {} }
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  for (;;) {
+    if (stopping) return 0;
+    const latest = await fetchRelayScript();
+    if (latest && latest.version !== version) {
+      const target = workerFile(latest.version);
+      try {
+        fs.writeFileSync(target, latest.text, { mode: 0o600 });
+        file = target;
+        version = latest.version;
+      } catch { /* keep running the copy we have */ }
+    }
+    if (!file) {
+      if (!latest) { say("!   could not download the relay script — retrying"); await new Promise(r => setTimeout(r, 5000)); continue; }
+      continue;
+    }
+    const startedAt = Date.now();
+    child = spawn(process.execPath, [file, ...args], {
+      stdio: "inherit",
+      env: { ...process.env, VEYRA_RELAY_WORKER: "1", VEYRA_RELAY_SOURCE: version }
+    });
+    const updateTimer = setInterval(() => {
+      checkForUpdate(version).then(next => {
+        if (!next || stopping || !child) return;
+        say(`a newer relay script is live (${next}) — restarting on it, nothing to do on your side`);
+        try { child.kill("SIGTERM"); } catch {}
+      }).catch(() => {});
+    }, RELAY_UPDATE_MS);
+    updateTimer.unref?.();
+    const exitCode = await new Promise(resolve => {
+      child.once("exit", (code, signal) => resolve(code == null ? (signal === "SIGINT" ? 0 : EXIT_RESTART) : code));
+      child.once("error", () => resolve(EXIT_RESTART));
+    });
+    clearInterval(updateTimer);
+    child = null;
+    if (stopping) return 0;
+    if (exitCode === 0 || exitCode === EXIT_STOP || exitCode === EXIT_REFUSED) return exitCode === 0 ? 0 : 1;
+    const lived = Date.now() - startedAt;
+    if (lived > 60000) backoff = 1000;
+    say(`relay restarted itself after an unexpected stop (exit ${exitCode}) — retrying in ${(backoff / 1000).toFixed(0)}s`);
+    await new Promise(r => setTimeout(r, backoff));
+    backoff = Math.min(30000, backoff * 2);
+  }
+}
+
 async function main() {
   if (!/^[A-Za-z0-9_-]{12,64}$/.test(code) || !secret) {
     process.stderr.write([
@@ -1718,10 +1872,11 @@ async function main() {
       "  You can also pass --server if you run your own VeyraServer.",
       ""
     ].join("\n"));
-    process.exit(1);
+    process.exit(EXIT_STOP);
   }
   say(`Veyra Relay on ${os.hostname() || "this computer"} — paired as ${code.slice(0, 4)}…${code.slice(-4)}`);
   say(`server ${server} · ${TUNNEL_ENABLED ? "one tunnel connection" : `${POLLERS} connections`} · runs until you stop it (Ctrl+C)`);
+  say(`script ${process.env.VEYRA_RELAY_SOURCE || "local"} · updates and restarts itself when Veyra changes it — you never need to restart this`);
   if (BROWSER_MODE) {
     const found = findBrowser();
     say(found ? `challenge solver — ${found}` : "challenge solver none found — challenge pages will be shown unsolved");
@@ -1750,12 +1905,18 @@ async function main() {
       say(`temporary — this session's relay ends at ${new Date(health.expiresAt).toLocaleString()} (sign in for a permanent relay)`);
     }
   }
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => {
-      say("stopped — Veyra stops using this relay immediately");
-      process.exit(0);
-    });
-  }
+  // SIGINT is the visitor stopping it. SIGTERM arrives from the supervisor when
+  // a newer script is published, so the worker steps aside and lets it hand over
+  // to the new copy instead of reporting itself as stopped.
+  process.on("SIGINT", () => {
+    say("stopped — Veyra stops using this relay immediately");
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    if (WORKER_MODE) { say("a newer script is live — handing over, this relay stays paired"); process.exit(EXIT_RESTART); }
+    say("stopped — Veyra stops using this relay immediately");
+    process.exit(0);
+  });
   if (TUNNEL_ENABLED) {
     if (await runTunnel()) return;
     say("!   tunnel unavailable — falling back to polling");
@@ -1765,20 +1926,30 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES };
+module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output
 // and status 0 — it looked like the command simply did nothing. Node reports
 // those runs as argv[1] === "-".
 const fromStdin = process.argv[1] === "-";
+const isEntry = require.main === module || (fromStdin && !module.parent);
 
-if (require.main === module || (fromStdin && !module.parent)) {
+if (WORKER_MODE && isEntry) {
+  // One bad job must not take the relay down mid-page. The supervisor restarts a
+  // real crash; these are the noisy ones that used to kill the process outright.
+  process.on("unhandledRejection", error => say(`!   a background task failed (${error && error.message || error}) — staying connected`));
+  process.on("uncaughtException", error => say(`!   unexpected error (${error && error.message || error}) — staying connected`));
   main().catch(error => {
     if (error instanceof RelayRefused) {
       process.stderr.write(refusalMessage(error));
-      process.exit(1);
+      process.exit(EXIT_REFUSED);
     }
+    process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
+    process.exit(1);
+  });
+} else if (isEntry) {
+  supervise().then(code => process.exit(code)).catch(error => {
     process.stderr.write(`Veyra Relay stopped: ${error && error.message || error}\n`);
     process.exit(1);
   });
