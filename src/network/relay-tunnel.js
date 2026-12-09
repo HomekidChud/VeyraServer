@@ -94,7 +94,12 @@ class RelayTunnel {
       try { message = JSON.parse(String(data)); } catch { return; }
       if (!message || typeof message !== "object") return;
       if (message.type === "result" && message.result && message.result.id) {
-        this.deviceEgress.complete(code, message.result.id, message.result);
+        const accepted = this.deviceEgress.complete(code, message.result.id, message.result);
+        // The relay keeps an answer until it hears this. A tunnel that dies on
+        // the way back used to lose a page the visitor's browser had already
+        // drawn: the request then waited out its whole budget and the tab sat
+        // on "Loading…" for a page that existed. No ack, no forgetting.
+        if (accepted) { try { ws.send(JSON.stringify({ type: "ack", id: message.result.id })); } catch {} }
         return;
       }
       if (message.type === "ping") {

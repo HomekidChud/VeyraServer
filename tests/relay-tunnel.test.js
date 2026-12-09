@@ -19,9 +19,11 @@ const CODE = "tunneltest123456";
 
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/device-relay?code=${CODE}`, { headers: { "x-veyra-relay-secret": "s".repeat(32) } });
   const jobs = [];
+  const acks = [];
   socket.on("message", data => {
     const message = JSON.parse(String(data));
     if (message.type === "job") jobs.push(message.job);
+    if (message.type === "ack") acks.push(message.id);
   });
   await new Promise((resolve, reject) => { socket.on("open", resolve); socket.on("error", reject); });
 
@@ -35,6 +37,8 @@ const CODE = "tunneltest123456";
   }));
   const response = await answer;
   assert.equal(await response.text(), "<h1>tunnelled</h1>", "the answer comes back over the same socket");
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(acks, [jobs[0].id], "the server acknowledges an answer, so a relay knows it can let go of it");
   assert.equal(deviceEgress.status(CODE).tunnel, true, "status reports the tunnel");
 
   // Polling still works the moment the socket goes away.

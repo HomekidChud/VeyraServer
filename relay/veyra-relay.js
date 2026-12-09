@@ -1973,21 +1973,47 @@ async function runTunnel() {
     }
     connected = true;
     failures = 0;
+    // Kept so a socket that dies says how long it lived and who ended it: a
+    // proxy in the middle closes a quiet link with a code of its own, a lost
+    // network leaves no frame at all, and the two need different fixes.
+    const openedAt = Date.now();
+    let inbound = 0;
     say("tunnel open — jobs arrive on this one connection");
     await new Promise(resolve => {
       let done = false;
       const finish = () => { if (done) return; done = true; resolve(); };
-      socket.on({ close: finish });
+      // Answers the server has not acknowledged yet. A socket can die the
+      // instant after a write returns, and then the page the visitor's browser
+      // already drew never reaches them: the request waits out its budget and
+      // the tab sits on "Loading…". So an answer is kept until the server says
+      // it has it, and re-sent over plain HTTP if the tunnel goes first.
+      const unacked = new Map();
+      const forget = (id, resend) => {
+        const entry = unacked.get(String(id || ""));
+        if (!entry) return;
+        unacked.delete(String(id || ""));
+        clearTimeout(entry.timer);
+        if (resend) answerRaw({}, entry.result).catch(() => {});
+      };
+      const remember = (id, result) => {
+        const timer = setTimeout(() => forget(id, true), 4000);
+        timer.unref?.();
+        unacked.set(String(id || ""), { result, timer });
+      };
+      socket.on({ close: () => { for (const id of [...unacked.keys()]) forget(id, true); finish(); } });
       socket.on({
         message: text => {
+          inbound += 1;
           let message = null;
           try { message = JSON.parse(text); } catch { return; }
+          if (message && message.type === "ack" && message.id) { forget(message.id, false); return; }
           if (!message || message.type !== "job" || !message.job) return;
           runJob(message.job)
             .then(async result => {
               if (!result || result.__silent) return;
               if (isBigResult(result)) { await deliver(message.job, result); return; }
-              try { socket.send(JSON.stringify({ type: "result", result })); } catch {}
+              try { socket.send(JSON.stringify({ type: "result", result })); remember(message.job.id, result); }
+              catch { unacked.delete(String(message.job.id || "")); deliver(message.job, result).catch(() => {}); }
             })
             // A job that throws used to vanish here: the server then waited out
             // its whole timeout, which is exactly the "clicked consent and
@@ -2011,7 +2037,10 @@ async function runTunnel() {
       guard.unref?.();
       if (socket.closed) finish();
     });
-    say("tunnel closed — reconnecting");
+    const closeInfo = socket.closeInfo;
+    const lived = Math.round((Date.now() - openedAt) / 1000);
+    const frames = inbound === 1 ? "1 frame" : `${inbound} frames`;
+    say(`tunnel closed after ${lived}s (${frames} in) — ${closeInfo ? `code ${closeInfo.code}${closeInfo.reason ? ` “${closeInfo.reason}”` : ""}` : "no close frame, the link dropped"} — reconnecting`);
     await sleep(1000);
   }
   return connected;
