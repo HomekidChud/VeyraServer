@@ -2712,6 +2712,11 @@ function relaySearchLaneFor(code) {
       WEB_SEARCH_PROVIDER_TIMEOUT_MS: process.env.WEB_SEARCH_RELAY_PROVIDER_TIMEOUT_MS || "14000",
       WEB_SEARCH_DEADLINE_MS: process.env.WEB_SEARCH_RELAY_DEADLINE_MS || "16000",
       WEB_SEARCH_MAX_PROVIDERS: process.env.WEB_SEARCH_RELAY_MAX_PROVIDERS || "4",
+      // The visitor's own computer is the one place Google answers without a
+      // key or a captcha, so the relay lane asks it first: by the time the
+      // other engines have answered, the early-cancel has already stopped
+      // waiting and Google would be skipped.
+      WEB_SEARCH_ORDER: process.env.WEB_SEARCH_RELAY_ORDER || "google,wikipedia,bing,duckduckgo,startpage,mojeek,ecosia,yahoo",
       WEB_SEARCH_CONCURRENCY: process.env.WEB_SEARCH_RELAY_CONCURRENCY || "3"
     },
     log: (level, source, message) => serverLog(level, source, message)
