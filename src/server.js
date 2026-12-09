@@ -2702,7 +2702,18 @@ function relaySearchLaneFor(code) {
       });
       return { ok: r.ok && !r.truncated, status: r.status, text: r.body.toString("utf8"), finalUrl: r.finalUrl, retryAfterMs: r.retryAfterMs };
     },
-    env: process.env,
+    // A relay carries each search over a home connection, so the lane gets a
+    // longer per-engine budget and asks fewer engines at once: ten parallel
+    // requests down one uplink queue behind each other and every one of them
+    // times out together.
+    env: {
+      ...process.env,
+      WEB_SEARCH_RELAY_TRANSPORT: "1",
+      WEB_SEARCH_PROVIDER_TIMEOUT_MS: process.env.WEB_SEARCH_RELAY_PROVIDER_TIMEOUT_MS || "14000",
+      WEB_SEARCH_DEADLINE_MS: process.env.WEB_SEARCH_RELAY_DEADLINE_MS || "16000",
+      WEB_SEARCH_MAX_PROVIDERS: process.env.WEB_SEARCH_RELAY_MAX_PROVIDERS || "4",
+      WEB_SEARCH_CONCURRENCY: process.env.WEB_SEARCH_RELAY_CONCURRENCY || "3"
+    },
     log: (level, source, message) => serverLog(level, source, message)
   });
   lane.vertical = createVerticalSearch({
