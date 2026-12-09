@@ -338,7 +338,11 @@ const CFG = Object.freeze({
   maxSitemapFiles: Math.min(numberEnv("MAX_SITEMAP_FILES", P.maxSitemapFiles, 1, 1000), P.maxSitemapFiles),
   maxSitemapUrls: numberEnv("MAX_SITEMAP_URLS", 50000, 100, 500000),
   maxJobAgeMs: numberEnv("MAX_JOB_AGE_MS", 60 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000),
-  proxyCacheMs: numberEnv("CACHE_TTL_MS", 10000, 0, 300000),
+  // Pages are never served from a cache. A stale consent wall, a page caught in
+  // the middle of a sign-in, or a snapshot taken while a challenge was up all
+  // look like real bugs to the person reading the page, so every view is a
+  // fresh read of the site. Set CACHE_TTL_MS to opt back in.
+  proxyCacheMs: numberEnv("CACHE_TTL_MS", 0, 0, 300000),
   proxyStaleWhileRevalidateMs: numberEnv("CACHE_STALE_WHILE_REVALIDATE_MS", 120000, 0, 900000),
   maxProxyCacheEntries: numberEnv("MAX_CACHE_ENTRIES", LEAN_MODE ? 60 : 200, 10, 5000),
   searchCacheMs: numberEnv("SEARCH_CACHE_TTL_MS", 30000, 0, 600000),
@@ -370,7 +374,7 @@ const CFG = Object.freeze({
   // skip upstream fetch + parse + rewrite entirely (sub-10 ms responses).
   // Tests drive stubbed upstreams and per-request state transitions, so the
   // rendered-page cache stays off there; it must never outlive a real change.
-  viewCacheEnabled: boolEnv("VIEW_CACHE_ENABLED", process.env.VEYRA_ENV !== "test"),
+  viewCacheEnabled: boolEnv("VIEW_CACHE_ENABLED", false),
   // Three minutes rather than one. A cold render of a large page costs seconds
   // of CPU on a small instance, so a page that is read twice in a few minutes
   // should not be rewritten twice.
@@ -3981,6 +3985,18 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   function shouldProxy(v){try{const u=new URL(unwrap(v));return /^https?:$/.test(u.protocol)}catch{return false}}
   function proxy(kind,u){const prefix=API_ORIGIN || location.origin;const base=prefix+(kind==='view'?'/api/view?url=':'/api/resource?url=')+encodeURIComponent(u);const from=encodeURIComponent(new URL(virtualUrl).href);return kind==='view'?base+'&sid='+encodeURIComponent(SESSION_ID)+(POPUP_FRAME?'&veyra_popup=1':'')+(watchPlayer?watchMarker(new URL(u,virtualUrl)):''):base+'&from='+from+'&sid='+encodeURIComponent(SESSION_ID)}
   function topPost(msg){try{window.top.postMessage(msg,'*')}catch{}}
+  // "The page" is the document the app displays, not the browser's top window:
+  // in the app this document always sits in the tab's frame, whose parent is
+  // the Veyra app on another origin. Comparing with window.top made every page
+  // look like a nested frame, so no page ever reported its consent wall and
+  // pressing Consent did nothing. A nested proxied frame (an iframe of this
+  // page, served by us) is same-origin, so it can read the marker its parent
+  // carries and know it is not the page.
+  function isPageDocument(){
+    if(window===window.top)return true;
+    try{if(window.parent&&window.parent.__VEYRA_PROXY__)return false}catch(err){return true}
+    return true;
+  }
   // ── pressing this page on the visitor's computer ──
   // A relay-rendered document can be read here but not driven: a consent wall
   // or a sign-up form belongs to the tab on the visitor's computer, so a click
@@ -4052,9 +4068,15 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     // matches something unrelated — or nothing at all. The lifted point already
     // says where the button is in the page, so only the top document may
     // contribute a selector or a field list.
-    function inTopDocument(){
-      try{return window===window.top}catch(err){return false}
-    }
+    //
+    // "The page" is the document the app displays, not the browser's top
+    // window: in the app this document always sits in the tab's frame, whose
+    // parent is the Veyra app on another origin. Comparing with window.top made
+    // every page look like a nested frame, so no page ever reported its consent
+    // wall and pressing Consent did nothing. A nested proxied frame (an iframe
+    // of this page, served by us) is same-origin, so it can read the marker its
+    // parent carries and know it is not the page.
+    function inTopDocument(){return isPageDocument()}
     function onArmedClick(e){
       if(!armed)return;
       if(e.button&&e.button!==0)return;
@@ -4174,7 +4196,7 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     function wall(){
       // Only the page's own document can see the whole picture: a dialog in its
       // own frame is found through the frame the page embeds.
-      if(!inTopDocument())return '';
+      if(!isPageDocument())return '';
       try{
         var el=document.querySelector(CONSENT_SELECTORS);
         if(!el)return '';
@@ -4198,7 +4220,7 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       announced=kind;
       topPost({type:'veyra:consent-wall',kind:kind,url:CANONICAL,sessionId:SESSION_ID,inFrame:!inTopDocument()});
     }
-    function inTopDocument(){try{return window===window.top}catch(e){return false}}
+    function inTopDocument(){try{return isPageDocument()}catch(e){return false}}
     function start(){
       check();
       var iv=setInterval(function(){check();if(announced||++tries>=10)clearInterval(iv)},1200);

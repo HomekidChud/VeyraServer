@@ -140,6 +140,11 @@ assert.match(out, /set:function\(value\)\{return nativeSet\.call\(this,value\)\}
 assert.match(out, /type:'veyra:consent-wall'/, 'the page reports a consent wall it cannot answer');
 assert.match(out, /iframe\[src\*="fundingchoicesmessages"\]/, 'Google Funding Choices is recognised');
 assert.match(out, /#onetrust-banner-sdk/, 'OneTrust is recognised');
-assert.match(out, /if\(!inTopDocument\(\)\)return '';[\s\S]*?document\.querySelector\(CONSENT_SELECTORS\)/, 'only the page document decides a wall is present');
+assert.match(out, /if\(!isPageDocument\(\)\)return '';[\s\S]*?document\.querySelector\(CONSENT_SELECTORS\)/, 'only the page document decides a wall is present');
+// The page document is the one the app displays, not the browser's top window:
+// inside the app every page sits in the tab's frame, so comparing with
+// window.top made every page look nested and no wall was ever reported.
+assert.match(out, /function isPageDocument\(\)\{[\s\S]{0,260}window\.parent\.__VEYRA_PROXY__/, 'the page document is recognised inside the app frame');
+assert.match(out, /function inTopDocument\(\)\{return isPageDocument\(\)\}/, 'both runtimes agree on which document is the page');
 assert.match(out, /if\(armedConsent\)\{[\s\S]*?closest\(window\.__VEYRA_CONSENT_SELECTOR\)/, 'an armed wall takes presses on the wall itself');
 assert.match(out, /fundingchoices\|consentmanager\|onetrust\|didomi\|sourcepoint\|usercentrics\|quantcast\|cookielaw\|cmpbox/, 'a press inside the consent frame counts as a press on the wall');
