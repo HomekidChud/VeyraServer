@@ -2670,7 +2670,27 @@ function relaySearchLaneFor(code) {
   if (existing) { existing.at = Date.now(); return existing; }
   const upstreamFetch = deviceEgress.fetchFor(key);
   const lane = { at: Date.now() };
+  // The same computer that carries plain requests also has a browser. Google
+  // (and any engine that hides its results behind JavaScript) only answers a
+  // rendered document, so this lane can hand the search module a renderer and
+  // let it read the page the visitor's own Chrome actually built. Nothing in
+  // this path touches Veyra's address.
+  const renderText = async (url, opts = {}) => {
+    try {
+      const r = await fetchBuffer(url, {
+        headers: opts.headers || {}, accept: opts.accept || "text/html",
+        timeout: opts.timeoutMs || 20000, signal: opts.signal, retries: 0,
+        limit: 4 * 1024 * 1024, maxRedirects: 3,
+        upstreamFetch, deviceEgress: true, noCache: true,
+        render: true, settleMs: Math.max(250, Math.min(Number(opts.settleMs) || 900, 4000))
+      });
+      return { ok: r.ok && !r.truncated, status: r.status, text: r.body.toString("utf8"), finalUrl: r.finalUrl, retryAfterMs: r.retryAfterMs };
+    } catch (error) {
+      return { ok: false, status: 0, text: "", error: error?.message || "render failed", retryAfterMs: error?.retryAfterMs };
+    }
+  };
   lane.web = createWebSearch({
+    renderText,
     fetchText: async (url, opts = {}) => {
       const r = await fetchBuffer(url, {
         headers: opts.headers || {}, accept: opts.accept || "application/json",
@@ -8750,6 +8770,48 @@ app.get("/api/search/deep", (req, res) => {
   return respondError(res, 410, "Deep Search has been retired. Use Web search instead.", "SEARCH_MODE_RETIRED");
 });
 
+// ---------- Opt-in training contributions ----------
+// "Would you like to partially help us train the AI through your relay?" is the
+// only reason this route exists. It is off until the visitor says yes on their
+// own machine, it carries nothing but the query and the public result rows the
+// search page already showed them, and every item is fed into the same public
+// crawl training path the neural crawler uses on its own.
+const trainingContributions = new Map(); // sessionId -> { at, count }
+const TRAINING_CONTRIBUTION_WINDOW_MS = 10 * 60 * 1000;
+const TRAINING_CONTRIBUTION_MAX = 40;
+function trainingContributionOwner(req) {
+  const sid = normalizeSessionId(req.query.sid || req.query.sessionId || req.body?.sid || req.get("x-veyra-proxy-session") || "");
+  if (!sid) return null;
+  const rec = sessionManager.peek(sid);
+  if (!rec || !sessionSecretMatches(req, rec)) return null;
+  return { sid, rec };
+}
+app.post("/api/neural/contribute", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const owner = trainingContributionOwner(req);
+  if (!owner) return respondError(res, 403, "Only the owner of this session can offer training data.", "SESSION_SECRET_REQUIRED");
+  if (req.body?.consent !== true) return respondError(res, 400, "Training help is opt-in.", "TRAINING_CONSENT_REQUIRED");
+  const query = typeof req.body?.query === "string" ? req.body.query.trim().slice(0, 200) : "";
+  const items = (Array.isArray(req.body?.items) ? req.body.items : []).slice(0, 8).flatMap(item => {
+    if (!item || typeof item !== "object") return [];
+    const url = normalizeUrl(String(item.url || "").slice(0, 2048));
+    const title = String(item.title || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!url || !title) return [];
+    const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim().slice(0, 400);
+    return [{ url, title, snippet, source: "relay-optin" }];
+  });
+  if (!query || !items.length) return respondError(res, 400, "Send a query with at least one result.", "TRAINING_ITEMS_REQUIRED");
+  const now = Date.now();
+  const seen = trainingContributions.get(owner.sid);
+  const entry = seen && now - seen.at < TRAINING_CONTRIBUTION_WINDOW_MS ? seen : { at: now, count: 0 };
+  if (entry.count >= TRAINING_CONTRIBUTION_MAX) return respondError(res, 429, "That is plenty for now — thank you.", "TRAINING_CONTRIBUTION_LIMIT");
+  entry.count += items.length; entry.at = now;
+  trainingContributions.set(owner.sid, entry);
+  while (trainingContributions.size > 500) trainingContributions.delete(trainingContributions.keys().next().value);
+  queueNeuralIndexFindings(query, items);
+  serverLog("info", "NEURAL", `opt-in training sample accepted from a relay session (${items.length} results)`);
+  return res.json({ ok: true, accepted: items.length });
+});
 app.get('/api/search/web', async (req, res) => {
   const request = requestAbortSignal(req, res);
   const isPrivate = req.query.private === "1" || req.query.incognito === "1" || !authStore.userFromRequest(req);
