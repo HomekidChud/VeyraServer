@@ -862,11 +862,25 @@ function looksChallenged(body, headers = {}, status = 0) {
   // the rule scores the TLS/HTTP fingerprint rather than the headers. Treating
   // them as a challenge is what lets the asset be re-fetched inside this
   // computer's real browser, where that fingerprint cannot be seen.
-  return /just a moment|challenge-platform|cf-challenge|__cf_chl|attention required|cf-turnstile|checking your browser|access denied|used cloudflare to restrict access|error code: 1010|cf-error-details|ray id/i.test(text);
+  return /just a moment|challenge-platform|cf-challenge|__cf_chl|attention required|cf-turnstile|checking your browser|access denied|used cloudflare to restrict access|error code: 1010|cf-error-details|ray id|our systems have detected unusual traffic|google is asking for a captcha|unusual traffic from your computer network/i.test(text);
 }
 
 function looksChallengedTitle(title) {
-  return /just a moment|attention required|checking your browser|please wait/i.test(String(title || ""));
+  return /just a moment|attention required|checking your browser|please wait|google is asking for a captcha|unusual traffic/i.test(String(title || ""));
+}
+
+// A Google search URL is the one page a plain fetch reliably fails: Google
+// answers /search with "our systems have detected unusual traffic", while the
+// same address typed into a browser returns results. Opening the homepage first
+// makes the search look like a person who arrived there, not a cold request.
+const GOOGLE_SEARCH_HOST = /^(?:www\.)?google\.[a-z]{2,}(?:\.[a-z]{2,})?$/i;
+function isGoogleSearchTarget(url) {
+  try {
+    const target = new URL(url);
+    return GOOGLE_SEARCH_HOST.test(target.hostname) && target.pathname === "/search" && !!target.searchParams.get("q");
+  } catch {
+    return false;
+  }
 }
 
 // A challenge that gave up, or a managed rule that answered instead of the
@@ -1327,7 +1341,7 @@ async function solveInBrowser(url) {
 
 // Load a page in this computer's browser, wait for it to settle (a challenge
 // page clears, a scripted page paints), and return the document plus cookies.
-async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS } = {}) {
+async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS, warm = true, visibleRetry = true } = {}) {
   const browser = await ensureBrowser();
   if (!browser) return null;
   let targetId = "";
@@ -1339,6 +1353,14 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     await browser.devtools.send("Page.enable", {}, session);
     await browser.devtools.send("Network.enable", {}, session);
     await presentTab(browser, targetId, session);
+    // Google trusts a session that arrived at the homepage far more than a cold
+    // request straight to /search, and a fresh browser profile has neither
+    // history nor cookies. One short visit buys the search that follows.
+    if (warm && isGoogleSearchTarget(url)) {
+      const origin = (() => { try { return new URL(url).origin + "/"; } catch { return "https://www.google.com/"; } })();
+      await browser.devtools.send("Page.navigate", { url: origin }, session).catch(() => {});
+      await sleep(900);
+    }
     await browser.devtools.send("Page.navigate", { url }, session);
     const deadline = Date.now() + Math.max(5000, timeoutMs);
     let cleared = false;
@@ -1361,7 +1383,18 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     }
     if (!cleared) {
       const last = await browser.devtools.send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, session).catch(() => null);
-      say(`!   ${new URL(url).hostname} still shows "${String(last?.result?.value || "a challenge").slice(0, 60)}" in this browser`);
+      const title = String(last?.result?.value || "a challenge");
+      // A quiet (headless) browser is what a "captcha"/"unusual traffic" page is
+      // judging. Open a real window once and try again: a window is the only
+      // form of this browser such a check accepts.
+      if (visibleRetry && !BROWSER_VISIBLE && BROWSER_MODE && canOpenWindow() && looksChallengedTitle(title)) {
+        await browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {});
+        targetId = "";
+        visibleHosts.add(safeHostname(url));
+        const reopened = await relaunchVisible();
+        if (reopened) return loadInBrowser(url, { settleMs, timeoutMs, warm: false, visibleRetry: false });
+      }
+      say(`!   ${new URL(url).hostname} still shows "${title.slice(0, 60)}" in this browser`);
       return null;
     }
     // A scripted page is "complete" before its first frame is drawn or its data
