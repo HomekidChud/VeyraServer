@@ -36,6 +36,9 @@ const AGENT_STALE_MS = 45_000;
 // A page can be answered by the relay's own browser (a challenge), which takes
 // longer than a plain fetch; the relay still gives up on its own before this.
 const JOB_TIMEOUT_MS = 60_000;
+// Headroom above the relay's own render budget (which the server sends as
+// `timeoutMs`), so the relay always answers before the server gives up.
+const RENDER_TIMEOUT_MS = Number(process.env.RELAY_RENDER_TIMEOUT_MS || 120_000);
 // A request body travels to the relay inside the poll answer, base64-encoded,
 // so it is bounded separately from the response body.
 const MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024;
@@ -204,8 +207,14 @@ function responseFrom(record) {
 }
 
 class DeviceEgress {
-  constructor({ timeoutMs = JOB_TIMEOUT_MS, staleMs = AGENT_STALE_MS, now = Date.now } = {}) {
+  constructor({ timeoutMs = JOB_TIMEOUT_MS, renderTimeoutMs = RENDER_TIMEOUT_MS, staleMs = AGENT_STALE_MS, now = Date.now } = {}) {
     this.timeoutMs = timeoutMs;
+    // A render is a whole page in somebody's browser: the warm visit to the
+    // origin, the challenge that has to clear, the scripts that have to finish
+    // and then a serialisation of the finished document. Ninety seconds was
+    // shorter than that path on anything slow, so Google's own search page was
+    // cancelled mid-render and recorded as a job with no status at all.
+    this.renderTimeoutMs = renderTimeoutMs;
     this.staleMs = staleMs;
     this.now = now;
     this.agents = new Map(); // code -> { lastSeen, waiters:Set, queue:[], pending:Map }
@@ -960,7 +969,7 @@ class DeviceEgress {
       job.kind = "render";
       job.render = true;
       job.settleMs = Math.max(0, Math.min(Number(init.settleMs) || 1500, 8000));
-      job.timeoutMs = Math.max(this.timeoutMs, 90_000);
+      job.timeoutMs = Math.max(this.timeoutMs, this.renderTimeoutMs);
     }
     this.metrics.jobs += 1;
     const work = this.dispatch(state, job, init.signal).then(record => {

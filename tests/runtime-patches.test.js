@@ -132,3 +132,14 @@ console.log('runtime patch regression checks passed');
 assert.match(out, /var scriptProto=window\.HTMLScriptElement&&HTMLScriptElement\.prototype;/);
 assert.match(out, /get:function\(\)\{\s*var value=nativeGet\.call\(this\);\s*try\{var real=unwrap\(value\);if\(real&&real!==value\)return real\}catch\(e\)\{\}/);
 assert.match(out, /set:function\(value\)\{return nativeSet\.call\(this,value\)\}/);
+
+// A consent wall drawn on a relay-rendered page is a dialog whose script lives
+// in the visitor's browser, so a press in the copy on screen did nothing at all
+// (neal.fun's "Consent" button, and every Google Funding Choices wall around
+// it). The page now says the wall is there and takes a press on the wall only.
+assert.match(out, /type:'veyra:consent-wall'/, 'the page reports a consent wall it cannot answer');
+assert.match(out, /iframe\[src\*="fundingchoicesmessages"\]/, 'Google Funding Choices is recognised');
+assert.match(out, /#onetrust-banner-sdk/, 'OneTrust is recognised');
+assert.match(out, /if\(!inTopDocument\(\)\)return '';[\s\S]*?document\.querySelector\(CONSENT_SELECTORS\)/, 'only the page document decides a wall is present');
+assert.match(out, /if\(armedConsent\)\{[\s\S]*?closest\(window\.__VEYRA_CONSENT_SELECTOR\)/, 'an armed wall takes presses on the wall itself');
+assert.match(out, /fundingchoices\|consentmanager\|onetrust\|didomi\|sourcepoint\|usercentrics\|quantcast\|cookielaw\|cmpbox/, 'a press inside the consent frame counts as a press on the wall');
