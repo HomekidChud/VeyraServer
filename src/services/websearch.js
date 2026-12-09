@@ -608,7 +608,10 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
     }
     if (!engine) {
       eligible = eligible.slice(0, preferGoogle && eligible[0] === "google" ? Math.max(2, maxProviders) : maxProviders);
-      if (eligible.some(name => healthRecord(name).attempted)) {
+      // A lane that names its own order keeps it: the relay lane puts Google
+      // first because only the visitor's browser can run it, and sorting by
+      // past utility put the slower engines in front of it again.
+      if (!env.WEB_SEARCH_STICKY_ORDER && eligible.some(name => healthRecord(name).attempted)) {
         const originalOrder = new Map(eligible.map((name, index) => [name, index]));
         eligible.sort((a, b) => providerUtility(b) - providerUtility(a) || originalOrder.get(a) - originalOrder.get(b));
       }
