@@ -127,27 +127,90 @@ const googleInternal = href => {
       /(^|\.)googleusercontent\.com$/i.test(host) || /(^|\.)youtube\.com$/i.test(host) && /\/results/i.test(href);
   } catch { return true; }
 };
-function parseGoogleHtml(html) {
-  const $ = cheerio.load(String(html || ""));
-  const out = [], seen = new Set();
-  const push = (href, node) => {
-    const url = googleUnwrap(href);
-    if (!url || !/^https?:\/\//i.test(url) || googleInternal(url) || seen.has(url)) return;
-    const title = cleanText($(node).text(), 300);
-    if (!title) return;
-    const box = $(node).closest("div");
-    const snippet = cleanText(box.text().replace(title, ""), 400);
-    const item = row(url, title, snippet, "google");
-    if (!item) return;
-    seen.add(url); out.push(item);
-  };
-  // Modern markup: every organic result is an <h3> inside its own anchor.
-  $("a h3").each((_, h) => push($(h).closest("a").attr("href"), h));
-  // Older / simplified markup keeps the classic result container.
-  if (!out.length) $("div.g, div.MjjYud").each((_, el) => {
-    const a = $(el).find("a[href]").first();
-    push(a.attr("href"), $(el).find("h3").first().length ? $(el).find("h3").first() : a);
+const HTML_ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", "#39": "'", "#x27": "'", "#x2F": "/", "#47": "/" };
+function decodeHtmlEntities(value) {
+  return String(value || "").replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, name) => {
+    const key = name.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(HTML_ENTITY, key)) return HTML_ENTITY[key];
+    if (key.startsWith("#x")) { const n = parseInt(key.slice(2), 16); return Number.isFinite(n) && n > 31 ? String.fromCodePoint(n) : " "; }
+    if (key.startsWith("#")) { const n = parseInt(key.slice(1), 10); return Number.isFinite(n) && n > 31 ? String.fromCodePoint(n) : " "; }
+    return whole;
   });
+}
+const stripTags = value => decodeHtmlEntities(String(value || "").replace(/<[^>]*>/g, " "));
+// A rendered Google result no longer links anywhere useful: the anchor carries
+// an encrypted /goto?url=CAES... token that cannot be read back into a URL.
+// The visible breadcrumb beside the title does hold the real address, so the
+// result's address is rebuilt from it ("https://www.bbc.co.uk › weather").
+function googleCiteUrl(citeText) {
+  const text = cleanText(stripTags(citeText), 300).replace(/\s*›\s*/g, "\u203a");
+  if (!text) return "";
+  const parts = text.split("\u203a");
+  const head = parts.shift().trim().replace(/^https?:\/\//i, "").replace(/^\/\//, "");
+  const host = head.split("/")[0].replace(/[.,;:]+$/, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host)) return "";
+  const rest = parts.map(part => part.trim()).filter(Boolean);
+  // A breadcrumb cut short ("... ") cannot be turned into a real path, and
+  // guessing one sends the reader to a 404, so the site root is used instead.
+  const truncated = rest.some(part => /^(?:\u2026|\.{2,})$/.test(part)) || /^\/(?:\u2026|\.{2,})/.test(head);
+  const path = truncated ? "" : rest
+    .map(part => part.replace(/^\/+|\/+$/g, "").replace(/\s+/g, "%20"))
+    .filter(Boolean)
+    .join("/");
+  return `https://${host}${path ? `/${path}` : ""}`;
+}
+function parseGoogleHtml(html) {
+  const source = String(html || "");
+  const out = [], seen = new Set(), heads = [];
+  const marker = /<h3\b/gi;
+  let hit;
+  while ((hit = marker.exec(source))) heads.push(hit.index);
+  for (let i = 0; i < heads.length && out.length < 40; i += 1) {
+    const start = heads[i];
+    const end = i + 1 < heads.length ? heads[i + 1] : Math.min(source.length, start + 12000);
+    const region = source.slice(start, end);
+    const before = source.slice(Math.max(0, start - 6000), start);
+    const anchors = [...before.matchAll(/<a\b[^>]*href="([^"]*)"/gi)];
+    const href = anchors.length ? decodeHtmlEntities(anchors[anchors.length - 1][1]) : "";
+    const titleMatch = region.match(/<h3\b[^>]*>([\s\S]*?)<\/h3>/i);
+    const title = cleanText(stripTags(titleMatch ? titleMatch[1] : ""), 300);
+    if (!title) continue;
+    const citeMatch = region.match(/<cite\b[^>]*>([\s\S]*?)<\/cite>/i);
+    const cite = citeMatch ? stripTags(citeMatch[1]) : "";
+    // The description sits just past the anchor; class names change often, so
+    // the first description-shaped block in the region is used.
+    const snippetMatch = region.match(/<(?:div|span)\b[^>]*class="[^"]*(?:VwiC3b|lEBKkf|aCOpRe|IsZvec)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span)>/i)
+      || region.match(/<(?:div|span)\b[^>]*data-sncf="1"[^>]*>([\s\S]*?)<\/(?:div|span)>/i);
+    const afterAnchor = region.match(/<\/a>([\s\S]*)$/i);
+    const looseSnippet = afterAnchor ? cleanText(stripTags(afterAnchor[1]), 400) : "";
+    const snippet = cleanText(stripTags(snippetMatch ? snippetMatch[1] : ""), 400)
+      || (looseSnippet.length > 40 && looseSnippet !== title ? looseSnippet : "");
+    const unwrapped = googleUnwrap(href) || String(href || "");
+    let url = /^https?:\/\//i.test(unwrapped) ? unwrapped : "";
+    const token = !url || googleInternal(url) || /\/goto\?|\/url\?/i.test(url);
+    if (token) url = googleCiteUrl(cite);
+    if (!url || !/^https?:\/\//i.test(url) || googleInternal(url)) continue;
+    const key = canonicalKey(url);
+    if (!key || seen.has(key)) continue;
+    const item = row(url, title, snippet, "google");
+    if (!item) continue;
+    seen.add(key); out.push(item);
+  }
+  // Older / simplified markup keeps the classic result container and real hrefs.
+  if (!out.length) {
+    const $ = cheerio.load(source);
+    $("div.g, div.MjjYud").each((_, el) => {
+      const a = $(el).find("a[href]").first();
+      const url = googleUnwrap(a.attr("href"));
+      if (!url || !/^https?:\/\//i.test(url) || googleInternal(url) || seen.has(canonicalKey(url))) return;
+      const node = $(el).find("h3").first().length ? $(el).find("h3").first() : a;
+      const title = cleanText(node.text(), 300);
+      if (!title) return;
+      const item = row(url, title, cleanText($(el).text().replace(title, ""), 400), "google");
+      if (!item) return;
+      seen.add(canonicalKey(url)); out.push(item);
+    });
+  }
   return out;
 }
 function parseYahooHtml(html) {

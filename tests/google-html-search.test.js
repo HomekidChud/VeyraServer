@@ -18,6 +18,19 @@ assert.equal(rows[0].source, "google");
 assert.match(rows[0].snippet, /cloudy/);
 assert.equal(rows[1].url, "https://www.metoffice.gov.uk/weather/forecast/cardiff");
 
+
+// Modern Google (December 2026) hides every result behind an encrypted
+// /goto?url=CAES... token; only the breadcrumb carries the real address.
+const gotoToken = "CAESYAHEIkXXmpTOWJKHSNjbmZNvn4UOWauHA_yy5-4ZXggG6JRQIKmVRTIJiVonnNDLYBJtcMRsOZWGTclsGGpVNWjeT4d7g4weEboRZPQDI2LuyA5Md5uqtCCNdrsEthb3yw";
+const encryptedHtml = `<!doctype html><html><body><div id="search"><div class="MjjYud"><div class="b8lM7"><span class="V9tjod"><a jsname="UWckNb" class="zReHs" href="https://www.google.com/goto?url=${gotoToken}&amp;gsessionid=Ob3nLduqO3Se5vsj"><h3 class="LC20lb MBeuO">Cardiff - BBC Weather</h3><br><div class="vY3ugf"><div class="q0vns"><div class="CA5RN"><div><span class="VuuXrf">BBC</span></div><div class="byrV5b"><cite class="qLRx3b tjvcx" role="text">https://www.bbc.co.uk<span class="ylgVCe"> &#8250; weather</span></cite></div></div></div></div></a></span></div><div class="VwiC3b yXK7lf">Cloudy this evening with rain and drizzle over the hills.</div></div><div class="MjjYud"><div class="b8lM7"><span class="V9tjod"><a class="zReHs" href="https://www.google.com/goto?url=${gotoToken}2"><h3 class="LC20lb">Cardiff Extended Forecast</h3><br><div><cite class="qLRx3b">https://www.timeanddate.com<span class="ylgVCe"> &#8250; ... &#8250; Cardiff</span></cite></div></a></span></div><div class="VwiC3b">Cardiff Extended Forecast with high and low temperatures.</div></div><div class="MjjYud"><div><a href="https://www.google.com/preferences"><h3>Search settings</h3></a></div></div></div></body></html>`;
+const encrypted = parseGoogleHtml(encryptedHtml);
+assert.equal(encrypted.length, 2, "results behind encrypted goto links are still returned");
+assert.equal(encrypted[0].url, "https://www.bbc.co.uk/weather", "the breadcrumb becomes the result address");
+assert.equal(encrypted[0].title, "Cardiff - BBC Weather");
+assert.match(encrypted[0].snippet, /Cloudy this evening/);
+assert.match(encrypted[1].url, /^https:\/\/www\.timeanddate\.com\/?$/, "a truncated breadcrumb falls back to the site root");
+assert.ok(encrypted.every(r => !/google\.com/.test(r.url)), "no google.com links leak out");
+
 const legacyHtml = `<div class="g"><a href="https://example.org/a"><h3>Example result</h3></a><div>A description.</div></div>`;
 assert.equal(parseGoogleHtml(legacyHtml).length, 1, "classic div.g markup still parses");
 
