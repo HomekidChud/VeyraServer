@@ -2717,6 +2717,11 @@ function relaySearchLaneFor(code) {
       // other engines have answered, the early-cancel has already stopped
       // waiting and Google would be skipped.
       WEB_SEARCH_ORDER: process.env.WEB_SEARCH_RELAY_ORDER || "google,wikipedia,bing,duckduckgo,startpage,mojeek,ecosia,yahoo",
+      WEB_SEARCH_STICKY_ORDER: "1",
+      // Only the first engine here is the fast one; cancelling the rest early
+      // threw Google away whenever Wikipedia answered first with rows the
+      // topical filter then dropped.
+      WEB_SEARCH_EARLY_CANCEL_WINDOW_MS: process.env.WEB_SEARCH_RELAY_EARLY_CANCEL_MS || "0",
       WEB_SEARCH_CONCURRENCY: process.env.WEB_SEARCH_RELAY_CONCURRENCY || "3"
     },
     log: (level, source, message) => serverLog(level, source, message)
