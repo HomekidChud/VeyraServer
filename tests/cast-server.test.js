@@ -36,7 +36,7 @@ const OPEN = 1, CLOSED = 3;
   //    pushes (previously they landed only in the polling buffer, which a WS
   //    browser never reads).
   const browserWs = fakeWs(OPEN);
-  cast.handleBrowser(browserWs, session.id);
+  cast.handleBrowser(browserWs, session.id, session.castToken);
   assert.equal(session.browserWs, browserWs, "handleBrowser should attach the browser socket to the existing session");
   assert.ok(browserWs.sent.length > 0 && JSON.parse(browserWs.sent[0]).type === "session_created",
     "the attached browser should receive the session handshake");
