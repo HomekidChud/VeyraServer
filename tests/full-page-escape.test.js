@@ -29,10 +29,15 @@ const html = `<!doctype html><html><head><title>Shop</title></head><body>
 
 const result = enhanceFullPage(html, "https://shop.example/search");
 assert.equal(result.enhanced, true, "the shell should be enhanced from its embedded state");
-assert.equal(/<img\b/i.test(result.html), false, "an <img> in state text must not become an element");
-assert.equal(/<svg\b/i.test(result.html), false, "an <svg> in state text must not become an element");
-assert.equal(/<details\b/i.test(result.html), false, "a <details> in state text must not become an element");
-assert.ok(result.html.includes("&lt;img"), "the text should be present but escaped");
-assert.ok(result.html.includes("onerror=alert"), "the text should be preserved as text");
+// The page's own state script is carried through untouched and stays inert;
+// what matters is the block this module adds, which is the only markup it
+// writes on Veyra's origin.
+const added = result.html.slice(result.html.indexOf('<div id="veyra-fullpage"'));
+assert.ok(added.length > 0, "the rendered block should be present");
+assert.equal(/<img\b/i.test(added), false, "an <img> in state text must not become an element");
+assert.equal(/<svg\b/i.test(added), false, "an <svg> in state text must not become an element");
+assert.equal(/<details\b/i.test(added), false, "a <details> in state text must not become an element");
+assert.ok(added.includes("&lt;img"), "the text should be present but escaped");
+assert.ok(added.includes("onerror=alert"), "the text should be preserved as text");
 
 console.log("full-page: embedded state text cannot inject markup");

@@ -16,7 +16,7 @@ const assert = require("node:assert/strict");
 
   const sm = new SessionManager({ log: () => {} });
   const sid = "carryforwardtestsession01";
-  sm.touch(sid);
+  sm.create(sid);
 
   // 1 + 2: cookie import with the Chromium user-agent.
   sm.importPlaywrightCookies(sid, [

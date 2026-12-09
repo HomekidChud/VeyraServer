@@ -187,6 +187,9 @@ class CastServer {
     const session = new DeviceSession(sessionId, null);
     session.server = this;
     session.usePolling = true;
+    // A polled session still has to hand a browser a token: without one no
+    // browser socket could ever attach to it, so the phone streamed to nobody.
+    session.castToken = crypto.randomBytes(24).toString("base64url");
     this.sessions.set(sessionId, session);
     this.pollingBuffers.set(sessionId, []);
     this.stats.totalSessions++;
