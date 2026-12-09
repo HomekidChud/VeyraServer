@@ -503,6 +503,19 @@ class DeviceEgress {
     if (!state) return false;
     if (state.tunnel && state.tunnel !== socket) return false;
     state.tunnel = null;
+    // The job the socket was carrying is not lost work. A tunnel that blinks
+    // while a page is rendering used to take the job with it: the relay never
+    // received it, the request waited out its whole timeout, and the tab sat on
+    // "Loading…" for a page the visitor's browser had already drawn. Put those
+    // jobs back at the front of the queue so the reconnecting relay takes them.
+    const carried = [];
+    for (const entry of state.pending.values()) {
+      if (entry?.job && entry.job.via === "tunnel") carried.push(entry.job);
+    }
+    for (let i = carried.length - 1; i >= 0; i -= 1) {
+      carried[i].via = "poll";
+      state.queue.unshift({ job: carried[i] });
+    }
     return true;
   }
 
@@ -993,7 +1006,7 @@ class DeviceEgress {
         this.metrics.timeouts += 1;
         reject(Object.assign(new Error("The Veyra Relay did not answer in time."), { code: "DEVICE_RELAY_TIMEOUT" }));
       }, Number(job.timeoutMs) || this.timeoutMs);
-      state.pending.set(job.id, { resolve, reject, timer });
+      state.pending.set(job.id, { job, resolve, reject, timer });
       if (signal) {
         signal.addEventListener("abort", () => {
           const entry = state.pending.get(job.id);

@@ -106,6 +106,15 @@ class RelayTunnel {
       this.log("info", "RELAY-TUNNEL", `Relay ${code.slice(0, 4)}… socket closed; polling takes over.`);
     });
     ws.on("error", () => {});
+    // The relay pings its own socket every 15 s, but a proxy in the middle can
+    // still decide a quiet connection is finished. Answering with a ping of our
+    // own makes the traffic two-way and regular, which is what keeps the socket
+    // — and the job it is carrying — alive through a slow render.
+    const keepAlive = setInterval(() => {
+      try { ws.send(JSON.stringify({ type: "ping" })); } catch { clearInterval(keepAlive); }
+    }, 10_000);
+    keepAlive.unref?.();
+    ws.on("close", () => clearInterval(keepAlive));
     // The relay knows the job sizes it can take; the server only needs the count.
     try { ws.send(JSON.stringify({ type: "ready" })); } catch {}
   }

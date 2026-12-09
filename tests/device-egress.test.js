@@ -342,3 +342,29 @@ const CODE = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
   console.log("VeyraServer device egress checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// A tunnel that blinks while a page is rendering must not take the job with it.
+// The relay previously received a render, lost its socket, and the tab waited
+// out the whole timeout for a page the visitor's browser had already drawn.
+(async () => {
+  const relay = new DeviceEgress({ timeoutMs: 5000 });
+  const code = "AbCdEfGhIjKlMnOp";
+  const sent = [];
+  const socket = {
+    readyState: 1,
+    send(payload) { sent.push(JSON.parse(payload)); },
+    close() { this.readyState = 3; }
+  };
+  const state = relay.attachTunnel(code, socket);
+  assert.ok(state, "a tunnel attaches");
+  const job = { id: "job-1", kind: "render", url: "https://www.google.com/search?q=x", timeoutMs: 5000 };
+  const answer = relay.dispatch(state, job).catch(error => error);
+  assert.equal(sent.length, 1, "the job went out over the socket");
+  relay.detachTunnel(code, socket);
+  assert.equal(state.queue.length, 1, "the carried job is back in the queue");
+  assert.equal(state.queue[0].job.id, "job-1", "and it is the same job, first in line");
+  assert.equal(job.via, "poll", "it will be handed to a poller next time");
+  relay.complete(code, "job-1", { id: "job-1", status: 200, body: "ok" });
+  const result = await answer;
+  assert.ok(result && (result.id === "job-1" || result.status === 200 || result.body === "ok"), "the re-queued job still answers its caller");
+})();
