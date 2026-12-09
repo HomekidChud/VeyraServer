@@ -1824,17 +1824,28 @@ function isTrackerHost(host) {
   while (h.includes(".")) { if (TRACKER_HOSTS.has(h)) return true; h = h.slice(h.indexOf(".") + 1); }
   return false;
 }
-function sendSessionExpired(req, res, mode, sid) {
+// A tab whose session is gone must never show JSON. The document that lands in
+// the frame is a page the visitor can read, and the message it posts is what
+// tells the client to drop the dead session and go back to a new tab.
+function sendSessionExpired(req, res, mode, sid, reason = "expired") {
   res.setHeader("Cache-Control", "no-store");
-  if (mode !== "view") return respondError(res, 410, "This Veyra session reached its time limit and was deleted.", "SESSION_EXPIRED", { sessionId: sid });
+  const gone = reason === "gone";
+  if (mode !== "view" || !wantsHtmlDocument(req)) {
+    if (gone) return respondError(res, 404, "This Veyra session has ended. Start a new session.", "SESSION_NOT_FOUND", { sessionId: sid });
+    return respondError(res, 410, "This Veyra session reached its time limit and was deleted.", "SESSION_EXPIRED", { sessionId: sid });
+  }
   const limit = Math.round(CFG.sessionTimeLimitMs / 1000);
   const policyText = limit > 0
     ? `Veyra sessions last ${limit >= 60 ? `${Math.round(limit / 60)} minute${limit >= 120 ? "s" : ""}` : `${limit} seconds`}.`
     : "This Veyra session was deleted after reaching an inactivity or maximum-age safety limit.";
-  res.status(410).type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Session ended</title>
-<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1014;color:#e8eaee;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:32px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{color:#9aa1ad;margin:0}</style></head>
-<body><main><h1>Session ended</h1><p>${policyText} This one has been deleted along with its cookies and history. Start a new session to keep browsing.</p></main>
-<script>try{top.postMessage({type:"veyra:session-expired",sessionId:${JSON.stringify(sid)}},"*")}catch(e){}</script></body></html>`);
+  const detail = gone
+    ? "This session has ended, and it took its cookies and history with it."
+    : `${policyText} This one has been deleted along with its cookies and history.`;
+  const id = JSON.stringify(String(sid || ""));
+  res.status(gone ? 404 : 410).type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Session ended</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1014;color:#e8eaee;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:32px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{color:#9aa1ad;margin:0 0 18px}button{font:inherit;padding:9px 16px;border-radius:8px;border:1px solid #33383f;background:#1b1f26;color:#e8eaee;cursor:pointer}button:hover{background:#242a33}</style></head>
+<body><main><h1>This session ended</h1><p>${escapeHtml(detail)}</p><button type="button" id="veyra-new-session">Start a new session</button></main>
+<script>(function(){var sid=${id};function tell(){try{top.postMessage({type:"veyra:session-expired",sessionId:sid},"*")}catch(e){}}document.getElementById("veyra-new-session").addEventListener("click",tell);setTimeout(tell,60);})();<\/script></body></html>`);
 }
 function safeMethod(method) { return ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"].includes(String(method || "").toUpperCase()); }
 
@@ -9893,7 +9904,9 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     try { sessionManager.create(sid); } catch {}
     res.setHeader("X-Veyra-Session-ID", sid);
   } else if (!sessionManager.peek(sid) && !sessionManager.checkLimit(sid)) {
-    return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+    // Deleted is not the same as expired, but it leaves the tab in exactly the
+    // same place: a page it cannot load and a session it must replace.
+    return sendSessionExpired(req, res, mode, sid, "gone");
   }
   const relayCode = normalizeRelayCode(query.relay);
   if (relayCode && sid && sessionManager.peek(sid)?.relayCode === relayCode) deviceEgress.pairSession(sid, relayCode);

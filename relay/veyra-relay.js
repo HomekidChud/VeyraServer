@@ -60,6 +60,15 @@ const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
 // One socket instead of a poll per request. Polling stays as the fallback.
 const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELAY_TUNNEL || "1"));
+// A socket is not always a socket all the way. Clouds and office proxies close a
+// long-lived WebSocket after a fixed time even while both ends are talking: this
+// one is killed every 25-40 s with no close frame, and the last downstream frame
+// arrives 20 s before that. Reconnecting forever is worse than not using it —
+// every drop loses the job in flight and drops the pairing window — so a tunnel
+// that dies young twice sends the relay onto plain requests for a while, and it
+// tries the socket again after that.
+const TUNNEL_SHORT_LIVED_MS = Number(process.env.VEYRA_RELAY_TUNNEL_SHORT_MS || 90_000);
+const TUNNEL_COOLDOWN_MS = Number(process.env.VEYRA_RELAY_TUNNEL_COOLDOWN_MS || 5 * 60_000);
 // A relayed answer is a whole response, and a game engine is not a document:
 // poxel.io ships a 25.4 MB wasm file and an 8.5 MB data archive, so the old
 // 12 MiB ceiling made it impossible to load. 64 MiB covers an ordinary engine
@@ -1891,8 +1900,8 @@ function noteWaitingForSession() {
   say("no live session behind this code yet — staying connected, the relay reattaches on its own when a session starts");
 }
 
-async function poller(index) {
-  while (true) {
+async function poller(index, stopAt = 0) {
+  while (!stopAt || Date.now() < stopAt) {
     try {
       const job = await pollOnce();
       if (waitingForSession) {
@@ -1959,20 +1968,15 @@ async function runTunnel() {
   // never polls, and the poll is where this used to travel).
   const build = process.env.VEYRA_RELAY_SOURCE || "";
   const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}`;
-  let connected = false;
-  let failures = 0;
-  while (failures < 3) {
-    let socket = null;
-    try {
-      socket = await MiniSocket.connect(url, { "x-veyra-relay-secret": secret, "user-agent": "veyra-relay" });
-    } catch (error) {
-      failures += 1;
-      if (!connected) say(`!   tunnel could not open (${error && error.message || error})`);
-      await sleep(1500);
-      continue;
-    }
-    connected = true;
-    failures = 0;
+  let socket = null;
+  try {
+    socket = await MiniSocket.connect(url, { "x-veyra-relay-secret": secret, "user-agent": "veyra-relay" });
+  } catch (error) {
+    say(`!   tunnel could not open (${error && error.message || error})`);
+    await sleep(1500);
+    return { open: false, lived: 0 };
+  }
+  {
     // Kept so a socket that dies says how long it lived and who ended it: a
     // proxy in the middle closes a quiet link with a code of its own, a lost
     // network leaves no frame at all, and the two need different fixes.
@@ -2040,10 +2044,48 @@ async function runTunnel() {
     const closeInfo = socket.closeInfo;
     const lived = Math.round((Date.now() - openedAt) / 1000);
     const frames = inbound === 1 ? "1 frame" : `${inbound} frames`;
-    say(`tunnel closed after ${lived}s (${frames} in) — ${closeInfo ? `code ${closeInfo.code}${closeInfo.reason ? ` “${closeInfo.reason}”` : ""}` : "no close frame, the link dropped"} — reconnecting`);
-    await sleep(1000);
+    say(`tunnel closed after ${lived}s (${frames} in) — ${closeInfo ? `code ${closeInfo.code}${closeInfo.reason ? ` “${closeInfo.reason}”` : ""}` : "no close frame, the link dropped"}`);
+    await sleep(700);
+    return { open: true, lived: Date.now() - openedAt };
   }
-  return connected;
+}
+
+// Run the pollers for a while. A relay on the polling path speaks plain HTTP, so
+// a proxy that cuts idle sockets has nothing to cut.
+async function pollFor(ms) {
+  const stopAt = ms > 0 ? Date.now() + ms : 0;
+  await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i, stopAt)));
+}
+
+// Choose a transport. The socket is better while it lasts — one connection
+// instead of two requests per asset — but it is not worth a reconnect every
+// half minute: each drop strands the job it was carrying and makes the relay
+// look like it is flapping. So short-lived tunnels are counted, and after two
+// the relay works over plain requests for a cooldown, then tries the socket
+// again. Nothing here is sticky: a tunnel that stays up for good puts the relay
+// straight back on it.
+async function keepWorking() {
+  let strikes = 0;
+  let failures = 0;
+  while (true) {
+    const tunnel = await runTunnel();
+    if (!tunnel.open) {
+      failures += 1;
+      if (failures < 3) continue;
+      say("!   tunnel unavailable — carrying this relay on plain requests");
+      await pollFor(0);
+      return;
+    }
+    failures = 0;
+    if (tunnel.lived >= TUNNEL_SHORT_LIVED_MS) { strikes = 0; continue; }
+    strikes += 1;
+    if (strikes < 2) continue;
+    strikes = 0;
+    const minutes = Math.max(1, Math.round(TUNNEL_COOLDOWN_MS / 60_000));
+    say(`!   the tunnel is being cut after ${Math.max(1, Math.round(tunnel.lived / 1000))}s by something between this computer and Veyra`);
+    say(`    switching to plain requests for ${minutes} min — the relay stays connected either way, it just reconnects less`);
+    await pollFor(TUNNEL_COOLDOWN_MS);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2209,10 +2251,10 @@ async function main() {
     process.exit(0);
   });
   if (TUNNEL_ENABLED) {
-    if (await runTunnel()) return;
-    say("!   tunnel unavailable — falling back to polling");
+    await keepWorking();
+    return;
   }
-  await Promise.all(Array.from({ length: POLLERS }, (_, i) => poller(i)));
+  await pollFor(0);
 }
 
 // Required by the tests: the relay is a script, but its browser solver has to
