@@ -2686,7 +2686,9 @@ function relaySearchLaneFor(code) {
       });
       return { ok: r.ok && !r.truncated, status: r.status, text: r.body.toString("utf8"), finalUrl: r.finalUrl, retryAfterMs: r.retryAfterMs };
     } catch (error) {
-      return { ok: false, status: 0, text: "", error: error?.message || "render failed", retryAfterMs: error?.retryAfterMs };
+      const reason = `${error?.code ? `${error.code}: ` : ""}${error?.message || "render failed"}`;
+      log("warn", "SEARCH", `relay render failed for ${url} (${reason})`);
+      return { ok: false, status: 0, text: "", error: reason, retryAfterMs: error?.retryAfterMs };
     }
   };
   lane.web = createWebSearch({

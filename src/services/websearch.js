@@ -428,7 +428,7 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
         if (region) u.searchParams.set("gl", String(region).toLowerCase());
         if (offset) u.searchParams.set("start", String(Math.min(90, offset)));
         const answer = await renderText(u.href, { accept: "text/html", signal, timeoutMs: Math.max(timeoutMs, 20000), settleMs: 900 });
-        if (!answer.ok) throw Object.assign(new Error("Google search request failed"), { status: answer.status, retryAfterMs: answer.retryAfterMs });
+        if (!answer.ok) throw Object.assign(new Error(`Google search request failed: ${answer.error || answer.status || "no answer from the browser"}`), { status: answer.status, retryAfterMs: answer.retryAfterMs });
         const body = String(answer.text || "");
         if (/unusual traffic|recaptcha|sorry\/index|captcha/i.test(body)) throw Object.assign(new Error("Google asked for a challenge"), { code: "google-challenge" });
         if (/before you continue to google|consent\.google/i.test(body)) throw Object.assign(new Error("Google asked for consent"), { code: "google-consent" });
