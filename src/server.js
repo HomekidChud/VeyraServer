@@ -676,6 +676,10 @@ function noteRelayLiveness(verdict) {
     sessionManager.markRelay(verdict.sid);
     if (verdict.identity) deviceEgress.pairSession(verdict.sid, verdict.code);
   }
+  // A relay answering on a durable identity carries whichever session is open
+  // for its code, not only the one that started it. Hold every one of those so
+  // ending a browsing session never looks like the relay going away.
+  for (const sid of deviceEgress.sessionsForCode(verdict.code)) sessionManager.markRelay(sid);
   if (verdict.identity || verdict.permanent) relayIdentities.touch(verdict.code);
 }
 
@@ -11707,6 +11711,12 @@ function startVeyraServer() {
         relayTunnel = new RelayTunnel({
           deviceEgress,
           log: (level, source, msg) => serverLog(level, source, msg),
+          // The tunnel is a live relay: every frame it sends proves the program
+          // is still there, so the sessions it answers for stay held (and are
+          // never timed out) until the visitor disconnects.
+          onSeen: code => {
+            for (const sid of deviceEgress.sessionsForCode(code)) sessionManager.markRelay(sid);
+          },
           authorize: async req => {
             const url = new URL(String(req.url || "/"), "http://localhost");
             const fake = {

@@ -1045,9 +1045,34 @@ async function waitForReady(browser, session, timeoutMs) {
 // script has to earn the right to the real document. Waiting for the title to
 // stop saying "Just a moment" (and for the clearance cookie to appear) is what
 // tells a lifted tab it may ask for the site's own files.
+// A managed challenge usually waits for one click on a checkbox drawn by an
+// iframe from another origin, so the page cannot reach into it. The widget is
+// always drawn at the top-left of its iframe, though, and a real click there is
+// a real click: aim at that corner and let the check decide.
+async function clickChallengeBox(browser, session) {
+  const found = await browser.devtools.send("Runtime.evaluate", {
+    expression: `(() => {
+      const frames = [...document.querySelectorAll('iframe')].filter(f => /challenges\.cloudflare\.com|turnstile/i.test(f.src || ''));
+      for (const frame of frames) {
+        const box = frame.getBoundingClientRect();
+        if (box.width > 40 && box.height > 40) return { x: box.left + 30, y: box.top + 30 };
+      }
+      return null;
+    })()`,
+    returnByValue: true
+  }, session).catch(() => null);
+  const spot = found && found.result && found.result.value;
+  if (!spot) return false;
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot.x, y: spot.y, button: "none" }, session).catch(() => {});
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mousePressed", x: spot.x, y: spot.y, button: "left", clickCount: 1 }, session).catch(() => {});
+  await browser.devtools.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: spot.x, y: spot.y, button: "left", clickCount: 1 }, session).catch(() => {});
+  return true;
+}
+
 async function waitOutChallenge(browser, session, timeoutMs) {
   const deadline = Date.now() + Math.max(3000, timeoutMs);
   let title = "";
+  let clicks = 0;
   while (Date.now() < deadline) {
     const probe = await browser.devtools.send("Runtime.evaluate", {
       expression: "({title: document.title || '', ready: document.readyState || '', cleared: /(?:^|;\\s*)cf_clearance=/.test(document.cookie || '')})",
@@ -1058,6 +1083,11 @@ async function waitOutChallenge(browser, session, timeoutMs) {
     title = String(value.title || "");
     const answered = value.ready === "complete" && title && !looksChallengedTitle(title) && !looksBlockedAnswer("", title);
     if (answered || value.cleared) return true;
+    // Try the box twice: once as drawn, once after the widget has had time to
+    // appear inside its iframe. More than that reads as a bot tapping away.
+    if (clicks < 2 && looksChallengedTitle(title)) {
+      if (await clickChallengeBox(browser, session)) clicks += 1;
+    }
     await sleep(500);
   }
   return false;
@@ -1364,6 +1394,7 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     await browser.devtools.send("Page.navigate", { url }, session);
     const deadline = Date.now() + Math.max(5000, timeoutMs);
     let cleared = false;
+    let clicks = 0;
     while (Date.now() < deadline) {
       await sleep(600);
       const probe = await browser.devtools.send("Runtime.evaluate", {
@@ -1380,6 +1411,12 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
         return null;
       }
       if (value.ready === "complete" && value.text > 0 && !looksChallengedTitle(value.title)) { cleared = true; break; }
+      // A managed challenge waits for a click on a box drawn by another origin;
+      // the page cannot press it, but the browser can be aimed at it.
+      if (clicks < 3 && looksChallengedTitle(value.title)) {
+        if (await clickChallengeBox(browser, session)) clicks += 1;
+        await sleep(1200);
+      }
     }
     if (!cleared) {
       const last = await browser.devtools.send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, session).catch(() => null);
@@ -1874,7 +1911,11 @@ function refusalMessage(error) {
 async function runTunnel() {
   const base = server.replace(/\/+$/, "").replace(/^http/, "ws");
   const caps = relayCaps();
-  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}`;
+  // The build this process is running, so the server can tell a relay that has
+  // taken the latest script from one still on an old copy (a tunnel-only relay
+  // never polls, and the poll is where this used to travel).
+  const build = process.env.VEYRA_RELAY_SOURCE || "";
+  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}`;
   let connected = false;
   let failures = 0;
   while (failures < 3) {
