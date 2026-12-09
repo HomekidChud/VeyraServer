@@ -34,6 +34,11 @@ assert.ok(encrypted.every(r => !/google\.com/.test(r.url)), "no google.com links
 const legacyHtml = `<div class="g"><a href="https://example.org/a"><h3>Example result</h3></a><div>A description.</div></div>`;
 assert.equal(parseGoogleHtml(legacyHtml).length, 1, "classic div.g markup still parses");
 
+// A rendered Google page talks about captchas in its own scripts. That must
+// not be read as a challenge on a page that carries real results.
+const withCaptchaWords = modernHtml.replace("</body>", '<script>var captchaNote = "/sorry/index recaptcha consent.google.com";</script></body>');
+assert.equal(parseGoogleHtml(withCaptchaWords).length, 2, "captcha words in page scripts do not hide results");
+
 (async () => {
   // A lane with no key and no renderer must not claim Google.
   const plain = createWebSearch({ fetchText: async () => { throw new Error("should not be called"); } });
@@ -52,5 +57,24 @@ assert.equal(parseGoogleHtml(legacyHtml).length, 1, "classic div.g markup still 
   assert.equal(answer.results.length, 2);
   assert.equal(answer.provider, "google");
   assert.deepEqual(answer.providersUsed, ["google"]);
+
+  // Same render, plus a script that merely mentions captchas: results stand.
+  const captchaRelay = createWebSearch({
+    fetchText: async () => { throw new Error("not used"); },
+    renderText: async () => ({ ok: true, status: 200, text: withCaptchaWords }),
+    env: { WEB_SEARCH_ORDER: "google", WEB_SEARCH_PROVIDER_TIMEOUT_MS: "9000" }
+  });
+  const captchaAnswer = await captchaRelay.search("weather in cardiff", { feed: true, limit: 10 });
+  assert.equal(captchaAnswer.results.length, 2, "a page with results is not reported as a challenge");
+
+  // A real interstitial, with nothing on it, is named for what it is.
+  const walled = createWebSearch({
+    fetchText: async () => { throw new Error("not used"); },
+    renderText: async () => ({ ok: true, status: 429, text: "<html><head><title>Sorry...</title></head><body>Our systems have detected unusual traffic</body></html>" }),
+    env: { WEB_SEARCH_ORDER: "google", WEB_SEARCH_PROVIDER_TIMEOUT_MS: "9000" }
+  });
+  const walledAnswer = await walled.search("weather in cardiff", { feed: true, limit: 10 });
+  assert.equal(walledAnswer.results.length, 0);
+  assert.equal(walledAnswer.attempts.find(a => a.provider === "google").error, "google-challenge", "a blank challenge page is reported as a challenge");
   console.log("google-html-search ok");
 })().catch(error => { console.error(error); process.exit(1); });

@@ -349,6 +349,11 @@ function errorSummary(provider, error) {
   const causeCode = String(error?.cause?.code || error?.code || "").toUpperCase();
   const networkCode = /ENOTFOUND|EAI_AGAIN/.test(causeCode) ? "dns-error" : /CERT|TLS|SSL/.test(causeCode) ? "tls-error" : /ECONN|EHOST|ENET/.test(causeCode) ? "network-error" : "";
   const common = status === 429 ? "rate-limited" : status === 403 ? "forbidden" : status >= 500 ? "upstream-error" : error?.name === "AbortError" || error?.code === "FETCH_TIMEOUT" || error?.name === "TimeoutError" ? "timeout" : error instanceof SyntaxError ? "malformed-response" : networkCode || "request-failed";
+  // A challenge or a consent wall is more useful to the visitor than the
+  // status code it arrived with, so a provider that names one keeps it.
+  const named = error?.code === "google-challenge" ? { code: "google-challenge", classification: "challenge" }
+    : error?.code === "google-consent" ? { code: "google-consent", classification: "consent" } : null;
+  if (named) return named;
   if (provider === "google") return { code: common, classification: classifyGoogleResponse({ status, error: common }) };
   return { code: common };
 }
@@ -430,10 +435,16 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
         const answer = await renderText(u.href, { accept: "text/html", signal, timeoutMs: Math.max(timeoutMs, 20000), settleMs: 900 });
         if (!answer.ok) throw Object.assign(new Error(`Google search request failed: ${answer.error || answer.status || "no answer from the browser"}`), { status: answer.status, retryAfterMs: answer.retryAfterMs });
         const body = String(answer.text || "");
-        if (/unusual traffic|recaptcha|sorry\/index|captcha/i.test(body)) throw Object.assign(new Error("Google asked for a challenge"), { code: "google-challenge" });
-        if (/before you continue to google|consent\.google/i.test(body)) throw Object.assign(new Error("Google asked for consent"), { code: "google-consent" });
+        // Results first. A rendered Google page mentions captcha and consent
+        // in its own scripts and footer links, so a bare word match declared a
+        // challenge on a page that had ten results in it. Only a page that
+        // yields nothing is asked why it was empty.
         const results = parseGoogleHtml(body);
-        if (!results.length) throw new Error("Google returned no results");
+        if (!results.length) {
+          if (/\/sorry\/index|id="captcha-form"|name="captcha"|<title>[^<]*(?:unusual traffic|sorry)[^<]*<\/title>/i.test(body)) throw Object.assign(new Error("Google asked for a challenge"), { code: "google-challenge" });
+          if (/<title>[^<]*before you continue[^<]*<\/title>|action="https:\/\/consent\.google\.com/i.test(body)) throw Object.assign(new Error("Google asked for consent"), { code: "google-consent" });
+          throw new Error("Google returned no results");
+        }
         return { results, total: null, more: results.length >= 10, stride: 10 };
       }
       const u = new URL("https://www.googleapis.com/customsearch/v1"); u.searchParams.set("key", googleKey); u.searchParams.set("cx", googleCx); u.searchParams.set("q", q); u.searchParams.set("num", "10"); if (offset) u.searchParams.set("start", String(Math.min(91, offset + 1))); if (lang) u.searchParams.set("hl", lang);
