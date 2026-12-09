@@ -550,7 +550,9 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
       const info = params.isDeadlineExpired?.() ? { code: "overall-deadline", ...(name === "google" ? { classification: "timeout" } : {}) } : errorSummary(name, e);
       recordFailure(name, ms, info, e);
       log("warn", "SEARCH", `${name} search provider failed (${info.code})`);
-      return { name, results: [], ms, error: info.code, classification: info.classification };
+      // The code alone ("request-failed") cannot tell a visitor what went
+      // wrong with their own relay, so the message travels with it.
+      return { name, results: [], ms, error: info.code, classification: info.classification, detail: cleanText(e?.message, 160) };
     } finally { clearTimeout(timer); if (abortListener) controller.signal.removeEventListener("abort", abortListener); params.signal?.removeEventListener("abort", abortUpstream); }
   }
   async function search(query, { offset = 0, engine = "", preferGoogle = false, domainBrowse = false, lang = "", signal, limit = 20, noCache = false, region = "", shopping = false, feed = false, reference = false, topic = "", privateSearch = false } = {}) {
@@ -649,7 +651,7 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
     try { await Promise.all(Array.from({ length: Math.min(parallelism, eligible.length) }, worker)); }
     finally { clearTimeout(deadlineTimer); clearTimeout(enoughTimer); signal?.removeEventListener("abort", abortForCaller); }
     const successful = settled.filter(Boolean);
-    for (const item of successful) attempts.push({ provider: item.name, ms: item.ms, count: item.results.length, ...(item.cancelledAfterSufficientResults ? { skipped: "cancelled-after-sufficient-results" } : {}), ...(item.error ? { error: item.error, ...(item.classification ? { classification: item.classification } : {}) } : {}) });
+    for (const item of successful) attempts.push({ provider: item.name, ms: item.ms, count: item.results.length, ...(item.cancelledAfterSufficientResults ? { skipped: "cancelled-after-sufficient-results" } : {}), ...(item.error ? { error: item.error, ...(item.classification ? { classification: item.classification } : {}), ...(item.detail ? { detail: item.detail } : {}) } : {}) });
     const merged = new Map();
     for (const item of successful) for (const result of item.results) {
       const id = canonicalKey(result.url); const existing = merged.get(id);
