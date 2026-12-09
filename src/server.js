@@ -9670,7 +9670,25 @@ async function streamOversizeResponse(req, res, result, ctx) {
 // server knows which relay carries this session; merging it into the target
 // appended the code to every outbound request (sites saw it, and it travelled
 // into canonical URLs and history), so it is dropped here like `sid`.
-const PROXY_OWN_PARAMS = new Set(["url", "target", "u", "sid", "relay", "from", "download", "veyra_popup"]);
+// Parameters that steer the proxy itself. `render` and `settle` used to be
+// missing here, so asking a relay to render a page also appended `render=1` to
+// the destination URL — Google reads the extra parameter as noise, and any site
+// with a strict query contract could reject the request outright.
+const PROXY_OWN_PARAMS = new Set(["url", "target", "u", "sid", "relay", "from", "download", "veyra_popup", "render", "settle", "settleMs"]);
+// Google's search page cannot be plain-fetched from a datacenter or a script:
+// it answers /search with a 302 to /sorry/index, then "our systems have detected
+// unusual traffic". The same URL in a real browser returns results, so when a
+// relay is carrying the session this is a page to render, not to fetch.
+function isGoogleSearchUrl(raw) {
+  try {
+    const url = new URL(String(raw || ""));
+    if (!/^https?:$/.test(url.protocol)) return false;
+    if (!/^(?:www\.)?google\.[a-z]{2,}(?:\.[a-z]{2,})?$/i.test(url.hostname)) return false;
+    return url.pathname === "/search" && Boolean(String(url.searchParams.get("q") || "").trim());
+  } catch {
+    return false;
+  }
+}
 function mergeStrayProxyParams(req, canonical) {
   if (!canonical || !req.originalUrl) return canonical;
   let extra;
@@ -9759,8 +9777,14 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   // host is remembered for the session, so the escaped-path redirect and every
   // link inside the site keep rendering there instead of dropping to a fetch
   // that a challenge wall or a WebGL scene will never survive.
+  // A Google search page opened through a relay is rendered on the visitor's
+  // own computer even when the client did not ask: fetching it as bytes is what
+  // produced the captcha wall. The relay can only do this when it says it can
+  // render, so an older program still gets the plain fetch it understands.
+  const googleSearchView = isGoogleSearchUrl(canonical) && !!sid
+    && relayOnlyFor(sid) && deviceEgress.renderCapable(relayCodeFor(sid));
   const renderView = mode === "view" && method === "GET" && !download && !mediaRequest
-    && (String(query.render || "") === "1" || deviceEgress.renderHostMarked(sid, hostOf(canonical)));
+    && (String(query.render || "") === "1" || googleSearchView || deviceEgress.renderHostMarked(sid, hostOf(canonical)));
   if (renderView && sid && String(query.render || "") === "1") deviceEgress.markRenderHost(sid, hostOf(canonical));
   // A state-changing request (login, form submit, like, delete) invalidates
   // every cached rendered page for this session.
