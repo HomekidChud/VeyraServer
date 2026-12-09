@@ -344,7 +344,8 @@ class SessionManager {
     }
     
     for (const [sid, rec] of this.sessions) {
-      if (this.isPaused(sid)) continue; 
+      if (this.isPaused(sid)) continue;
+      if (this.relayHeld(rec)) continue;
       if (t - rec.lastUsed <= this.idleTtlMs && t - rec.createdAt <= this.hardTtlMs) continue;
       this.expire(sid, "idle"); n += 1;
     }

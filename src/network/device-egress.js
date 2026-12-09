@@ -247,6 +247,17 @@ class DeviceEgress {
     if (caps.size) this.caps.set(key, caps);
   }
 
+  /**
+   * Which build of the relay program this code is running. Reported by both the
+   * poll and the tunnel, because a tunnel-only relay never polls and would
+   * otherwise look permanently out of date.
+   */
+  setScript(code, script) {
+    const key = normalizeRelayCode(code);
+    if (!key || !script) return;
+    this.agent(key).script = String(script).slice(0, 64);
+  }
+
   /** Does this relay render pages in the visitor's own browser? */
   renderCapable(code) {
     const key = normalizeRelayCode(code);

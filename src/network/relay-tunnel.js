@@ -30,9 +30,12 @@ const TUNNEL_PATH = "/ws/device-relay";
 const MAX_PAYLOAD_BYTES = Number(process.env.RELAY_TUNNEL_MAX_PAYLOAD || 32 * 1024 * 1024);
 
 class RelayTunnel {
-  constructor({ deviceEgress, authorize, log = () => {} } = {}) {
+  constructor({ deviceEgress, authorize, onSeen, log = () => {} } = {}) {
     this.deviceEgress = deviceEgress;
     this.authorize = authorize;
+    // Called with the relay code whenever the socket proves it is alive, so the
+    // server can hold the sessions behind it open instead of timing them out.
+    this.onSeen = typeof onSeen === "function" ? onSeen : () => {};
     this.log = log;
     this.wss = null;
   }
@@ -70,16 +73,23 @@ class RelayTunnel {
     // page in the visitor's own browser). Sent on the connect URL so the
     // server never asks a program for work it does not understand.
     try {
-      const caps = new URLSearchParams(String(req.url || "").split("?")[1] || "").get("caps");
+      const params = new URLSearchParams(String(req.url || "").split("?")[1] || "");
+      const caps = params.get("caps");
       if (caps) this.deviceEgress.setCaps(code, caps);
+      // The build this program is running, so the status page can tell a relay
+      // that has taken the latest script from one that is still on an old copy.
+      const script = params.get("script");
+      if (script) this.deviceEgress.setScript(code, script);
     } catch {}
     // The device-egress layer talks to the socket directly: it only needs
     // readyState, send and close, which a ws object already has.
     const state = this.deviceEgress.attachTunnel(code, ws);
     if (!state) { try { ws.close(4004, "unknown relay"); } catch {} return; }
     this.log("info", "RELAY-TUNNEL", `Relay ${code.slice(0, 4)}… connected over one socket.`);
+    try { this.onSeen(code); } catch {}
     ws.on("message", data => {
       this.deviceEgress.markSeen(code);
+      try { this.onSeen(code); } catch {}
       let message = null;
       try { message = JSON.parse(String(data)); } catch { return; }
       if (!message || typeof message !== "object") return;
