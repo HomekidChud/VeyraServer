@@ -378,6 +378,12 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
   // a failure, so their health and breakers are untouched.
   const earlyCancelGraceMs = Math.max(0, Math.min(4000, env.WEB_SEARCH_EARLY_CANCEL_GRACE_MS == null ? 900 : Number(env.WEB_SEARCH_EARLY_CANCEL_GRACE_MS) || 0));
   const cacheTtlMs = Math.max(0, Math.min(600000, Number(env.WEB_SEARCH_CACHE_TTL_MS) || 30000));
+  // A lane that leaves through the visitor's own computer is slower per request
+  // than Veyra's hosting: the job travels out and the page comes back over a
+  // home link. The short per-engine ceilings below are right for a hosted
+  // fetch and cut a relayed one off mid-flight, which is why a relay search
+  // used to answer with nothing.
+  const relayTransport = Boolean(env.WEB_SEARCH_RELAY_TRANSPORT);
   const cache = new Map(); const MAX_CACHE = 200; const cooldowns = new Map(), nextAllowed = new Map();
   const health = Object.create(null);
   let stackBackoffUntil = 0;
@@ -386,7 +392,7 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
     stackoverflow: { available: () => true, async run(q, { offset, signal }) {
       const u = new URL("https://api.stackexchange.com/2.3/search/advanced");
       u.search = new URLSearchParams({ q, site: "stackoverflow", sort: "relevance", pagesize: String(WEB_FEED_STEP), page: String(1 + offset / WEB_FEED_STEP) }).toString();
-      const response = await fetchText(u.href, { signal, timeoutMs: Math.min(2800, timeoutMs), maxRedirects: 0 });
+      const response = await fetchText(u.href, { signal, timeoutMs: relayTransport ? Math.max(12000, timeoutMs) : Math.min(2800, timeoutMs), maxRedirects: 0 });
       if (!response.ok) throw Object.assign(new Error("Stack Exchange API request failed"), { status: response.status, retryAfterMs: response.retryAfterMs });
       const payload = JSON.parse(response.text);
       if (Number(payload.backoff) > 0) stackBackoffUntil = Date.now() + Number(payload.backoff) * 1000;
@@ -405,7 +411,7 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
       u.search = new URLSearchParams({ action: "query", list: "search", format: "json", formatversion: "2",
         srsearch: q, srnamespace: "0", srprop: "snippet", srinfo: "totalhits",
         srlimit: String(WEB_FEED_STEP), sroffset: String(offset) }).toString();
-      const response = await fetchText(u.href, { accept: "application/json", signal, timeoutMs: Math.min(3200, timeoutMs),
+      const response = await fetchText(u.href, { accept: "application/json", signal, timeoutMs: relayTransport ? Math.max(12000, timeoutMs) : Math.min(3200, timeoutMs),
         userAgent: "VeyraSearch/1.0 (+https://github.com/HomekidChud/VeyraServer)" });
       if (!response.ok) throw Object.assign(new Error("Wikipedia Search request failed"), { status: response.status, retryAfterMs: response.retryAfterMs });
       const payload = JSON.parse(response.text);

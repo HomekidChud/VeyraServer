@@ -68,7 +68,11 @@ const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELA
 // that dies young twice sends the relay onto plain requests for a while, and it
 // tries the socket again after that.
 const TUNNEL_SHORT_LIVED_MS = Number(process.env.VEYRA_RELAY_TUNNEL_SHORT_MS || 90_000);
-const TUNNEL_COOLDOWN_MS = Number(process.env.VEYRA_RELAY_TUNNEL_COOLDOWN_MS || 5 * 60_000);
+// Five minutes on plain requests was too long: every job then waited for a
+// poller, so a relay search took ten seconds and often answered with nothing.
+// A dropped socket costs one reconnect, so the relay returns to it quickly
+// and only backs off hard if it keeps dying within seconds of opening.
+const TUNNEL_COOLDOWN_MS = Number(process.env.VEYRA_RELAY_TUNNEL_COOLDOWN_MS || 45_000);
 // A relayed answer is a whole response, and a game engine is not a document:
 // poxel.io ships a 25.4 MB wasm file and an 8.5 MB data archive, so the old
 // 12 MiB ceiling made it impossible to load. 64 MiB covers an ordinary engine
@@ -2079,7 +2083,7 @@ async function keepWorking() {
     failures = 0;
     if (tunnel.lived >= TUNNEL_SHORT_LIVED_MS) { strikes = 0; continue; }
     strikes += 1;
-    if (strikes < 2) continue;
+    if (strikes < 3) continue;
     strikes = 0;
     const minutes = Math.max(1, Math.round(TUNNEL_COOLDOWN_MS / 60_000));
     say(`!   the tunnel is being cut after ${Math.max(1, Math.round(tunnel.lived / 1000))}s by something between this computer and Veyra`);
