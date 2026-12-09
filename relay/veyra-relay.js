@@ -786,10 +786,36 @@ class DevTools {
 let browserState = null;
 let browserDisabled = false;
 
+// A clearance a site handed this browser — Cloudflare's cookie, Google's
+// consent and trust cookies — is only worth anything if the profile that holds
+// it survives the run. A fresh temporary profile per launch threw away every
+// clearance the moment the challenge tab closed, so the next page started from
+// nothing and the site asked again. The profile now lives beside the relay's
+// own state, one per relay identity, and is reused until it is deleted.
+function browserProfileDir() {
+  const override = String(process.env.VEYRA_RELAY_PROFILE || "").trim();
+  if (override) {
+    fs.mkdirSync(override, { recursive: true, mode: 0o700 });
+    return override;
+  }
+  const base = path.join(os.homedir(), ".veyra", "relay-browser");
+  const name = String(code || "relay").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "relay";
+  const dir = path.join(base, name);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch {
+    // A read-only home is not a reason to refuse a browser: fall back to the
+    // temporary directory so the relay still solves what it can.
+    return fs.mkdtempSync(path.join(os.tmpdir(), "veyra-relay-browser-"));
+  }
+}
+
 async function launchBrowser() {
   const binary = findBrowser();
   if (!binary) return null;
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "veyra-relay-browser-"));
+  const profile = browserProfileDir();
+  const discard = !String(process.env.VEYRA_RELAY_PROFILE || "").trim() && !profile.includes(`${path.sep}.veyra${path.sep}`);
   const args = [
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
@@ -809,7 +835,12 @@ async function launchBrowser() {
     args.unshift(`--user-agent=${USER_AGENT}`, "--headless=new", "--disable-gpu", "--mute-audio", "--hide-scrollbars");
   }
   const child = spawn(binary, args, { stdio: "ignore" });
-  const stop = () => { try { child.kill(); } catch {} try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} };
+  // Only a throwaway profile is deleted on exit; a persistent one is the whole
+  // point of the change, and deleting it would take the clearances with it.
+  const stop = () => {
+    try { child.kill(); } catch {}
+    if (discard) { try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} }
+  };
   process.once("exit", stop);
   const portFile = path.join(profile, "DevToolsActivePort");
   for (let i = 0; i < 160; i++) {
@@ -1393,14 +1424,22 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     }
     await browser.devtools.send("Page.navigate", { url }, session);
     const deadline = Date.now() + Math.max(5000, timeoutMs);
+    // A page-context evaluate waits on the renderer. A renderer busy with a
+    // wasm compile, a challenge script or a frozen tab never answers, and the
+    // call's own 30 s ceiling then ran past the budget the server was keeping:
+    // the server gave up first, the job was recorded as a timeout with no
+    // status at all, and the page looked like it had simply stopped. Every
+    // call below waits no longer than the budget that is left.
+    const remaining = () => Math.max(200, deadline - Date.now());
     let cleared = false;
     let clicks = 0;
     while (Date.now() < deadline) {
-      await sleep(600);
+      await sleep(Math.min(600, remaining()));
+      if (Date.now() >= deadline) break;
       const probe = await browser.devtools.send("Runtime.evaluate", {
         expression: "({title: document.title || '', ready: document.readyState || '', text: document.body ? document.body.innerText.length : 0, blocked: /access denied|used cloudflare to restrict access|you have been blocked|error 10[12]\\d/i.test((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 4000) : ''))})",
         returnByValue: true
-      }, session).catch(() => null);
+      }, session, Math.min(10_000, remaining())).catch(() => null);
       const value = probe && probe.result && probe.result.value;
       if (!value) continue;
       if (value.blocked) {
@@ -1419,7 +1458,7 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
       }
     }
     if (!cleared) {
-      const last = await browser.devtools.send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, session).catch(() => null);
+      const last = await browser.devtools.send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, session, 5000).catch(() => null);
       const title = String(last?.result?.value || "a challenge");
       // A quiet (headless) browser is what a "captcha"/"unusual traffic" page is
       // judging. Open a real window once and try again: a window is the only
@@ -1437,10 +1476,14 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     // A scripted page is "complete" before its first frame is drawn or its data
     // has arrived; the wait is what turns a skeleton into a usable document.
     if (settleMs > 0) await sleep(settleMs);
+    // The document itself is copied after the page has been declared clear, and
+    // that copy is the one call that must not be cut short: a 1 MB Google page
+    // serialises slower than a probe. It gets its own ceiling instead of the
+    // loop's exhausted one.
     const dom = await browser.devtools.send("Runtime.evaluate", {
       expression: "'<!doctype html>\\n' + document.documentElement.outerHTML",
       returnByValue: true
-    }, session);
+    }, session, 25_000).catch(() => null);
     const html = String(dom && dom.result && dom.result.value || "");
     if (!html || html.length < 64) return null;
     const cookieResult = await browser.devtools.send("Network.getAllCookies", {}, session).catch(() => null);

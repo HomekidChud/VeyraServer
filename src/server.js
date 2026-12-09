@@ -56,7 +56,10 @@ const { RelayIdentities } = require("./network/relay-identities");
 const { registerPerplexityLink } = require("./perplexity-link");
 const { createRelayFirstPolicy } = require("./network/relay-first-hosts");
 const { relayJoinPage, RELAY_SCRIPT_URL } = require("./relay-page");
-const deviceEgress = new DeviceEgress();
+// The render budget comes from configuration (RELAY_RENDER_TIMEOUT_MS) rather
+// than the device layer's own default, so an operator can widen one number and
+// have both the queue deadline and the proxy's outer timer follow it.
+const deviceEgress = new DeviceEgress({ renderTimeoutMs: Number(process.env.RELAY_RENDER_TIMEOUT_MS || 120000) });
 // Relay identities outlive browsing sessions on purpose: the relay is a program
 // the visitor started, and it should keep working until they stop it.
 const relayIdentities = new RelayIdentities({ log: (level, source, message) => setImmediate(() => serverLog(level, source, message)) });
@@ -318,6 +321,11 @@ const CFG = Object.freeze({
   // finishes loading. This budget covers the relay's fetch and the tunnel's
   // patience; the device layer adds its own slack on top.
   relayAssetTimeoutMs: numberEnv("RELAY_ASSET_TIMEOUT_MS", 120000, 5000, 300000),
+  // A render is the relay's browser opening a page, warming it, clearing a
+  // challenge and serialising the finished document. Ninety seconds covered a
+  // quiet page and nothing else; a Google search spends most of that on the
+  // warm visit and the consent handshake before its results are even drawn.
+  relayRenderTimeoutMs: numberEnv("RELAY_RENDER_TIMEOUT_MS", 120000, 20000, 300000),
   bodyTimeoutMs: numberEnv("BODY_TIMEOUT_MS", 15000, 1000, 120000),
   dnsTimeoutMs: numberEnv("DNS_TIMEOUT_MS", 4000, 500, 30000),
   maxRedirects: numberEnv("MAX_REDIRECTS", 6, 0, 15),
@@ -3133,7 +3141,7 @@ async function fetchCached(url, opts = {}) {
     const assetThroughRelay = deviceFirst && isLargeAssetRequest(normalized, assetHeaders, { render: !!renderInBrowser });
     const relayBudget = assetThroughRelay
       ? Math.max(CFG.relayAssetTimeoutMs, CFG.relayTimeoutMs) + 15_000
-      : Math.max(CFG.relayTimeoutMs, renderInBrowser ? 95000 : 0);
+      : Math.max(CFG.relayTimeoutMs, renderInBrowser ? CFG.relayRenderTimeoutMs + 10_000 : 0);
     const deviceOpts = {
       upstreamFetch: deviceEgress.fetchFor(relayCode), deviceEgress: true, noCache: true,
       // A document this session asked to have rendered in the visitor's own
@@ -3928,6 +3936,10 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
   // what it does on that computer, from that computer's address.
   (function(){
     var armed=false;
+    // A consent wall arms the page for one press, but only for a press on the
+    // wall itself: every other click belongs to the visitor's page and must
+    // keep working as it always did.
+    var armedConsent=false;
     function selectorFor(el){
       if(!el||el.nodeType!==1)return '';
       try{
@@ -3992,6 +4004,18 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     function onArmedClick(e){
       if(!armed)return;
       if(e.button&&e.button!==0)return;
+      // The dialog's own buttons live in the CMP's frame, whose document has
+      // no wrapper to match against: there, every press is the wall's press.
+      // In the page's document only a press on the wall itself is taken.
+      if(armedConsent){
+        var nested=false;
+        try{nested=!inTopDocument()&&/fundingchoices|consentmanager|onetrust|didomi|sourcepoint|usercentrics|quantcast|cookielaw|cmpbox/i.test(String(location.hostname||'')+String(location.pathname||''))}catch(err){nested=false}
+        if(!nested&&window.__VEYRA_CONSENT_SELECTOR){
+          var onWall=false;
+          try{onWall=!!(e.target&&e.target.closest&&e.target.closest(window.__VEYRA_CONSENT_SELECTOR))}catch(err){onWall=false}
+          if(!onWall)return;
+        }
+      }
       armed=false;
       try{document.documentElement.style.cursor=''}catch(err){}
       try{e.preventDefault();e.stopPropagation();e.stopImmediatePropagation()}catch(err){}
@@ -4010,6 +4034,7 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
       var d=e.data;if(!d||typeof d!=='object')return;
       if(d.type!=='veyra:relay-act-mode')return;
       armed=!!d.on;
+      armedConsent=!!d.consent;
       try{document.documentElement.style.cursor=armed?'crosshair':''}catch(err){}
       // A consent dialog in its own frame only reports a press if that frame is
       // armed too, and the app can only reach the top frame of this page.
@@ -4073,6 +4098,59 @@ function injectRuntime(html, original, sid = "", watchPlayer = null) {
     }
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
     else start();
+  })();
+  // A consent wall is not a broken page: the dialog is drawn, the button is
+  // there, and pressing it does nothing at all. That happens because the page
+  // on screen came back from a relay's browser as a finished document — the
+  // dialog is a picture of a form whose script lives in that other browser, and
+  // one frame further in (Google's funding choices, OneTrust, Didomi,
+  // consentmanager) nothing here can hear the press. The app cannot fix that by
+  // itself, so the page says it is there and the app offers to let this
+  // computer press it: the press happens in the browser that owns the dialog,
+  // the cookie lands in that browser's jar, and the reloaded page is gone.
+  (function(){
+    var CONSENT_SELECTORS=[
+      'iframe[src*="fundingchoicesmessages"]','#googlefcPresent','.fc-consent-root','.fc-dialog-container',
+      '#onetrust-banner-sdk','#onetrust-consent-sdk','.qc-cmp2-container','#cmpbox','.cmp-container',
+      '#didomi-host','[id^="sp_message_container"]','#usercentrics-root','.cc-window','#cookiebanner',
+      '[class*="consent-banner"]','[id*="cookie-consent"]'
+    ].join(',');
+    try{window.__VEYRA_CONSENT_SELECTOR=CONSENT_SELECTORS}catch(e){}
+    var announced='',tries=0;
+    function wall(){
+      // Only the page's own document can see the whole picture: a dialog in its
+      // own frame is found through the frame the page embeds.
+      if(!inTopDocument())return '';
+      try{
+        var el=document.querySelector(CONSENT_SELECTORS);
+        if(!el)return '';
+        var box=null;try{box=el.getBoundingClientRect()}catch(e){}
+        if(!box||box.width<2||box.height<2)return '';
+        // Which family it is, so the app can say something true about it.
+        var src=String(el.getAttribute&&el.getAttribute('src')||'')+' '+String(el.id||'')+' '+String(el.className||'');
+        if(/fundingchoices|googlefc/i.test(src))return 'google-funding-choices';
+        if(/onetrust/i.test(src))return 'onetrust';
+        if(/didomi/i.test(src))return 'didomi';
+        if(/cmpbox|consentmanager/i.test(src))return 'consentmanager';
+        if(/usercentrics/i.test(src))return 'usercentrics';
+        if(/qc-cmp/i.test(src))return 'quantcast';
+        if(/sp_message|sourcepoint/i.test(src))return 'sourcepoint';
+        return 'consent';
+      }catch(e){return ''}
+    }
+    function check(){
+      var kind=wall();
+      if(!kind||kind===announced)return;
+      announced=kind;
+      topPost({type:'veyra:consent-wall',kind:kind,url:CANONICAL,sessionId:SESSION_ID,inFrame:!inTopDocument()});
+    }
+    function inTopDocument(){try{return window===window.top}catch(e){return false}}
+    function start(){
+      check();
+      var iv=setInterval(function(){check();if(announced||++tries>=10)clearInterval(iv)},1200);
+      try{if(window.MutationObserver)new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}
+    }
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();
   })();
   // Tell the app the DOM is parsed so it can drop its loading screen without
   // waiting for the load event (all images, video and trackers).
