@@ -103,6 +103,53 @@ function parseStartpageHtml(html) {
   });
   return out;
 }
+// Google's result page, read from a browser that actually rendered it.
+//
+// A plain HTTP fetch of google.com/search gets a consent card, a captcha or a
+// page whose results only exist after JavaScript runs. The relay renders the
+// query in the visitor's own Chrome, so the document handed back here is the
+// one a person would see, and the anchors carry real hrefs.
+function googleUnwrap(href) {
+  const raw = String(href || "");
+  if (!raw) return "";
+  if (raw.startsWith("/url?")) {
+    try {
+      const p = new URL(raw, "https://www.google.com");
+      return p.searchParams.get("q") || p.searchParams.get("url") || "";
+    } catch { return ""; }
+  }
+  return raw;
+}
+const googleInternal = href => {
+  try {
+    const host = new URL(href).hostname.replace(/^www\./, "");
+    return /(^|\.)google\.[a-z.]{2,}$/i.test(host) || /(^|\.)gstatic\.com$/i.test(host) ||
+      /(^|\.)googleusercontent\.com$/i.test(host) || /(^|\.)youtube\.com$/i.test(host) && /\/results/i.test(href);
+  } catch { return true; }
+};
+function parseGoogleHtml(html) {
+  const $ = cheerio.load(String(html || ""));
+  const out = [], seen = new Set();
+  const push = (href, node) => {
+    const url = googleUnwrap(href);
+    if (!url || !/^https?:\/\//i.test(url) || googleInternal(url) || seen.has(url)) return;
+    const title = cleanText($(node).text(), 300);
+    if (!title) return;
+    const box = $(node).closest("div");
+    const snippet = cleanText(box.text().replace(title, ""), 400);
+    const item = row(url, title, snippet, "google");
+    if (!item) return;
+    seen.add(url); out.push(item);
+  };
+  // Modern markup: every organic result is an <h3> inside its own anchor.
+  $("a h3").each((_, h) => push($(h).closest("a").attr("href"), h));
+  // Older / simplified markup keeps the classic result container.
+  if (!out.length) $("div.g, div.MjjYud").each((_, el) => {
+    const a = $(el).find("a[href]").first();
+    push(a.attr("href"), $(el).find("h3").first().length ? $(el).find("h3").first() : a);
+  });
+  return out;
+}
 function parseYahooHtml(html) {
   const $ = cheerio.load(String(html || "")); const out = [];
   $("ol#web ol li, #web li, div.algo, li .dd.algo").each((_, el) => {
@@ -243,7 +290,7 @@ function errorSummary(provider, error) {
   return { code: common };
 }
 
-function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
+function createWebSearch({ fetchText, renderText = null, env = process.env, log = () => {} }) {
   const googleKey = env.GOOGLE_SEARCH_API_KEY || env.GOOGLE_API_KEY || "";
   const googleCx = env.GOOGLE_SEARCH_CX || env.GOOGLE_CSE_ID || "";
   const braveKey = env.BRAVE_SEARCH_API_KEY || "";
@@ -255,6 +302,13 @@ function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
   const overallDeadlineMs = Math.max(250, Math.min(60000, Number(env.WEB_SEARCH_DEADLINE_MS) || 12000));
   const earlyCancelWindowMs = Math.max(0, Math.min(5000, env.WEB_SEARCH_EARLY_CANCEL_WINDOW_MS == null ? 1000 : Number(env.WEB_SEARCH_EARLY_CANCEL_WINDOW_MS) || 0));
   const earlyResultThreshold = Math.max(1, Math.min(200, Number(env.WEB_SEARCH_EARLY_RESULT_THRESHOLD) || 40));
+  // Enough results is enough. Providers that are still connecting after the
+  // first page is already covered are stragglers, and waiting for them is what
+  // makes a search feel slow: one engine paging through a challenge held the
+  // whole answer until its own timeout. Once the page can be filled, the rest
+  // get a short grace and are then cancelled — recorded as "sufficient", not as
+  // a failure, so their health and breakers are untouched.
+  const earlyCancelGraceMs = Math.max(0, Math.min(4000, env.WEB_SEARCH_EARLY_CANCEL_GRACE_MS == null ? 900 : Number(env.WEB_SEARCH_EARLY_CANCEL_GRACE_MS) || 0));
   const cacheTtlMs = Math.max(0, Math.min(600000, Number(env.WEB_SEARCH_CACHE_TTL_MS) || 30000));
   const cache = new Map(); const MAX_CACHE = 200; const cooldowns = new Map(), nextAllowed = new Map();
   const health = Object.create(null);
@@ -297,7 +351,28 @@ function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
       });
       return { results, total: payload.query?.searchinfo?.totalhits, more: payload.continue?.sroffset === offset + WEB_FEED_STEP };
     } },
-    google: { available: () => !!(googleKey && googleCx), async run(q, { offset, lang, region, shopping, signal }) {
+    // Google, either through the paid Custom Search API or — when this lane
+    // exits from the visitor's own computer — by letting that computer's
+    // browser run the query. The browser path is why a relay gives you Google
+    // without a key: the request leaves their address, in their session.
+    google: { available: () => !!(googleKey && googleCx) || typeof renderText === "function", async run(q, { offset, lang, region, shopping, signal }) {
+      if (!(googleKey && googleCx)) {
+        const u = new URL("https://www.google.com/search");
+        u.searchParams.set("q", q);
+        u.searchParams.set("num", "20");
+        u.searchParams.set("pws", "0");
+        if (lang) u.searchParams.set("hl", String(lang).split("-")[0]);
+        if (region) u.searchParams.set("gl", String(region).toLowerCase());
+        if (offset) u.searchParams.set("start", String(Math.min(90, offset)));
+        const answer = await renderText(u.href, { accept: "text/html", signal, timeoutMs: Math.max(timeoutMs, 20000), settleMs: 900 });
+        if (!answer.ok) throw Object.assign(new Error("Google search request failed"), { status: answer.status, retryAfterMs: answer.retryAfterMs });
+        const body = String(answer.text || "");
+        if (/unusual traffic|recaptcha|sorry\/index|captcha/i.test(body)) throw Object.assign(new Error("Google asked for a challenge"), { code: "google-challenge" });
+        if (/before you continue to google|consent\.google/i.test(body)) throw Object.assign(new Error("Google asked for consent"), { code: "google-consent" });
+        const results = parseGoogleHtml(body);
+        if (!results.length) throw new Error("Google returned no results");
+        return { results, total: null, more: results.length >= 10, stride: 10 };
+      }
       const u = new URL("https://www.googleapis.com/customsearch/v1"); u.searchParams.set("key", googleKey); u.searchParams.set("cx", googleCx); u.searchParams.set("q", q); u.searchParams.set("num", "10"); if (offset) u.searchParams.set("start", String(Math.min(91, offset + 1))); if (lang) u.searchParams.set("hl", lang);
       if (region) u.searchParams.set("gl", region.toLowerCase());
       const r = await fetchText(u.href, { accept: "application/json", signal, timeoutMs }); if (!r.ok) throw Object.assign(new Error("Google Custom Search API request failed"), { status: r.status, retryAfterMs: r.retryAfterMs });
@@ -471,6 +546,22 @@ function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
     if (signal?.aborted) abortForCaller(); else signal?.addEventListener("abort", abortForCaller, { once: true });
     const deadlineTimer = setTimeout(() => { deadlineExpired = true; requestController.abort(); }, requestBudgetMs);
     const settled = new Array(eligible.length); let cursor = 0;
+    const enoughResults = Math.min(earlyResultThreshold, Math.max(6, requestedLimit));
+    let enoughAt = 0, enoughTimer = null;
+    // The check cannot live only after a provider returns: when the fast engine
+    // is the last one scheduled, nothing else runs to notice that the page is
+    // already full. The first provider to report results starts the grace clock.
+    const armSufficientResults = () => {
+      if (enoughAt || earlyCancelGraceMs <= 0) return;
+      enoughAt = Date.now();
+      enoughTimer = setTimeout(() => {
+        if (callerCancelled || deadlineExpired || earlyCancelled) return;
+        if (observedResultKeys.size < enoughResults) { enoughAt = 0; return; }
+        earlyCancelled = true;
+        requestController.abort();
+      }, earlyCancelGraceMs);
+      enoughTimer.unref?.();
+    };
     async function worker() {
       while (cursor < eligible.length && !requestController.signal.aborted) {
         const index = cursor++, name = eligible[index];
@@ -483,16 +574,17 @@ function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
         const item = await runProvider(name, specialist.has(name) || providers[name].native ? scope.text : providerQuery, { offset, limit: requestedLimit,
           lang: name === "wikipedia" ? referenceLang : providerLang, region, shopping, feed, filterRows: scopedRows,
           signal: requestController.signal, isCancelled: () => callerCancelled, isDeadlineExpired: () => deadlineExpired,
-          isEarlyCancel: () => earlyCancelled, onResults: at => { if (firstResultAt == null) firstResultAt = at; } });
+          isEarlyCancel: () => earlyCancelled, onResults: at => { if (firstResultAt == null) firstResultAt = at; armSufficientResults(); } });
         settled[index] = item;
         for (const result of item.results) { const key = canonicalKey(result.url); if (key) observedResultKeys.add(key); }
-        if (!callerCancelled && !deadlineExpired && !earlyCancelled && observedResultKeys.size >= earlyResultThreshold && deadlineAt - Date.now() <= earlyCancelWindowMs) {
-          earlyCancelled = true; requestController.abort();
+        if (!callerCancelled && !deadlineExpired && !earlyCancelled && observedResultKeys.size >= (deadlineAt - Date.now() <= earlyCancelWindowMs ? earlyResultThreshold : enoughResults)) {
+          if (!enoughAt) enoughAt = Date.now();
+          else if (earlyCancelGraceMs && Date.now() - enoughAt >= earlyCancelGraceMs) { earlyCancelled = true; requestController.abort(); }
         }
       }
     }
     try { await Promise.all(Array.from({ length: Math.min(parallelism, eligible.length) }, worker)); }
-    finally { clearTimeout(deadlineTimer); signal?.removeEventListener("abort", abortForCaller); }
+    finally { clearTimeout(deadlineTimer); clearTimeout(enoughTimer); signal?.removeEventListener("abort", abortForCaller); }
     const successful = settled.filter(Boolean);
     for (const item of successful) attempts.push({ provider: item.name, ms: item.ms, count: item.results.length, ...(item.cancelledAfterSufficientResults ? { skipped: "cancelled-after-sufficient-results" } : {}), ...(item.error ? { error: item.error, ...(item.classification ? { classification: item.classification } : {}) } : {}) });
     const merged = new Map();
@@ -538,4 +630,4 @@ function createWebSearch({ fetchText, env = process.env, log = () => {} }) {
   return { search, googleConfigured: () => configured("google"), order, providers: Object.keys(providers), diagnostics: () => ({ adaptiveOrdering: true, maxProviders, parallelism, overallDeadlineMs, providers: Object.fromEntries(Object.keys(providers).map(name => [name, healthSummary(name)])) }) };
 }
 
-module.exports = { createWebSearch, GENERAL_ENGINES, WEB_FEED_STEP, WEB_FEED_INDEX_OFFSET, parseDuckDuckGoHtml, parseBingHtml, parseMojeekHtml, parseEcosiaHtml, parseStartpageHtml, parseYahooHtml, parseGoogleApi, parseBraveApi, parseBingApi, unwrapBing, unwrapDuckDuckGo, classifyGoogleResponse, canonicalKey, rankResultsByRelevance, scoreResultRelevance, isTopicalResult, diversifyWebResults, minimumMatches, diceSimilarity };
+module.exports = { createWebSearch, GENERAL_ENGINES, WEB_FEED_STEP, WEB_FEED_INDEX_OFFSET, parseGoogleHtml, parseDuckDuckGoHtml, parseBingHtml, parseMojeekHtml, parseEcosiaHtml, parseStartpageHtml, parseYahooHtml, parseGoogleApi, parseBraveApi, parseBingApi, unwrapBing, unwrapDuckDuckGo, classifyGoogleResponse, canonicalKey, rankResultsByRelevance, scoreResultRelevance, isTopicalResult, diversifyWebResults, minimumMatches, diceSimilarity };
