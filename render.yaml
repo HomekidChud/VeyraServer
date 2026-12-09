@@ -11,10 +11,15 @@ services:
       # ---------- Veyra Access Gate (8.21.0) ----------
       # The whole service is invite-only: everyone else sees the waitlist screen.
       # Entry is via rotating invite links (/gate/<token>) or waitlist access keys.
-      # Serve one guest's freshly rewritten public page to the next guest (120 s,
-      # only pages fetched without cookies). Cuts repeat loads from seconds to ms.
+      # Never hand one visitor's rendered page to another: a shared copy can
+      # carry the last person's consent state or a half-finished sign-in.
       - key: VIEW_SHARED_GUESTS
-        value: "true"
+        value: "false"
+      # Pages are read fresh on every view, never from a cache.
+      - key: VIEW_CACHE_ENABLED
+        value: "false"
+      - key: CACHE_TTL_MS
+        value: "0"
       # A sleeping instance is a 30-50 s first page. The CI keep-warm cron runs
       # every few hours on a free plan, so point VEYRA_WARM_URL on an always-on
       # deployment (the browser lane, a Fly machine) at this service and it will

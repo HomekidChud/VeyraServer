@@ -74,18 +74,26 @@ function listen() {
     // Veyra's own is behind it.
     assert.equal(page.headers.get("x-veyra-cache"), null, "the relay's own page is not a cache hit");
 
-    // The rewrite is the expensive half of a page load (seconds on a small
-    // instance), so the session keeps its own copy and a repeat navigation is
-    // answered without another job. The entry is per session and per variant;
-    // the cross-session tier stays closed to a relay (below).
-    const hit = await fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}`, {
+    // A repeat navigation is read again, never replayed from a copy: the page
+    // in the relay's browser may have moved on since (a consent answer, a
+    // sign-in step), and a stale snapshot is exactly what makes those look
+    // broken. The relay gets the job, so the visitor sees what their browser
+    // sees now.
+    const repeatJob = deviceEgress.poll(code, 8000);
+    const repeatRequest = fetch(`${base}/api/view?url=${encodeURIComponent("https://example.com/")}&sid=${encodeURIComponent(sid)}`, {
       headers: { accept: "text/html", "sec-fetch-dest": "empty" }
     });
-    assert.equal(hit.status, 200);
-    assert.equal(hit.headers.get("x-veyra-cache"), "view-hit", "a repeat navigation is served from this session's copy");
-    assert.ok(/through the relay/.test(await hit.text()));
-    const idle = await deviceEgress.poll(code, 400);
-    assert.equal(idle, null, "a cached page queues no relay job");
+    const repeat = await repeatJob;
+    assert.ok(repeat && repeat.id, "a repeat navigation is fetched again rather than replayed");
+    deviceEgress.complete(code, repeat.id, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      bodyB64: Buffer.from(HTML).toString("base64")
+    });
+    const repeatResponse = await repeatRequest;
+    assert.equal(repeatResponse.status, 200);
+    assert.equal(repeatResponse.headers.get("x-veyra-cache"), null, "the repeat page is not a cache hit");
+    assert.ok(/through the relay/.test(await repeatResponse.text()));
 
     // Chromium is not a lane for a relayed session: the relay exists so nothing
     // is fetched from Veyra's address, and a hosted browser would do exactly
