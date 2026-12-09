@@ -373,6 +373,14 @@ const CFG = Object.freeze({
   viewCacheMaxEntries: numberEnv("VIEW_CACHE_MAX_ENTRIES", 128, 1, 512),
   viewCacheMaxBodyBytes: numberEnv("VIEW_CACHE_MAX_BODY_BYTES", 3 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
   viewCacheMaxTotalBytes: numberEnv("VIEW_CACHE_MAX_TOTAL_BYTES", 48 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024),
+  // Navigation prefetch: the page a visitor is pointing at is rendered into the
+  // view cache before the click, so the click lands on a finished response.
+  // Off only where the operator has to care about egress.
+  prefetchEnabled: boolEnv("PREFETCH_ENABLED", true),
+  prefetchMaxUrls: numberEnv("PREFETCH_MAX_URLS", 4, 1, 12),
+  prefetchPerWindow: numberEnv("PREFETCH_PER_WINDOW", 12, 1, 120),
+  prefetchWindowMs: numberEnv("PREFETCH_WINDOW_MS", 30000, 1000, 600000),
+  prefetchTimeoutMs: numberEnv("PREFETCH_TIMEOUT_MS", 20000, 2000, 60000),
   mediaRequestTimeoutMs: numberEnv("MEDIA_REQUEST_TIMEOUT_MS", 20000, 3000, 120000),
   mediaBodyTimeoutMs: numberEnv("MEDIA_BODY_TIMEOUT_MS", 12000, 2000, 120000),
   proxyInlineWarmScanChars: numberEnv("PROXY_INLINE_WARM_SCAN_CHARS", 800000, 10000, 3000000),
@@ -1726,8 +1734,13 @@ app.use((req, res, next) => {
   const start = process.hrtime.bigint();
   const requestId = String(req.get("X-Veyra-Request-ID") || crypto.randomUUID()).slice(0, 80);
   req.veyraRequestId = requestId;
+  // A prefetch is a page the visitor has only pointed at: it is not a request
+  // they made, so it does not belong in the traffic list and its subresources
+  // are not warmed (see the warm call in proxyRequest).
+  req.veyraPrefetch = String(req.get("x-veyra-prefetch") || "") === "1";
   res.setHeader("X-Veyra-Request-ID", requestId);
   res.on("finish", () => {
+    if (req.veyraPrefetch) return;
     if (req.veyraPrivateTraffic || (req.query?.sid && !canCacheSession(sessionManager.peek(req.query.sid)))) return;
     const ms = Number(process.hrtime.bigint() - start) / 1e6;
     const target = req.query?.url ? sanitizeLogUrl(req.query.url) : "";
@@ -4794,6 +4807,55 @@ ${pageActionsRuntime()}
     }catch{}
     return null;
   }
+  // Instant navigation. The pointer resting on a link is the earliest sign a
+  // page is about to open, and everything after the click — upstream fetch,
+  // rewrite, and on a relay a round trip through the visitor's own machine —
+  // can happen while the finger is still moving. The request goes to Veyra, not
+  // to the site directly: the server replays it with the request shape a real
+  // navigation sends, so the finished page is already in the rendered-page
+  // cache when the click lands. Nothing about the target is sent anywhere else,
+  // a page that changes state on a GET (log out, empty a basket) is skipped,
+  // and the whole thing stops after a handful of links so a directory page
+  // cannot turn a mouse sweep into a render each.
+  var pfSeen=Object.create(null),pfTimer=0,pfWarmed=0,pfBusy=false;
+  function prefetchWorthwhile(u){
+    try{
+      if(!/^https?:/i.test(u))return false;
+      if(u.split('#')[0]===String(virtualUrl).split('#')[0])return false;
+      var c=navigator.connection;
+      if(c&&(c.saveData||/^(?:slow-2g|2g)$/.test(String(c.effectiveType||''))))return false;
+      return true;
+    }catch(e){return false}
+  }
+  function prefetchPage(u){
+    if(pfBusy||pfWarmed>=6||!prefetchWorthwhile(u))return;
+    var seen=pfSeen[u];if(seen&&Date.now()-seen<20000)return;
+    pfSeen[u]=Date.now();pfWarmed++;
+    pfBusy=true;
+    var dest=(appEmbedded||!rootProxiedFrame())?'iframe':'document';
+    try{
+      fetch((API_ORIGIN||location.origin)+'/api/prefetch',{
+        method:'POST',credentials:'include',keepalive:true,
+        headers:{'content-type':'application/json'},
+        body:JSON.stringify({sid:SESSION_ID,from:virtualUrl,dest:dest,urls:[u]})
+      }).then(function(r){return r.text()}).catch(function(){}).then(function(){pfBusy=false});
+    }catch(e){pfBusy=false}
+  }
+  function prefetchIntent(ev){
+    try{
+      if(ev.type==='pointerover'&&ev.pointerType==='touch')return;
+      var a=anchorFromEvent(ev);if(!a||directElements.has(a)||a.hasAttribute('download'))return;
+      var tgt=String(a.getAttribute('target')||'').toLowerCase();
+      if(tgt&&tgt!=='_self'&&tgt!=='_top'&&tgt!=='_parent')return;
+      var raw=String(a.getAttribute('href')||'').trim();
+      if(!raw||raw.charAt(0)==='#'||/^(?:javascript|mailto|tel|data|blob):/i.test(raw))return;
+      var u=canonicalizeMaybeProxy(raw);if(!u)return;
+      clearTimeout(pfTimer);
+      pfTimer=setTimeout(function(){prefetchPage(u)},90);
+    }catch(e){}
+  }
+  document.addEventListener('pointerover',prefetchIntent,{passive:true});
+  document.addEventListener('focusin',prefetchIntent,true);
   document.addEventListener('click',function(ev){if(rootProxiedFrame()&&!appEmbedded)return;if(inspectMode){ev.preventDefault();ev.stopPropagation();let el=ev.target;while(el&&el.nodeType===1&&el.tagName==='HTML')el=el.parentElement;inspectSelected=el;if(el)inspectEmit('veyra:inspect-select',el);return;}
     // The anchor can live inside shadow DOM (MSN casual-game cards), where
     // ev.target is retargeted to the shadow host and closest() never finds
@@ -10366,7 +10428,10 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     }
   }
   res.status(result.status).send(payload);
-  if (mode === "view" && !req.veyraPrivateTraffic && CFG.sessionCacheEnabled && !result.truncated && !result.tooLarge && /html|xhtml|^$/i.test(result.contentType || "")) {
+  // A prefetch warms the document only. The click still loads the page's own
+  // assets, and warming them ahead of a page nobody opened spends the visitor's
+  // bandwidth — on a relay that is their home uplink, not ours.
+  if (!req.veyraPrefetch && mode === "view" && !req.veyraPrivateTraffic && CFG.sessionCacheEnabled && !result.truncated && !result.tooLarge && /html|xhtml|^$/i.test(result.contentType || "")) {
     if (shouldWarmPageResources(result.finalUrl || canonical)) {
       void warmPageResources(result.body.toString("utf8"), result.finalUrl || canonical, sid);
     }
@@ -10396,6 +10461,105 @@ app.get("/api/form-get/:target/:sid", async (req, res) => {
   } catch (e) {
     respondError(res, 502, `Veyra could not submit this form: ${e.message}`, "PROXY_FORM_GET_ERROR", { requestId: req.veyraRequestId });
   }
+});
+// --- Navigation prefetch ---------------------------------------------------
+// A pointer resting on a link is the earliest honest signal that a page is
+// about to be opened. Prefetching on it turns the wait after the click into
+// work that already happened, and it is the same win for every exit: the page
+// is rendered through whichever transport the session uses (direct, VPN or the
+// visitor's relay), so a relay-only session does not pay a cold fetch either.
+//
+// The page cannot do this itself. A frame's `fetch()` carries
+// `Sec-Fetch-Dest: empty`, and the rendered-page cache is keyed by that header
+// because a page rendered as a frame is not necessarily the same page rendered
+// as a top-level document. Veyra Browser's own new-tab prefetch had exactly
+// this bug: it warmed a key no navigation ever reads. So the endpoint replays
+// the request server-side with the dest the navigation will really send, and
+// the click finds its key already filled.
+const PREFETCH_SKIP_PATH = /(?:^|\/)(?:log-?out|sign-?out|signout|delete|remove|unsubscribe|checkout|basket|cart|payment|purchase)(?:[/?#._-]|$)/i;
+const prefetchBudgets = new Map(); // sid -> { at, used, inflight }
+function prefetchSlot(sid) {
+  const now = Date.now();
+  let slot = prefetchBudgets.get(sid);
+  if (!slot) {
+    slot = { at: now, used: 0, inflight: 0 };
+    prefetchBudgets.set(sid, slot);
+  } else if (now - slot.at > CFG.prefetchWindowMs) {
+    slot.at = now; slot.used = 0;
+  }
+  if (prefetchBudgets.size > 4000) {
+    for (const [key, value] of prefetchBudgets) if (now - value.at > CFG.prefetchWindowMs) prefetchBudgets.delete(key);
+  }
+  return slot;
+}
+// Only a page that could be opened is worth warming: an href that changes
+// state (log out, empty the basket) is never prefetched, because a prefetch is
+// a GET the visitor did not ask for.
+function prefetchTarget(value, from) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.length > 2048) return "";
+  let url;
+  try { url = new URL(raw, from || undefined); } catch { return ""; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  if (url.username || url.password) return "";
+  if (url.href.length > 2048) return "";
+  if (PREFETCH_SKIP_PATH.test(url.pathname)) return "";
+  return url.href;
+}
+// The loopback origin is the process's own listener. Tests start the app on an
+// ephemeral port, so they point this at it.
+function prefetchLoopback() {
+  try { const injected = app.locals.veyraLoopbackOrigin; if (typeof injected === "function") return String(injected()); } catch {}
+  return `http://127.0.0.1:${PORT}`;
+}
+async function warmNavigation(sid, target, dest, { ua = "", language = "" } = {}) {
+  // The body is drained rather than kept: the render is finished and cached
+  // when the last chunk goes, so dropping the stream cancels the work just paid
+  // for. Nothing here is sent on to a visitor — there is no visitor yet.
+  try {
+    const url = `${prefetchLoopback()}/api/view?url=${encodeURIComponent(target)}&sid=${encodeURIComponent(sid)}`;
+    const answer = await fetch(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(CFG.prefetchTimeoutMs),
+      headers: {
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ...(language ? { "accept-language": language } : {}),
+        ...(ua ? { "user-agent": ua } : {}),
+        "sec-fetch-dest": dest,
+        "sec-fetch-mode": "navigate",
+        "x-veyra-prefetch": "1"
+      }
+    });
+    await answer.arrayBuffer();
+  } catch {}
+}
+app.post("/api/prefetch", (req, res) => {
+  res.setHeader("cache-control", "no-store");
+  if (!CFG.prefetchEnabled) return res.status(202).json({ ok: true, queued: 0, skipped: "disabled" });
+  const sid = normalizeSessionId(req.body?.sid || req.query?.sid || "");
+  const rec = sid ? sessionManager.peek(sid) : null;
+  if (!sid || !rec) return respondError(res, 404, "Veyra session not found. Start a new session.", "SESSION_NOT_FOUND");
+  // A private session caches nothing, so there is nothing to warm.
+  if (sessionManager.checkLimit(sid) || rec.incognito) return res.status(202).json({ ok: true, queued: 0, skipped: "private" });
+  // `document` or `iframe`: whichever link shape is in front of the visitor.
+  const dest = String(req.body?.dest || "").toLowerCase() === "document" ? "document" : "iframe";
+  const from = String(req.body?.from || req.get("referer") || "").slice(0, 2048);
+  const list = (Array.isArray(req.body?.urls) ? req.body.urls : [req.body?.url]).slice(0, CFG.prefetchMaxUrls);
+  const slot = prefetchSlot(sid);
+  const ua = String(req.get("user-agent") || "").slice(0, 300);
+  const language = String(req.get("accept-language") || "").slice(0, 120);
+  let queued = 0;
+  for (const value of list) {
+    if (slot.inflight >= 1 || slot.used >= CFG.prefetchPerWindow) break;
+    const target = prefetchTarget(value, from);
+    if (!target) continue;
+    slot.used += 1;
+    slot.inflight += 1;
+    queued += 1;
+    void warmNavigation(sid, target, dest, { ua, language })
+      .finally(() => { slot.inflight = Math.max(0, slot.inflight - 1); });
+  }
+  res.status(202).json({ ok: true, queued });
 });
 app.get("/api/view", async (req, res) => { try { await proxyViewGet(req, res); } catch (e) {
   
