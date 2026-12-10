@@ -1930,7 +1930,7 @@ function registerIpc() {
     applyBrowserBounds();
     return { ok: true };
   });
-  ipcMain.handle("browser:state", () => state.browserUse);
+  ipcMain.handle("browser:useState", () => state.browserUse);
   ipcMain.handle("browser:active", (_event, id) => {
     const clean = sessionsStore.safeId(id);
     if (!browserLive.has(clean)) return { ok: false, error: "That session is not open." };
@@ -1989,6 +1989,9 @@ if (!app.requestSingleInstanceLock()) {
     const quiet = process.argv.includes("--hidden") || Boolean(config.startHidden);
     if (!quiet) createSplash();
     createWindow({ show: false });
+    // Measure this computer once at start so the Browser tab opens with a
+    // verdict already in hand instead of a spinner.
+    refreshCapacity().catch(() => {});
     mainWindow.__toolWindow = Boolean(config.stealth?.enabled && config.stealth?.hideFromAltTab && process.platform === "win32");
     createTray();
     applyStealth();

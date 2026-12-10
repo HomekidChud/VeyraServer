@@ -63,7 +63,7 @@ contextBridge.exposeInMainWorld("veyra", {
   browserStop: id => ipcRenderer.invoke("browser:stop", id),
   browserDevTools: id => ipcRenderer.invoke("browser:devtools", id),
   browserBounds: bounds => ipcRenderer.invoke("browser:bounds", bounds),
-  browserUse: () => ipcRenderer.invoke("browser:state"),
+  browserUse: () => ipcRenderer.invoke("browser:useState"),
   browserActive: id => ipcRenderer.invoke("browser:active", id),
   onState: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload)),
   onLog: handler => ipcRenderer.on("relay:log", (_event, payload) => handler(payload)),

@@ -237,4 +237,12 @@ for (const cls of [".capCard", ".capStat", ".sessionCard", ".stage", ".stageChro
 }
 assert.match(styles, /\.browserView\.isBrowsing > \.head/, "an open session takes the whole tab");
 
+// A second ipcMain.handle on the same channel throws at startup and silently
+// kills every handler registered after it, so the app boots with half a bridge.
+const handled = [...main.matchAll(/ipcMain\.handle\("([^"]+)"/g)].map(match => match[1]);
+const duplicates = handled.filter((channel, index) => handled.indexOf(channel) !== index);
+assert.deepEqual(duplicates, [], `every ipc channel is registered once, got repeats: ${duplicates.join(", ")}`);
+assert.match(preload, /browserUse: \(\) => ipcRenderer\.invoke\("browser:useState"\)/, "the browser tab reads its own state channel");
+assert.equal(handled.filter(channel => channel === "browser:state").length, 1, "the browser-picker channel is not reused for the browser tab");
+
 console.log("relay-browser: capability grades, session isolation and the wired window all check out");

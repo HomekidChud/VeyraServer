@@ -704,7 +704,15 @@ function renderBrowserUse(payload) {
 
 async function refreshBrowserUse() {
   const payload = await window.veyra.browserUse();
-  if (payload) renderBrowserUse(payload);
+  if (!payload) return;
+  if (!payload.plan) {
+    const measured = await window.veyra.capacity();
+    if (measured?.plan) {
+      payload.plan = measured.plan;
+      if (measured.sessions) payload.sessions = measured.sessions;
+    }
+  }
+  renderBrowserUse(payload);
 }
 
 async function openSession(id) {
