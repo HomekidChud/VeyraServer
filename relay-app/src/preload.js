@@ -21,8 +21,14 @@ contextBridge.exposeInMainWorld("veyra", {
   browserState: () => ipcRenderer.invoke("browser:state"),
   testBrowser: () => ipcRenderer.invoke("browser:test"),
   apps: () => ipcRenderer.invoke("apps:list"),
+  checkUpdate: () => ipcRenderer.invoke("update:check"),
+  downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  installUpdate: () => ipcRenderer.invoke("update:install"),
+  openUpdatePage: () => ipcRenderer.invoke("update:open-page"),
+  machines: () => ipcRenderer.invoke("relay:machines"),
   fetchFile: url => ipcRenderer.invoke("downloads:fetch", url),
   onState: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload)),
   onLog: handler => ipcRenderer.on("relay:log", (_event, payload) => handler(payload)),
-  onDownloads: handler => ipcRenderer.on("downloads:changed", (_event, payload) => handler(payload))
+  onDownloads: handler => ipcRenderer.on("downloads:changed", (_event, payload) => handler(payload)),
+  onUpdate: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload.update || {}))
 });

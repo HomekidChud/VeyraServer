@@ -25,6 +25,14 @@ const APP_NAME = "Veyra";
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 const WEB_APP = "https://homekidchud.github.io/VeyraBrowser/web/browse";
 const MAX_LOG_LINES = 800;
+// Where a new build of this app comes from. The release keeps one tag and one
+// file name, so "the newest Veyra" is a fixed address instead of a page of
+// versioned downloads.
+const UPDATE_REPO = "HomekidChud/VeyraServer";
+const UPDATE_TAG = "relay-app-latest";
+const UPDATE_ASSET = "Veyra-Setup.exe";
+const UPDATE_MANIFEST = "latest.json";
+const UPDATE_BASE = process.env.VEYRA_UPDATE_BASE || `https://github.com/${UPDATE_REPO}/releases/download/${UPDATE_TAG}`;
 
 let mainWindow = null;
 let tray = null;
@@ -88,7 +96,12 @@ const state = {
   link: "",
   browser: { found: "", path: "", configured: false },
   logs: [],
-  downloads: []
+  downloads: [],
+  machines: [],
+  // The app updates itself: a build that has to be found and downloaded by hand
+  // is a build most people never take, and the relay only works as well as the
+  // version running on the visitor's computer.
+  update: { version: "", available: false, downloading: false, progress: 0, ready: false, error: "", checkedAt: 0, notes: "", installing: false }
 };
 
 // The log is also written beside the settings: a relay problem is usually
@@ -324,9 +337,34 @@ function testBrowser() {
       const passed = /Example Domain/i.test(output);
       if (passed) log(`✓   browser test passed in ${(ms / 1000).toFixed(1)}s (${path.basename(binary)})`);
       else log(`!   browser test failed — ${path.basename(binary)} did not load a page`);
-      finish(passed ? { ok: true, ms, browser: binary } : { ok: false, error: "The browser started but could not load a page. Try another browser in Settings.", browser: binary });
+      const answer = passed ? { ok: true, ms, browser: binary } : { ok: false, error: "The browser started but could not load a page. Try another browser in Settings.", browser: binary };
+      reportBrowserTest(answer);
+      finish(answer);
     });
   });
+}
+
+// A relay only finds out its browser cannot render when a page needs one, and
+// with two computers on one code the failing page may be the other machine's.
+// Sending the result up means the status page can name the computer instead of
+// leaving the visitor with "every page fails".
+function reportBrowserTest(result) {
+  const config = readConfig();
+  if (!config.code || !config.secret) return;
+  const body = JSON.stringify({
+    id: os.hostname(),
+    ok: !!result.ok,
+    ms: Number(result.ms) || 0,
+    error: result.error || "",
+    browser: result.browser ? path.basename(result.browser) : ""
+  });
+  fetch(`${String(config.server || DEFAULT_SERVER).replace(/\/+$/, "")}/api/relay/browser-test?code=${encodeURIComponent(config.code)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-veyra-relay-secret": config.secret },
+    body
+  }).then(response => {
+    if (response.ok) log(`↑   told Veyra this computer's browser ${result.ok ? "works" : "cannot render"}`);
+  }).catch(() => {});
 }
 
 function downloadsDir() {
@@ -467,6 +505,176 @@ function watchDownloads() {
   });
 }
 
+// ── starting up ────────────────────────────────────────────────────────────
+// The window has to read the relay's state, look for a browser and ask whether
+// a newer build exists before it can say anything true, and an empty window
+// that fills in a second later looks broken. A small splash says what it is
+// doing while that happens, then hands over.
+let splashWindow = null;
+
+function createSplash() {
+  splashWindow = new BrowserWindow({
+    width: 420,
+    height: 300,
+    frame: false,
+    resizable: false,
+    show: true,
+    transparent: false,
+    backgroundColor: "#0b1020",
+    icon: iconPath("icon.png") || undefined,
+    webPreferences: { contextIsolation: true, nodeIntegration: false }
+  });
+  splashWindow.loadFile(path.join(__dirname, "renderer", "splash.html"));
+  splashWindow.on("closed", () => { splashWindow = null; });
+}
+
+function closeSplash() {
+  if (!splashWindow) return;
+  const window = splashWindow;
+  splashWindow = null;
+  try { window.close(); } catch {}
+}
+
+// ── updates ────────────────────────────────────────────────────────────────
+// The build number is the only thing that decides whether an update exists, and
+// the manifest is written by the same job that builds the installer, so the two
+// can never disagree.
+function comparesNewer(candidate, current) {
+  const left = String(candidate || "").split(".").map(Number);
+  const right = String(current || "").split(".").map(Number);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const a = Number.isFinite(left[i]) ? left[i] : 0;
+    const b = Number.isFinite(right[i]) ? right[i] : 0;
+    if (a !== b) return a > b;
+  }
+  return false;
+}
+
+async function checkForUpdate({ quiet = false } = {}) {
+  const current = app.getVersion();
+  state.update.checkedAt = Date.now();
+  try {
+    const response = await fetch(`${UPDATE_BASE}/${UPDATE_MANIFEST}?t=${Date.now()}`, {
+      headers: { "cache-control": "no-cache", "user-agent": `Veyra/${current}` }
+    });
+    if (!response.ok) throw new Error(`the update server answered ${response.status}`);
+    const manifest = await response.json();
+    const version = String(manifest.version || "");
+    const available = comparesNewer(version, current);
+    state.update = {
+      ...state.update,
+      version: version || current,
+      available,
+      notes: String(manifest.notes || "").slice(0, 400),
+      error: available ? "" : state.update.error,
+      checkedAt: Date.now()
+    };
+    if (available) log(`↑   Veyra ${version} is available — this is ${current}`);
+    else if (!quiet) log(`✓   Veyra ${current} is the newest build`);
+    broadcast();
+    // A new build downloads on its own; installing is still the visitor's
+    // choice, because it closes the window.
+    if (available && !state.update.downloading && !state.update.ready) downloadUpdate();
+    return { ok: true, ...state.update, current };
+  } catch (error) {
+    state.update.error = `Could not check for updates: ${error.message}`;
+    if (!quiet) log(`!   ${state.update.error}`);
+    broadcast();
+    return { ok: false, error: state.update.error, current };
+  }
+}
+
+let updating = false;
+async function downloadUpdate() {
+  if (updating) return { ok: true, already: true };
+  if (!state.update.available && !state.update.version) return { ok: false, error: "No update to download." };
+  updating = true;
+  state.update.downloading = true;
+  state.update.progress = 0;
+  state.update.error = "";
+  broadcast();
+  const target = path.join(app.getPath("temp"), `${UPDATE_ASSET}`);
+  try {
+    const response = await fetch(`${UPDATE_BASE}/${UPDATE_ASSET}?t=${Date.now()}`, {
+      headers: { "user-agent": `Veyra/${app.getVersion()}` }
+    });
+    if (!response.ok || !response.body) throw new Error(`the download answered ${response.status}`);
+    const total = Number(response.headers.get("content-length") || 0);
+    const out = fs.createWriteStream(target);
+    const reader = response.body.getReader();
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.length;
+      out.write(Buffer.from(value));
+      const progress = total ? Math.min(99, Math.round((received / total) * 100)) : 0;
+      if (progress !== state.update.progress) {
+        state.update.progress = progress;
+        state.update.received = received;
+        state.update.total = total;
+        broadcast();
+      }
+    }
+    await new Promise(resolve => out.end(resolve));
+    state.update.ready = true;
+    state.update.progress = 100;
+    state.update.path = target;
+    log(`✓   downloaded Veyra ${state.update.version} (${(received / 1048576).toFixed(1)} MB)`);
+    broadcast();
+    if (Notification.isSupported()) new Notification({ title: `Veyra ${state.update.version} is ready`, body: "Open Veyra and choose Restart to update." }).show();
+    return { ok: true, path: target };
+  } catch (error) {
+    state.update.error = `Could not download the update: ${error.message}`;
+    log(`!   ${state.update.error}`);
+    return { ok: false, error: state.update.error };
+  } finally {
+    updating = false;
+    state.update.downloading = false;
+    broadcast();
+  }
+}
+
+function installUpdate() {
+  const installer = state.update.path;
+  if (!installer || !fs.existsSync(installer)) return { ok: false, error: "The update has not been downloaded yet." };
+  state.update.installing = true;
+  broadcast();
+  log("↑   closing Veyra to install the new build");
+  // The installer runs on its own: this process has to exit for it to replace
+  // the files it is running from.
+  try {
+    spawn(installer, [], { detached: true, stdio: "ignore", windowsHide: false }).unref();
+  } catch (error) {
+    state.update.installing = false;
+    return { ok: false, error: `Could not start the installer: ${error.message}` };
+  }
+  setTimeout(() => { quitting = true; app.quit(); }, 600);
+  return { ok: true };
+}
+
+// ── which computers are on this relay ──────────────────────────────────────
+// One code can be paired on more than one machine, and the machine holding the
+// tunnel answers for all of them. When pages fail instantly, this is how the
+// visitor can see that it is the other computer doing it — and which one.
+async function loadMachines() {
+  const config = readConfig();
+  if (!config.code || !config.secret) { state.machines = []; return { ok: false, error: "Not paired." }; }
+  try {
+    const response = await fetch(`${String(config.server || DEFAULT_SERVER).replace(/\/+$/, "")}/api/relay/status?code=${encodeURIComponent(config.code)}`, {
+      headers: { "x-veyra-relay-secret": config.secret, accept: "application/json" }
+    });
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    const payload = await response.json();
+    state.machines = Array.isArray(payload.instances) ? payload.instances : [];
+    state.tunnel = payload.tunnel ? "open" : state.tunnel;
+    broadcast();
+    return { ok: true, machines: state.machines };
+  } catch (error) {
+    return { ok: false, error: `Could not read this relay's machines: ${error.message}` };
+  }
+}
+
 // ── window and tray ────────────────────────────────────────────────────────
 function iconPath(name) {
   const candidates = [
@@ -496,10 +704,11 @@ function createWindow() {
   });
   mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
   mainWindow.once("ready-to-show", () => {
-    // Quiet only when there is a reason to be: started by Windows, or asked for
-    // with --hidden. A fresh install opens so the command can be pasted.
-    const config = readConfig();
-    const quiet = process.argv.includes("--hidden") || (config.startHidden && config.code && config.secret);
+    setTimeout(closeSplash, 450);
+    // Quiet only when Windows started it at login, which is the one launch
+    // nobody asked to watch. A window opened by hand always shows itself, and
+    // the relay inside it starts on its own because the app is paired.
+    const quiet = process.argv.includes("--hidden");
     if (!quiet) mainWindow.show();
   });
   // Closing the window leaves the relay running: that is the point of an app
@@ -602,6 +811,11 @@ function registerIpc() {
   ipcMain.handle("browser:test", () => testBrowser());
   ipcMain.handle("browser:state", () => ({ ...state.browser, candidates: browserCandidates().filter(candidate => { try { return fs.existsSync(candidate); } catch { return false; } }) }));
   ipcMain.handle("shell:open-web", (_event, url) => { shell.openExternal(url || WEB_APP); return { ok: true }; });
+  ipcMain.handle("update:check", () => checkForUpdate());
+  ipcMain.handle("update:download", () => downloadUpdate());
+  ipcMain.handle("update:install", () => installUpdate());
+  ipcMain.handle("update:open-page", () => { shell.openExternal(`https://github.com/${UPDATE_REPO}/releases/tag/${UPDATE_TAG}`); return { ok: true }; });
+  ipcMain.handle("relay:machines", () => loadMachines());
   ipcMain.handle("downloads:fetch", (_event, url) => fetchFile(url));
   ipcMain.handle("apps:list", () => {
     const dir = downloadsDir();
@@ -633,11 +847,14 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId("com.veyra.relay");
+    state.version = app.getVersion();
+    state.update.current = app.getVersion();
     const config = readConfig();
     state.config = config;
     detectBrowser(config);
     applyLoginItem(config);
     registerIpc();
+    createSplash();
     createWindow();
     createTray();
     watchDownloads();
@@ -646,12 +863,14 @@ if (!app.requestSingleInstanceLock()) {
       // point, and a window at login is a window nobody asked for.
     }
     // Only a configured relay starts on its own; a fresh install opens the
-    // window so the visitor can paste the command.
-    if (config.code && config.secret && (process.argv.includes("--hidden") || config.startHidden)) {
-      startRelay();
-    } else if (config.code && config.secret) {
-      startRelay();
-    }
+    // window so the visitor can paste the command. Once paired, the relay is
+    // running whenever the app is — "start it as soon as Veyra starts" — and it
+    // keeps running through every session that ends.
+    if (config.code && config.secret) startRelay();
+    loadMachines();
+    setTimeout(() => checkForUpdate({ quiet: true }), 4000);
+    setInterval(() => checkForUpdate({ quiet: true }), 6 * 60 * 60_000).unref?.();
+    setInterval(() => loadMachines(), 60_000).unref?.();
   });
 
   app.on("activate", () => { mainWindow?.show(); });

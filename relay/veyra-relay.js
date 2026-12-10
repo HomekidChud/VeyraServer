@@ -589,6 +589,18 @@ function browserCandidates() {
   return list;
 }
 
+// Which computer this relay is. Two machines can be paired to one code, and
+// only the one holding the tunnel is asked to answer — so every request that
+// tells the server what this program can do also says which computer it is.
+// Without it "the relay is broken" cannot be pinned on a machine.
+const MACHINE = (() => {
+  try { return String(os.hostname() || "").slice(0, 80) || "relay"; } catch { return "relay"; }
+})();
+function machineQuery() {
+  const browser = findBrowser();
+  return `&inst=${encodeURIComponent(MACHINE)}&os=${encodeURIComponent(process.platform)}${browser ? `&browser=${encodeURIComponent(path.basename(browser))}` : ""}`;
+}
+
 function findBrowser() {
   for (const candidate of browserCandidates()) {
     try { if (candidate && fs.existsSync(candidate)) return candidate; } catch {}
@@ -1958,7 +1970,7 @@ async function pollOnce() {
   // the child's environment, so the server can show "up to date" without anyone
   // reading a terminal — and prove that a self-update actually landed.
   const build = process.env.VEYRA_RELAY_SOURCE || "";
-  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}`;
+  const url = `${server}/api/relay/poll?code=${encodeURIComponent(code)}&wait=25000${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}${machineQuery()}`;
   const response = await fetch(url, { headers: { accept: "application/json", "x-veyra-relay-secret": secret } });
   if (response.status === 204) return null;
   if ([401, 402, 410].includes(response.status)) throw await refusal(response);
@@ -2144,7 +2156,7 @@ async function runTunnel() {
   // taken the latest script from one still on an old copy (a tunnel-only relay
   // never polls, and the poll is where this used to travel).
   const build = process.env.VEYRA_RELAY_SOURCE || "";
-  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}`;
+  const url = `${base}/ws/device-relay?code=${encodeURIComponent(code)}${caps ? `&caps=${encodeURIComponent(caps)}` : ""}${build ? `&script=${encodeURIComponent(build)}` : ""}${machineQuery()}`;
   let socket = null;
   try {
     socket = await MiniSocket.connect(url, { "x-veyra-relay-secret": secret, "user-agent": "veyra-relay" });

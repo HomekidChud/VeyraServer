@@ -80,6 +80,18 @@ class RelayTunnel {
       // that has taken the latest script from one that is still on an old copy.
       const script = params.get("script");
       if (script) this.deviceEgress.setScript(code, script);
+      // Which computer is holding this socket. A code can be paired on more
+      // than one machine, and only the one holding the tunnel is asked for
+      // work — so a page that fails has to name the computer that failed it.
+      const instance = params.get("inst") || params.get("host");
+      if (instance) {
+        this.deviceEgress.noteInstance(code, {
+          id: instance,
+          platform: params.get("os") || "",
+          browser: params.get("browser") || "",
+          connect: true
+        });
+      }
     } catch {}
     // The device-egress layer talks to the socket directly: it only needs
     // readyState, send and close, which a ws object already has.

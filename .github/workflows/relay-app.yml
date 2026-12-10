@@ -45,6 +45,20 @@ jobs:
           if ($files.Count -lt 2) { throw "expected an installer and a portable build" }
           $files | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
+      # The app decides whether an update exists by reading this file, and the
+      # same job that builds the installer writes it: the build number and the
+      # file it points at can never disagree.
+      - name: Write the update manifest
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $manifest = [ordered]@{
+            version    = $pkg.version
+            releasedAt = (Get-Date).ToUniversalTime().ToString("o")
+            notes      = "The newest Veyra build."
+          } | ConvertTo-Json
+          Set-Content -Path dist/latest.json -Value $manifest -Encoding utf8
+
       - uses: actions/upload-artifact@v4
         with:
           name: veyra-windows
@@ -60,5 +74,7 @@ jobs:
           name: Veyra for Windows (latest build)
           body: |
             The relay as a program: pair once, keep it in the tray, and pages and files that refuse Veyra come through this computer.
-          files: relay-app/dist/*.exe
+          files: |
+            relay-app/dist/*.exe
+            relay-app/dist/latest.json
           make_latest: false

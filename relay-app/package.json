@@ -1,7 +1,7 @@
 {
   "name": "veyra-relay-app",
   "productName": "Veyra Relay",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "description": "Veyra Relay on your computer \u2014 pairing, status, downloads and apps, in one window that lives in the tray.",
   "main": "src/main.js",
