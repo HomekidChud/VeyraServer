@@ -35,4 +35,15 @@ assert.match(relay, /\.then\(\(\) => runJob\(job\)\)/, "the remembered job is st
 assert.match(relay, /const result = await runJobOnce\(job\);/, "the poll path dedupes too");
 assert.match(relay, /runJobOnce\(message\.job\)/, "the tunnel path dedupes");
 
+// Two pages of one site opening at once in one browser look like automation to
+// a challenge and fight over the profile the first one is using, so renders of
+// a host queue behind each other.
+assert.match(relay, /function inHostQueue\(host, run\) \{/, "renders are queued per host");
+assert.match(relay, /await inHostQueue\(target\.hostname, \(\) => loadInBrowser\(job\.url/,
+  "the render job is what waits in that queue");
+assert.match(relay, /const trace = \{\};/,
+  "the challenge title travels with the call, not in a shared variable two pages could overwrite");
+assert.match(relay, /const third = await loadInBrowserOnce\(url, \{ \.\.\.retryOptions, timeoutMs: 25_000, challengeMs: 18_000, trace \}\);/,
+  "a page that reaches the clean profile is not spent for every page after it");
+
 console.log("Relay tunnel resilience checks passed");

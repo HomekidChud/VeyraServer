@@ -30,7 +30,7 @@ assert.match(relay, /await sleep\(900\);\n    \}\n    await browser\.devtools\.s
 assert.match(relay, /visibleRetry && !BROWSER_VISIBLE && BROWSER_MODE && canOpenWindow\(\) && looksChallengedTitle\(title\)/,
   "a quiet browser retries once in a real window");
 assert.match(relay, /await relaunchVisible\(\);/, "the retry uses the existing visible relaunch");
-assert.match(relay, /return loadInBrowserOnce\(url, \{ settleMs, timeoutMs, warm: false, visibleRetry: false \}\)/,
+assert.match(relay, /return loadInBrowserOnce\(url, \{ settleMs, timeoutMs, warm: false, visibleRetry: false, challengeMs, trace \}\)/,
   "the retry happens once, and does not warm the homepage twice");
 
 // A check that never clears is usually a clearance the profile is holding past
