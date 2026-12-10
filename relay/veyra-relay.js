@@ -791,11 +791,10 @@ class DevTools {
 
 let browserState = null;
 let browserDisabled = false;
-// Set by the single-attempt loader when a page was left on a challenge, and by
-// the profile helpers below, so the retry ladder can read them without a return
-// type that every other caller would have to unpack.
-let lastChallengeTitle = "";
-let cleanProfileUsed = false;
+// Shared with the profile helpers below. The title of the challenge a single
+// attempt gave up on travels back to the retry ladder in a `trace` object the
+// ladder owns — not in a module variable, because two pages can be loading at
+// once and the second one's attempt would overwrite the first one's answer.
 let forceCleanProfile = false;
 let cleanProfileDir = "";
 let browserLoads = 0;
@@ -1390,13 +1389,29 @@ function relayCaps() {
 // fetched bytes, and Veyra's hosted browser would answer from Veyra's address.
 // The relay loads the page here instead, waits for it to finish, and returns
 // what the browser built, so the visitor sees their own connection's result.
+// One browser, one profile, one page at a time per site. Two renders of the
+// same host overlapping in the same browser make the second request look like
+// automation to a challenge, and they fight over the profile the first one is
+// using — which is how a page ends up challenged three times in a row while a
+// single attempt on its own passes in four seconds. Work is queued per host and
+// each job still answers on its own.
+const hostChains = new Map();
+function inHostQueue(host, run) {
+  const previous = hostChains.get(host) || Promise.resolve();
+  const result = previous.then(run, run);
+  const tail = result.then(() => {}, () => {});
+  hostChains.set(host, tail);
+  tail.then(() => { if (hostChains.get(host) === tail) hostChains.delete(host); });
+  return result;
+}
+
 async function renderPage(job) {
   const target = allowedTarget(job.url);
   if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
   const started = Date.now();
   const settleMs = Math.max(0, Math.min(Number(job.settleMs) || 1500, 8000));
   const timeoutMs = Math.max(BROWSER_TIMEOUT_MS, (Number(job.timeoutMs) || 0) - 15000);
-  const loaded = await loadInBrowser(job.url, { settleMs, timeoutMs });
+  const loaded = await inHostQueue(target.hostname, () => loadInBrowser(job.url, { settleMs, timeoutMs }));
   if (!loaded) {
     say(`!   ${target.hostname} could not be rendered in this computer's browser`);
     return { id: job.id, error: "This computer's browser could not render that page.", errorCode: "DEVICE_RELAY_RENDER_FAILED" };
@@ -1437,8 +1452,8 @@ async function loadInBrowserOnce(url, options = {}) {
   }
 }
 
-async function loadInBrowserAttempt(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS, warm = true, visibleRetry = true, challengeMs = 10_000 } = {}) {
-  lastChallengeTitle = "";
+async function loadInBrowserAttempt(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS, warm = true, visibleRetry = true, challengeMs = 10_000, trace = null } = {}) {
+  if (trace) trace.title = "";
   const browser = await ensureBrowser();
   if (!browser) return null;
   let targetId = "";
@@ -1511,9 +1526,9 @@ async function loadInBrowserAttempt(url, { settleMs = 0, timeoutMs = BROWSER_TIM
         targetId = "";
         visibleHosts.add(safeHostname(url));
         const reopened = await relaunchVisible();
-        if (reopened) return loadInBrowserOnce(url, { settleMs, timeoutMs, warm: false, visibleRetry: false, challengeMs });
+        if (reopened) return loadInBrowserOnce(url, { settleMs, timeoutMs, warm: false, visibleRetry: false, challengeMs, trace });
       }
-      lastChallengeTitle = title;
+      if (trace) trace.title = title;
       say(`!   ${new URL(url).hostname} still shows "${title.slice(0, 60)}" in this browser`);
       return null;
     }
@@ -1614,23 +1629,29 @@ async function relaunchCleanProfile() {
 // up — a stale clearance in this profile, and a profile that is itself flagged —
 // both look identical from the outside.
 async function loadInBrowser(url, options = {}) {
-  const first = await loadInBrowserOnce(url, options);
+  // A clean profile is the last resort for this page, not for the whole run:
+  // the first page to need one used to spend it for every page after it, so the
+  // next game the visitor opened got no fallback at all.
+  const trace = {};
+  const first = await loadInBrowserOnce(url, { ...options, trace });
   if (first) return first;
-  if (!lastChallengeTitle) return null;
+  if (!trace.title) return null;
   let host = "";
   try { host = new URL(url).hostname; } catch { return null; }
-  const retryOptions = { ...options, visibleRetry: false, timeoutMs: Math.min(Number(options.timeoutMs) || BROWSER_TIMEOUT_MS, 20_000) };
+  // Six seconds, not the full window: when dropping the stale clearance is what
+  // fixes a check it does so in three or four seconds, and when it is not, the
+  // extra seconds are just the visitor waiting for the clean-profile step.
+  const retryOptions = { ...options, visibleRetry: false, timeoutMs: Math.min(Number(options.timeoutMs) || BROWSER_TIMEOUT_MS, 12_000), challengeMs: 6_000 };
   await dropClearanceCookies(url);
-  const second = await loadInBrowserOnce(url, retryOptions);
+  const second = await loadInBrowserOnce(url, { ...retryOptions, trace });
   if (second) { say(`✓   ${host} loaded after dropping this profile's stale clearance`); return second; }
-  if (!lastChallengeTitle || cleanProfileUsed) return null;
-  cleanProfileUsed = true;
+  if (!trace.title) return null;
   const reopened = await relaunchCleanProfile();
   if (!reopened) return null;
   // The last resort gets a longer window: a brand-new profile is a browser the
   // site has never seen, so its check starts from scratch and takes the few
   // seconds a first visit takes.
-  const third = await loadInBrowserOnce(url, { ...retryOptions, timeoutMs: 25_000, challengeMs: 18_000 });
+  const third = await loadInBrowserOnce(url, { ...retryOptions, timeoutMs: 25_000, challengeMs: 18_000, trace });
   if (third) say(`✓   ${host} loaded in a clean browser profile`);
   return third;
 }
