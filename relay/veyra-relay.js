@@ -62,17 +62,10 @@ const POLLERS = Number(process.env.VEYRA_RELAY_POLLERS || 48);
 const TUNNEL_ENABLED = !/^(0|off|no|false)$/i.test(String(process.env.VEYRA_RELAY_TUNNEL || "1"));
 // A socket is not always a socket all the way. Clouds and office proxies close a
 // long-lived WebSocket after a fixed time even while both ends are talking: this
-// one is killed every 25-40 s with no close frame, and the last downstream frame
-// arrives 20 s before that. Reconnecting forever is worse than not using it —
-// every drop loses the job in flight and drops the pairing window — so a tunnel
-// that dies young twice sends the relay onto plain requests for a while, and it
-// tries the socket again after that.
-const TUNNEL_SHORT_LIVED_MS = Number(process.env.VEYRA_RELAY_TUNNEL_SHORT_MS || 90_000);
-// Five minutes on plain requests was too long: every job then waited for a
-// poller, so a relay search took ten seconds and often answered with nothing.
-// A dropped socket costs one reconnect, so the relay returns to it quickly
-// and only backs off hard if it keeps dying within seconds of opening.
-const TUNNEL_COOLDOWN_MS = Number(process.env.VEYRA_RELAY_TUNNEL_COOLDOWN_MS || 45_000);
+// one is killed every 25-40 s with no close frame. A drop is therefore treated
+// as what it is — a reconnect — rather than as a fault to back off from: the
+// relay keeps the socket, reopens it in a couple of hundred milliseconds, and
+// never reruns a job twice because the server re-queued it in the gap.
 // A relayed answer is a whole response, and a game engine is not a document:
 // poxel.io ships a 25.4 MB wasm file and an 8.5 MB data archive, so the old
 // 12 MiB ceiling made it impossible to load. 64 MiB covers an ordinary engine
@@ -798,6 +791,14 @@ class DevTools {
 
 let browserState = null;
 let browserDisabled = false;
+// Set by the single-attempt loader when a page was left on a challenge, and by
+// the profile helpers below, so the retry ladder can read them without a return
+// type that every other caller would have to unpack.
+let lastChallengeTitle = "";
+let cleanProfileUsed = false;
+let forceCleanProfile = false;
+let cleanProfileDir = "";
+let browserLoads = 0;
 
 // A clearance a site handed this browser — Cloudflare's cookie, Google's
 // consent and trust cookies — is only worth anything if the profile that holds
@@ -806,6 +807,13 @@ let browserDisabled = false;
 // nothing and the site asked again. The profile now lives beside the relay's
 // own state, one per relay identity, and is reused until it is deleted.
 function browserProfileDir() {
+  if (forceCleanProfile) {
+    // One clean profile per run, not one per launch: a temp profile created on
+    // every relaunch would throw away the clearance the previous load just
+    // earned and put the next page back behind the same check.
+    if (!cleanProfileDir) cleanProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), "veyra-relay-clean-"));
+    return cleanProfileDir;
+  }
   const override = String(process.env.VEYRA_RELAY_PROFILE || "").trim();
   if (override) {
     fs.mkdirSync(override, { recursive: true, mode: 0o700 });
@@ -1413,9 +1421,24 @@ async function solveInBrowser(url) {
   return loaded;
 }
 
-// Load a page in this computer's browser, wait for it to settle (a challenge
-// page clears, a scripted page paints), and return the document plus cookies.
-async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS, warm = true, visibleRetry = true } = {}) {
+// One attempt: open the page, wait for it to settle, hand back the document.
+// `loadInBrowser` below is what callers use; this is the attempt it retries.
+async function loadInBrowserOnce(url, options = {}) {
+  // The browser is a single process and a load cannot be cancelled from
+  // outside, so anything that restarts it has to know whether a load is using
+  // it. Every attempt counts itself here; relaunchCleanProfile waits for the
+  // count to fall back to just itself instead of stopping the browser under
+  // another tab's page — that interruption is what left a page blank.
+  browserLoads += 1;
+  try {
+    return await loadInBrowserAttempt(url, options);
+  } finally {
+    browserLoads -= 1;
+  }
+}
+
+async function loadInBrowserAttempt(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS, warm = true, visibleRetry = true, challengeMs = 10_000 } = {}) {
+  lastChallengeTitle = "";
   const browser = await ensureBrowser();
   if (!browser) return null;
   let targetId = "";
@@ -1446,6 +1469,7 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
     const remaining = () => Math.max(200, deadline - Date.now());
     let cleared = false;
     let clicks = 0;
+    let challengedSince = 0;
     while (Date.now() < deadline) {
       await sleep(Math.min(600, remaining()));
       if (Date.now() >= deadline) break;
@@ -1463,6 +1487,12 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
         return null;
       }
       if (value.ready === "complete" && value.text > 0 && !looksChallengedTitle(value.title)) { cleared = true; break; }
+      // A check that is still up after ten seconds is not going to clear on its
+      // own: waiting out the rest of the budget only delays the retry that does.
+      if (looksChallengedTitle(value.title)) {
+        challengedSince ||= Date.now();
+        if (Date.now() - challengedSince > challengeMs) break;
+      } else challengedSince = 0;
       // A managed challenge waits for a click on a box drawn by another origin;
       // the page cannot press it, but the browser can be aimed at it.
       if (clicks < 3 && looksChallengedTitle(value.title)) {
@@ -1481,8 +1511,9 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
         targetId = "";
         visibleHosts.add(safeHostname(url));
         const reopened = await relaunchVisible();
-        if (reopened) return loadInBrowser(url, { settleMs, timeoutMs, warm: false, visibleRetry: false });
+        if (reopened) return loadInBrowserOnce(url, { settleMs, timeoutMs, warm: false, visibleRetry: false, challengeMs });
       }
+      lastChallengeTitle = title;
       say(`!   ${new URL(url).hostname} still shows "${title.slice(0, 60)}" in this browser`);
       return null;
     }
@@ -1512,6 +1543,96 @@ async function loadInBrowser(url, { settleMs = 0, timeoutMs = BROWSER_TIMEOUT_MS
   } finally {
     if (targetId) browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {});
   }
+}
+
+// A clearance the profile holds can be the reason a check never clears.
+// Cloudflare keeps answering with the interstitial to a browser that presents a
+// cf_clearance cookie whose signature has expired: the widget settles, the next
+// request is challenged again, and it never ends. Waiting, clicking and opening
+// a window all fail against that, which is why neal.fun sat on "Just a moment…"
+// for a whole minute while the same browser with a new profile loaded it in a
+// second. Dropping the clearance cookies for that host — and only those, so
+// logins and consent survive — is what makes the next attempt pass.
+const CLEARANCE_COOKIE_NAMES = ["cf_clearance", "__cf_bm", "_cfuvid", "cf_chl_rc_i", "cf_chl_rc_ni", "cf_chl_2", "cf_chl_prog"];
+
+async function dropClearanceCookies(url) {
+  const browser = await ensureBrowser();
+  if (!browser) return 0;
+  let host = "";
+  try { host = new URL(url).hostname.replace(/^www\./, ""); } catch { return 0; }
+  const created = await browser.devtools.send("Target.createTarget", { url: "about:blank" }).catch(() => null);
+  const targetId = created && created.targetId;
+  if (!targetId) return 0;
+  try {
+    const attached = await browser.devtools.send("Target.attachToTarget", { targetId, flatten: true }).catch(() => null);
+    const session = attached && attached.sessionId;
+    if (!session) return 0;
+    await browser.devtools.send("Network.enable", {}, session).catch(() => {});
+    const all = await browser.devtools.send("Network.getAllCookies", {}, session).catch(() => null);
+    const stale = ((all && all.cookies) || []).filter(cookie => {
+      const domain = String(cookie.domain || "").replace(/^\./, "");
+      const onHost = domain === host || host.endsWith(`.${domain}`) || domain.endsWith(`.${host}`);
+      return onHost && CLEARANCE_COOKIE_NAMES.includes(String(cookie.name || ""));
+    });
+    for (const cookie of stale) {
+      await browser.devtools.send("Network.deleteCookies", {
+        name: String(cookie.name || ""), domain: String(cookie.domain || ""), path: String(cookie.path || "/")
+      }, session).catch(() => {});
+    }
+    if (stale.length) say(`    dropped ${stale.length} stale clearance cookie(s) for ${host} — an expired clearance is what keeps a check up`);
+    return stale.length;
+  } catch { return 0; } finally { browser.devtools.send("Target.closeTarget", { targetId }).catch(() => {}); }
+}
+
+// Last resort: this profile is not going to pass the check on this host, so the
+// page is opened in a browser with a clean profile instead. It is done once per
+// run and only for a check that survived the cookie drop.
+async function relaunchCleanProfile() {
+  // Another page loading in this browser is the one thing this must not break:
+  // stopping the browser to swap profiles costs that job its answer, and the
+  // tab it belongs to ends up blank with no reply at all. Wait for the other
+  // loads to finish; if they will not, leave the profile alone and answer with
+  // the challenge rather than a dead page.
+  const waitUntil = Date.now() + 12_000;
+  while (browserLoads > 1 && Date.now() < waitUntil) await sleep(150);
+  if (browserLoads > 1) {
+    say("    another page is still loading in this browser — leaving its profile alone rather than interrupting it");
+    return null;
+  }
+  try { browserState?.stop?.(); } catch {}
+  browserState = null;
+  browserDisabled = false;
+  forceCleanProfile = true;
+  cleanProfileDir = "";
+  say("    this browser's profile is the problem — opening a clean one for the page");
+  return ensureBrowser();
+}
+
+// Load a page in this computer's browser, wait for it to settle (a challenge
+// page clears, a scripted page paints), and return the document plus cookies.
+// A check that stays up is retried twice, because the two reasons it can stay
+// up — a stale clearance in this profile, and a profile that is itself flagged —
+// both look identical from the outside.
+async function loadInBrowser(url, options = {}) {
+  const first = await loadInBrowserOnce(url, options);
+  if (first) return first;
+  if (!lastChallengeTitle) return null;
+  let host = "";
+  try { host = new URL(url).hostname; } catch { return null; }
+  const retryOptions = { ...options, visibleRetry: false, timeoutMs: Math.min(Number(options.timeoutMs) || BROWSER_TIMEOUT_MS, 20_000) };
+  await dropClearanceCookies(url);
+  const second = await loadInBrowserOnce(url, retryOptions);
+  if (second) { say(`✓   ${host} loaded after dropping this profile's stale clearance`); return second; }
+  if (!lastChallengeTitle || cleanProfileUsed) return null;
+  cleanProfileUsed = true;
+  const reopened = await relaunchCleanProfile();
+  if (!reopened) return null;
+  // The last resort gets a longer window: a brand-new profile is a browser the
+  // site has never seen, so its check starts from scratch and takes the few
+  // seconds a first visit takes.
+  const third = await loadInBrowserOnce(url, { ...retryOptions, timeoutMs: 25_000, challengeMs: 18_000 });
+  if (third) say(`✓   ${host} loaded in a clean browser profile`);
+  return third;
 }
 
 // ── acting on a page ───────────────────────────────────────────────────────
@@ -1888,6 +2009,37 @@ async function deliver(job, result) {
   }
 }
 
+// The server puts whatever a dropped tunnel was carrying back on the queue, so
+// the same job can arrive a second time. Running it twice is worse than losing
+// it: two renders of one page share one browser and one profile, and the second
+// is what pushes a page onto a clean profile while the first is still loading —
+// a tab that sits blank with no answer is the visible result. A job id runs
+// once; a duplicate joins the run already in flight, or is answered from the
+// result that run produced.
+const jobRuns = new Map();
+const JOB_RUN_MEMORY_MS = 10_000;
+function runJobOnce(job) {
+  const id = String(job && job.id || "");
+  if (!id) return runJob(job);
+  const known = jobRuns.get(id);
+  if (known) return known.promise;
+  const entry = { at: Date.now(), job, promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => runJob(job))
+    .finally(() => {
+      // Forgotten a few seconds later: a job the server still has not seen an
+      // answer for will be retried, and by then the retry must be able to run.
+      const timer = setTimeout(() => { if (jobRuns.get(id) === entry) jobRuns.delete(id); }, JOB_RUN_MEMORY_MS);
+      timer.unref?.();
+    });
+  entry.promise.catch(() => {});
+  jobRuns.set(id, entry);
+  for (const [key, value] of jobRuns) {
+    if (Date.now() - value.at > JOB_RUN_MEMORY_MS * 6) jobRuns.delete(key);
+  }
+  return entry.promise;
+}
+
 // A relay is not the property of one browsing session. A signed-in account's
 // identity is durable, and the program keeps polling after the session that
 // issued its code ends; a new session picks the same relay up. A 410 used to
@@ -1913,7 +2065,7 @@ async function poller(index, stopAt = 0) {
         say("a session picked this relay up again");
       }
       if (!job) continue;
-      const result = await runJob(job);
+      const result = await runJobOnce(job);
       await deliver(job, result);
     } catch (error) {
       if (sessionGone(error)) { noteWaitingForSession(); await new Promise(resolve => setTimeout(resolve, 8000)); continue; }
@@ -2016,7 +2168,7 @@ async function runTunnel() {
           try { message = JSON.parse(text); } catch { return; }
           if (message && message.type === "ack" && message.id) { forget(message.id, false); return; }
           if (!message || message.type !== "job" || !message.job) return;
-          runJob(message.job)
+          runJobOnce(message.job)
             .then(async result => {
               if (!result || result.__silent) return;
               if (isBigResult(result)) { await deliver(message.job, result); return; }
@@ -2039,7 +2191,9 @@ async function runTunnel() {
       });
       // The server counts a relay as live only while it hears from it; a quiet
       // socket must still say it is here, or jobs stop being sent.
-      const ping = setInterval(() => { try { socket.send('{"type":"ping"}'); } catch { finish(); } }, 15000);
+      // Ten seconds, not fifteen: the socket is cut by something in the middle after
+// a fixed idle time, and a frame every ten seconds keeps that timer fed.
+      const ping = setInterval(() => { try { socket.send('{"type":"ping"}'); } catch { finish(); } }, 10000);
       const guard = setInterval(() => { if (socket.closed) finish(); }, 1000);
       ping.unref?.();
       guard.unref?.();
@@ -2049,7 +2203,11 @@ async function runTunnel() {
     const lived = Math.round((Date.now() - openedAt) / 1000);
     const frames = inbound === 1 ? "1 frame" : `${inbound} frames`;
     say(`tunnel closed after ${lived}s (${frames} in) — ${closeInfo ? `code ${closeInfo.code}${closeInfo.reason ? ` “${closeInfo.reason}”` : ""}` : "no close frame, the link dropped"}`);
-    await sleep(700);
+    // A drop is not a fault here, it is the shape of this network: the link is
+    // cut by something in the middle on a timer of its own. The relay carries
+    // jobs over plain requests in the gap, and a reconnect within a few
+    // hundred milliseconds keeps that gap too short to notice.
+    await sleep(180 + Math.floor(Math.random() * 240));
     return { open: true, lived: Date.now() - openedAt };
   }
 }
@@ -2062,15 +2220,16 @@ async function pollFor(ms) {
 }
 
 // Choose a transport. The socket is better while it lasts — one connection
-// instead of two requests per asset — but it is not worth a reconnect every
-// half minute: each drop strands the job it was carrying and makes the relay
-// look like it is flapping. So short-lived tunnels are counted, and after two
-// the relay works over plain requests for a cooldown, then tries the socket
-// again. Nothing here is sticky: a tunnel that stays up for good puts the relay
-// straight back on it.
+// instead of two requests per asset — and this network cuts it after 25-40 s
+// whatever either end does, so the only useful behaviour is to treat every drop
+// as an ordinary reconnect. Sending the relay to plain requests for a cooldown
+// was worse in both directions: jobs then waited for a poller (a relay search
+// took ten seconds and often answered with nothing) and the socket never got
+// the chance to simply come back. The gap is now carried by the pollers that
+// run alongside, and the tunnel returns in about a fifth of a second.
 async function keepWorking() {
-  let strikes = 0;
   let failures = 0;
+  let flaps = 0;
   while (true) {
     const tunnel = await runTunnel();
     if (!tunnel.open) {
@@ -2081,14 +2240,15 @@ async function keepWorking() {
       return;
     }
     failures = 0;
-    if (tunnel.lived >= TUNNEL_SHORT_LIVED_MS) { strikes = 0; continue; }
-    strikes += 1;
-    if (strikes < 3) continue;
-    strikes = 0;
-    const minutes = Math.max(1, Math.round(TUNNEL_COOLDOWN_MS / 60_000));
-    say(`!   the tunnel is being cut after ${Math.max(1, Math.round(tunnel.lived / 1000))}s by something between this computer and Veyra`);
-    say(`    switching to plain requests for ${minutes} min — the relay stays connected either way, it just reconnects less`);
-    await pollFor(TUNNEL_COOLDOWN_MS);
+    // A tunnel that dies within seconds of opening is a different problem from
+    // one cut on a timer: reconnecting in a tight loop would hammer both ends,
+    // so only that shape backs off, briefly.
+    flaps = tunnel.lived < 3000 ? flaps + 1 : 0;
+    if (flaps >= 4) {
+      flaps = 0;
+      say(`!   the tunnel keeps closing ${Math.max(1, Math.round(tunnel.lived / 1000))}s after opening — waiting five seconds before the next one`);
+      await sleep(5000);
+    }
   }
 }
 
