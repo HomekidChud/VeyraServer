@@ -13,6 +13,10 @@ process.env.VEYRA_ENV = "test";
 process.env.VEYRA_CHROMIUM_ENABLED = "false";
 process.env.BROWSER_ENABLED = "0";
 process.env.SESSION_CACHE_ENABLED ??= "1";
+// The shipped default TTL is 0, which turns the cache into a no-op and would
+// make this test pass by never exercising reuse at all. Pin a TTL so the switch
+// it names is the thing under test.
+process.env.CACHE_TTL_MS ??= "60000";
 process.env.GLOBAL_CACHE_ENABLED ??= "1";
 process.env.ACCESS_GATE = "0";
 process.env.MONGODB_SHARED_CACHE = "1"; // default, but pinned for clarity

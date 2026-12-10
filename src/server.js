@@ -748,6 +748,16 @@ app.get('/api/relay/poll', async (req, res) => {
   // The relay tells us what its program can do on every poll: `render` means it
   // can load a page in the visitor's own browser, which is how a relay-only
   // session shows a site that needs one instead of falling back to Veyra.
+  // A polling relay names itself too, so a machine that never holds the tunnel
+  // is still a machine this code has seen.
+  if (req.query.inst || req.query.host) {
+    deviceEgress.noteInstance(code, {
+      id: req.query.inst || req.query.host,
+      platform: req.query.os || "",
+      browser: req.query.browser || "",
+      connect: !!req.query.connect
+    });
+  }
   const job = await deviceEgress.poll(code, req.query.wait, req.query.caps, req.query.script);
   if (!job) return res.status(204).end();
   res.json({ job });
@@ -797,6 +807,30 @@ app.get('/api/relay/status', async (req, res) => {
     scriptVersion: currentScript,
     upToDate: !!relayState.script && relayState.script === currentScript
   });
+});
+
+// A machine saying whether its browser can actually render. The relay learns
+// this the hard way — the first page that needs a browser — and until now that
+// knowledge lived only on the machine. With two computers paired to one code it
+// matters where it lives: the computer holding the tunnel answers for both, so
+// "every page fails instantly" is either this machine's browser or the other
+// one's. The app posts what its own test found, and the status page can then
+// name the computer that cannot render.
+app.post('/api/relay/browser-test', express.json({ limit: "8kb" }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const record = deviceEgress.browserTestReport(verdict.code, body.id || body.host, {
+    ok: body.ok,
+    ms: body.ms,
+    error: body.error,
+    browser: body.browser
+  });
+  if (!record) return res.status(400).json({ ok: false, error: 'a machine name is required' });
+  console.log(`[relay] ${record.host} reported its browser ${body.ok ? 'works' : 'cannot render'}`);
+  res.json({ ok: true, machine: { id: record.id, canRender: record.canRender, browserTest: record.browserTest } });
 });
 
 // The relay script itself, served by the deployment it talks to. A running relay

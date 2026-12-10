@@ -10,43 +10,76 @@
   <div class="shell">
     <aside class="rail">
       <div class="brand">
-        <span class="dot" id="brandDot"></span>
-        <span class="brandName">Veyra</span>
+        <span class="brandMark">V</span>
+        <div>
+          <div class="brandName">Veyra</div>
+          <div class="brandSub">Relay</div>
+        </div>
       </div>
       <nav>
-        <button class="navItem isOn" data-view="status">Status</button>
-        <button class="navItem" data-view="downloads">Downloads</button>
-        <button class="navItem" data-view="logs">Log</button>
-        <button class="navItem" data-view="settings">Settings</button>
+        <button class="navItem isOn" data-view="status">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg>
+          Status
+        </button>
+        <button class="navItem" data-view="downloads">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M4 18h16"/></svg>
+          Downloads
+        </button>
+        <button class="navItem" data-view="updates">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M20 12a8 8 0 1 0-2.6 5.9"/><path d="M20 5v5h-5"/></svg>
+          Updates
+          <span class="navBadge" id="updateBadge" hidden>new</span>
+        </button>
+        <button class="navItem" data-view="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 5h14M5 12h14M5 19h9"/></svg>
+          Log
+        </button>
+        <button class="navItem" data-view="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
+          Settings
+        </button>
       </nav>
-      <div class="railFoot" id="railFoot">Not paired</div>
+      <div class="railFoot">
+        <span class="dot" id="brandDot"></span>
+        <span id="railFoot">Not paired</span>
+        <span class="railVersion" id="railVersion"></span>
+      </div>
     </aside>
 
     <main class="main">
       <!-- STATUS -->
       <section class="view isOn" data-view="status">
         <header class="head">
-          <h1>Relay</h1>
+          <h1 id="statusTitle">Relay</h1>
           <p class="sub" id="headline">Stopped.</p>
         </header>
 
-        <div class="card pairCard" id="pairCard">
+        <div class="card pairCard" id="pairCard" hidden>
           <h2>Pair this computer</h2>
           <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it here — one line is all it takes.</p>
           <textarea id="pasteBox" rows="3" spellcheck="false" placeholder="node veyra-relay.js --code … --secret … --server https://…"></textarea>
           <div class="row">
-            <button class="btn primary" id="pasteBtn">Pair</button>
+            <button class="btn primary" id="pasteBtn">Pair this computer</button>
             <span class="hint" id="pasteHint"></span>
           </div>
         </div>
 
-        <div class="grid" id="statGrid">
-          <div class="stat"><span class="statLabel">Connection</span><strong id="sTunnel">—</strong></div>
+        <div class="grid">
+          <div class="stat" id="statTunnel"><span class="statLabel">Connection</span><strong id="sTunnel">—</strong></div>
           <div class="stat"><span class="statLabel">Jobs carried</span><strong id="sJobs">0</strong></div>
           <div class="stat"><span class="statLabel">Pages rendered</span><strong id="sRenders">0</strong></div>
           <div class="stat"><span class="statLabel">Data</span><strong id="sBytes">0 B</strong></div>
           <div class="stat"><span class="statLabel">Reconnects</span><strong id="sDrops">0</strong></div>
           <div class="stat"><span class="statLabel">Checks passed</span><strong id="sRecoveries">0</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="row spread" style="margin-bottom:10px">
+            <h2>Computers on this relay</h2>
+            <button class="btn ghost" id="refreshMachines">Refresh</button>
+          </div>
+          <p class="muted" id="machinesEmpty">No machine has reported in yet. The computer holding the connection appears here within a minute.</p>
+          <div id="machineList"></div>
         </div>
 
         <div class="card">
@@ -77,8 +110,8 @@
         <div class="card">
           <h2>Fetch a file through this computer</h2>
           <p class="muted">A file Veyra cannot reach from the server is one this computer can. Paste the link and it is saved in the Veyra folder, ready to open.</p>
-          <div class="row">
-            <input class="input" id="fetchUrl" spellcheck="false" placeholder="https://example.com/installer.exe" />
+          <div class="row" style="margin-top:10px">
+            <input class="input grow" id="fetchUrl" spellcheck="false" placeholder="https://example.com/installer.exe" />
             <button class="btn primary" id="fetchBtn">Fetch</button>
           </div>
           <p class="hint" id="fetchHint"></p>
@@ -88,7 +121,38 @@
             <thead><tr><th>Name</th><th>Size</th><th>State</th><th></th></tr></thead>
             <tbody id="dlBody"></tbody>
           </table>
-          <p class="muted" id="dlEmpty">Nothing here yet. Save a file from a page opened in Veyra and it lands here.</p>
+          <p class="empty" id="dlEmpty">Nothing here yet. Save a file from a page opened in Veyra and it lands here.</p>
+        </div>
+      </section>
+
+      <!-- UPDATES -->
+      <section class="view" data-view="updates">
+        <header class="head">
+          <h1>Updates</h1>
+          <p class="sub">Veyra updates itself. A new build downloads on its own; it installs when you say so.</p>
+        </header>
+        <div class="card">
+          <div class="updateHead">
+            <div class="updateRing" id="updateRing">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M20 12a8 8 0 1 0-2.6 5.9"/><path d="M20 5v5h-5"/></svg>
+            </div>
+            <div>
+              <div class="updateVersion" id="updateVersion">Veyra</div>
+              <div class="hint" id="updateLine">Not checked yet.</div>
+            </div>
+          </div>
+          <div class="bar" id="updateBar" hidden><span id="updateBarFill"></span></div>
+          <p class="muted" id="updateNotes" hidden></p>
+          <div class="row" style="margin-top:14px">
+            <button class="btn" id="checkUpdate">Check for updates</button>
+            <button class="btn primary" id="installUpdate" hidden>Restart and install</button>
+            <button class="btn ghost" id="openUpdatePage">Open the download page</button>
+          </div>
+          <p class="hint" id="updateHint"></p>
+        </div>
+        <div class="card">
+          <h2>How this works</h2>
+          <p class="muted">The app asks Veyra for the newest build shortly after it starts and every six hours after that. The installer is downloaded to a temporary folder and checked against the build number in the release. Installing closes Veyra for a few seconds — the relay stops while that happens, then comes back on the new build with the same pairing.</p>
         </div>
       </section>
 
@@ -125,8 +189,11 @@
         </div>
         <div class="card">
           <h2>Server</h2>
-          <input class="input" id="setServer" spellcheck="false" />
-          <div class="row"><button class="btn" id="saveServer">Save</button><span class="hint" id="serverHint"></span></div>
+          <div class="row">
+            <input class="input grow mono" id="setServer" spellcheck="false" />
+            <button class="btn" id="saveServer">Save</button>
+            <span class="hint" id="serverHint"></span>
+          </div>
         </div>
         <div class="card">
           <h2>Unpair</h2>

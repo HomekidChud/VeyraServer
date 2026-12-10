@@ -245,6 +245,73 @@ class DeviceEgress {
     // Remembered per session so the render survives the escaped-path redirect
     // and every in-page navigation, not just the first document.
     this.renderHosts = new Map(); // `${sessionId}|${host}` -> timestamp
+    // One relay code can be paired to more than one computer — the same code
+    // pasted on a laptop and a desktop. They cannot both hold the tunnel, so
+    // they take turns, and whoever is holding it answers for the other. That
+    // makes "the relay is broken" hard to pin on a machine: this keeps one
+    // record per machine seen with the code, so the status page can say which
+    // computer answered, which one can actually render, and which one failed.
+    this.instances = new Map(); // code -> Map(machineId -> { host, ... })
+  }
+
+  /**
+   * Which computer this is. A relay names itself when it connects — host name,
+   * platform, the browser it would use — so two machines on one code stop
+   * looking like one schizophrenic relay and start looking like two computers.
+   */
+  noteInstance(code, info = {}) {
+    const key = normalizeRelayCode(code);
+    const id = String(info.id || info.host || "").trim().slice(0, 80);
+    if (!key || !id) return null;
+    let machines = this.instances.get(key);
+    if (!machines) { machines = new Map(); this.instances.set(key, machines); }
+    const now = this.now();
+    let record = machines.get(id);
+    if (!record) {
+      record = { id, host: id, platform: "", browser: "", firstSeen: now, connects: 0, renders: 0, failedRenders: 0, browserTest: null };
+      machines.set(id, record);
+    }
+    record.lastSeen = now;
+    if (info.platform) record.platform = String(info.platform).slice(0, 40);
+    if (info.browser) record.browser = String(info.browser).slice(0, 200);
+    if (info.canRender != null) record.canRender = info.canRender !== false;
+    if (info.connect) record.connects += 1;
+    return record;
+  }
+
+  /** A machine answered whether it can render at all, and how it knows. */
+  browserTestReport(code, id, result = {}) {
+    const record = this.noteInstance(code, { id });
+    if (!record) return null;
+    record.browserTest = {
+      ok: !!result.ok,
+      ms: Number(result.ms) || 0,
+      error: String(result.error || "").slice(0, 300),
+      browser: String(result.browser || "").slice(0, 200),
+      at: this.now()
+    };
+    record.canRender = !!result.ok;
+    return record;
+  }
+
+  /** How this code's machines look right now, newest first. */
+  instanceView(code, staleMs = 20 * 60_000) {
+    const machines = this.instances.get(normalizeRelayCode(code));
+    if (!machines) return [];
+    const now = this.now();
+    return [...machines.values()]
+      .filter(record => now - record.lastSeen <= staleMs)
+      .sort((a, b) => b.lastSeen - a.lastSeen)
+      .map(record => ({
+        id: record.id,
+        host: record.host,
+        platform: record.platform,
+        browser: record.browser,
+        canRender: record.canRender !== false,
+        connects: record.connects,
+        browserTest: record.browserTest,
+        lastSeenMs: Math.max(0, now - record.lastSeen)
+      }));
   }
 
   /** Record the capabilities a relay program announced. */
@@ -462,6 +529,7 @@ class DeviceEgress {
       tunnel: !!state?.tunnel,
       caps: state ? this.capabilities(key) : [],
       script: state ? state.script || "" : "",
+      instances: this.instanceView(key),
       metrics: { ...this.metrics }
     };
   }
@@ -1133,6 +1201,12 @@ class DeviceEgress {
   /** Drop idle agents so a long-lived process does not accumulate codes. */
   sweep() {
     const now = this.now();
+    for (const [code, machines] of this.instances) {
+      for (const [id, record] of machines) {
+        if (this.now() - record.lastSeen > 6 * 60 * 60_000) machines.delete(id);
+      }
+      if (!machines.size) this.instances.delete(code);
+    }
     for (const [code, state] of this.agents) {
       if (now - state.lastSeen > this.staleMs * 8 && state.pending.size === 0) this.agents.delete(code);
     }
