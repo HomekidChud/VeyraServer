@@ -2,207 +2,479 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; media-src 'self' file:; font-src 'self'" />
   <title>Veyra</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="shell">
-    <aside class="rail">
-      <div class="brand">
-        <span class="brandMark">V</span>
-        <div>
-          <div class="brandName">Veyra</div>
-          <div class="brandSub">Relay</div>
-        </div>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h3.5l2.2-6 4.1 12 2.4-6H21"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v9m0 0 3.6-3.6M12 13 8.4 9.4"/><path d="M4 17.5h16"/><path d="M4 20.5h16" opacity=".45"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4"/><path d="M12 3.8c2.2 2.3 3.4 5.1 3.4 8.2s-1.2 5.9-3.4 8.2c-2.2-2.3-3.4-5.1-3.4-8.2S9.8 6.1 12 3.8Z"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="m7.5 10 2.6 2.4-2.6 2.4"/><path d="M12.6 15h4"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2.1"/><circle cx="9" cy="16" r="2.1"/></symbol>
+    <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17 17 7"/><path d="M9 7h8v8"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.6"/><path d="M15 6.5A2.5 2.5 0 0 0 12.5 4H6.4A2.4 2.4 0 0 0 4 6.4v6.1A2.5 2.5 0 0 0 6.5 15"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="3"/><path d="M8.5 10V8a3.5 3.5 0 0 1 7 0v2"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M4 4l16 16"/><path d="M9.9 5.2A9.6 9.6 0 0 1 12 5c5 0 8.4 4.2 9 7-.3 1.4-1.4 3.3-3.2 4.8"/><path d="M6.4 7.3C4.6 8.8 3.4 10.7 3 12c.6 2.8 4 7 9 7 1.3 0 2.5-.3 3.6-.7"/><path d="M10.2 10.3a2.5 2.5 0 0 0 3.5 3.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 0-2.6 5.9"/><path d="M20 5v5h-5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.5 5.8v12.4L19 12 8.5 5.8Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5.5v13M15 5.5v13"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15"/><path d="M9.5 7V4.8h5V7"/><path d="M6.5 7l.8 12.2h9.4L17.5 7"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 8.5A2.5 2.5 0 0 1 6 6h3.4c.7 0 1.4.3 1.9.8l1 1c.4.4 1 .7 1.6.7H18a2.5 2.5 0 0 1 2.5 2.5v5A2.5 2.5 0 0 1 18 18.5H6A2.5 2.5 0 0 1 3.5 16V8.5Z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M20 4 4.8 10.4l5.4 2.3 2.3 5.4L20 4Z"/><path d="m10.2 12.7 4-4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.6 19 6v5.4c0 4-2.8 7.3-7 9-4.2-1.7-7-5-7-9V6l7-2.4Z"/><path d="m9.2 11.8 2 2 3.6-3.8"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-square" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.4"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.4"/><path d="m16 16 3.6 3.6"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13.5 3 6 13.2h4.6L10.4 21 18 10.8h-4.6L13.5 3Z"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9L12 3.5Z"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 6.5A2.5 2.5 0 1 0 6.5 9H9V6.5Zm0 0H15m0 0A2.5 2.5 0 1 1 17.5 9H15V6.5Zm0 0V15m0 0h2.5A2.5 2.5 0 1 1 15 17.5V15Zm-6 2.5A2.5 2.5 0 1 0 6.5 15H9v2.5Zm0 0V9"/></symbol>
+  </svg>
+
+  <div class="appShell">
+    <div class="aurora" aria-hidden="true">
+      <span class="blob blobA"></span>
+      <span class="blob blobB"></span>
+      <span class="blob blobC"></span>
+      <span class="grid"></span>
+      <span class="grain"></span>
+      <span class="vignette"></span>
+    </div>
+
+    <header class="titlebar">
+      <div class="tbBrand">
+        <span class="mark"><span>V</span></span>
+        <span class="tbName">Veyra</span>
+        <span class="tbDivider"></span>
+        <span class="tbMode">Relay</span>
       </div>
-      <nav>
-        <button class="navItem isOn" data-view="status">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg>
-          Status
+      <div class="tbDrag"></div>
+      <div class="tbStatus">
+        <span class="chip" id="tbState"><span class="chipDot"></span><span id="tbStateText">Stopped</span></span>
+        <button class="chip chipButton" id="stealthToggle" title="Background mode — hide the window, the taskbar button and the tray icon">
+          <svg><use href="#i-eye-off"/></svg><span id="stealthLabel">Visible</span>
         </button>
-        <button class="navItem" data-view="downloads">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M4 18h16"/></svg>
-          Downloads
-        </button>
-        <button class="navItem" data-view="updates">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M20 12a8 8 0 1 0-2.6 5.9"/><path d="M20 5v5h-5"/></svg>
-          Updates
-          <span class="navBadge" id="updateBadge" hidden>new</span>
-        </button>
-        <button class="navItem" data-view="logs">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 5h14M5 12h14M5 19h9"/></svg>
-          Log
-        </button>
-        <button class="navItem" data-view="settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
-          Settings
-        </button>
-      </nav>
-      <div class="railFoot">
-        <span class="dot" id="brandDot"></span>
-        <span id="railFoot">Not paired</span>
-        <span class="railVersion" id="railVersion"></span>
       </div>
-    </aside>
+      <div class="tbActions">
+        <button class="winBtn" id="winMin" aria-label="Minimise"><svg><use href="#i-minus"/></svg></button>
+        <button class="winBtn" id="winMax" aria-label="Maximise"><svg><use href="#i-square"/></svg></button>
+        <button class="winBtn winClose" id="winClose" aria-label="Hide to background"><svg><use href="#i-x"/></svg></button>
+      </div>
+    </header>
 
-    <main class="main">
-      <!-- STATUS -->
-      <section class="view isOn" data-view="status">
-        <header class="head">
-          <h1 id="statusTitle">Relay</h1>
-          <p class="sub" id="headline">Stopped.</p>
-        </header>
+    <div class="appBody">
+      <aside class="rail">
+        <nav class="nav">
+          <button class="navItem isOn" data-view="overview">
+            <svg><use href="#i-pulse"/></svg><span>Overview</span><em>1</em>
+          </button>
+          <button class="navItem" data-view="downloads">
+            <svg><use href="#i-download"/></svg><span>Downloads</span><em>2</em><b class="navCount" id="navDlCount" hidden>0</b>
+          </button>
+          <button class="navItem" data-view="apps">
+            <svg><use href="#i-grid"/></svg><span>Apps</span><em>3</em>
+          </button>
+          <button class="navItem" data-view="vpn">
+            <svg><use href="#i-globe"/></svg><span>VPN exits</span><em>4</em><b class="navCount" id="navVpnCount" hidden>0</b>
+          </button>
+          <button class="navItem" data-view="log">
+            <svg><use href="#i-terminal"/></svg><span>Log</span><em>5</em>
+          </button>
+          <button class="navItem" data-view="settings">
+            <svg><use href="#i-sliders"/></svg><span>Settings</span><em>6</em>
+          </button>
+        </nav>
 
-        <div class="card pairCard" id="pairCard" hidden>
-          <h2>Pair this computer</h2>
-          <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it here — one line is all it takes.</p>
-          <textarea id="pasteBox" rows="3" spellcheck="false" placeholder="node veyra-relay.js --code … --secret … --server https://…"></textarea>
-          <div class="row">
-            <button class="btn primary" id="pasteBtn">Pair this computer</button>
-            <span class="hint" id="pasteHint"></span>
-          </div>
+        <div class="railSpacer"></div>
+
+        <button class="railCard" id="railQuiet">
+          <span class="railCardIcon"><svg><use href="#i-lock"/></svg></span>
+          <span class="railCardText">
+            <strong id="railQuietTitle">Background mode</strong>
+            <small id="railQuietHint">Ctrl + Alt + V returns</small>
+          </span>
+          <span class="switch" id="railQuietSwitch"><span></span></span>
+        </button>
+
+        <div class="railFoot">
+          <span class="dot" id="brandDot"></span>
+          <span id="railFoot">Not paired</span>
+          <span class="railVersion" id="railVersion"></span>
         </div>
+      </aside>
 
-        <div class="grid">
-          <div class="stat" id="statTunnel"><span class="statLabel">Connection</span><strong id="sTunnel">—</strong></div>
-          <div class="stat"><span class="statLabel">Jobs carried</span><strong id="sJobs">0</strong></div>
-          <div class="stat"><span class="statLabel">Pages rendered</span><strong id="sRenders">0</strong></div>
-          <div class="stat"><span class="statLabel">Data</span><strong id="sBytes">0 B</strong></div>
-          <div class="stat"><span class="statLabel">Reconnects</span><strong id="sDrops">0</strong></div>
-          <div class="stat"><span class="statLabel">Checks passed</span><strong id="sRecoveries">0</strong></div>
-        </div>
-
-        <div class="card">
-          <div class="row spread" style="margin-bottom:10px">
-            <h2>Computers on this relay</h2>
-            <button class="btn ghost" id="refreshMachines">Refresh</button>
-          </div>
-          <p class="muted" id="machinesEmpty">No machine has reported in yet. The computer holding the connection appears here within a minute.</p>
-          <div id="machineList"></div>
-        </div>
-
-        <div class="card">
-          <div class="row spread">
-            <h2>This computer</h2>
-            <div class="row">
-              <button class="btn" id="restartBtn">Restart relay</button>
-              <button class="btn primary" id="toggleBtn">Start</button>
-            </div>
-          </div>
-          <p class="muted" id="lastJob">No job yet.</p>
-          <p class="muted warnText" id="noBrowser" hidden>A browser could not be found on this computer. Pages behind a security check need Chrome, Edge or Chromium — pick one in Settings.</p>
-          <p class="muted" id="waiting" hidden>No session is using this relay yet — it stays paired and picks the next one up on its own.</p>
-          <div class="row">
-            <button class="btn ghost" id="copyLink">Copy pairing link</button>
-            <button class="btn ghost" id="openWeb">Open Veyra</button>
-            <button class="btn ghost" id="openDl">Open downloads folder</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- DOWNLOADS -->
-      <section class="view" data-view="downloads">
-        <header class="head">
-          <h1>Downloads</h1>
-          <p class="sub">Files this computer saved while browsing through Veyra, and files in the Veyra folder.</p>
-        </header>
-        <div class="card">
-          <h2>Fetch a file through this computer</h2>
-          <p class="muted">A file Veyra cannot reach from the server is one this computer can. Paste the link and it is saved in the Veyra folder, ready to open.</p>
-          <div class="row" style="margin-top:10px">
-            <input class="input grow" id="fetchUrl" spellcheck="false" placeholder="https://example.com/installer.exe" />
-            <button class="btn primary" id="fetchBtn">Fetch</button>
-          </div>
-          <p class="hint" id="fetchHint"></p>
-        </div>
-        <div class="card">
-          <table class="table">
-            <thead><tr><th>Name</th><th>Size</th><th>State</th><th></th></tr></thead>
-            <tbody id="dlBody"></tbody>
-          </table>
-          <p class="empty" id="dlEmpty">Nothing here yet. Save a file from a page opened in Veyra and it lands here.</p>
-        </div>
-      </section>
-
-      <!-- UPDATES -->
-      <section class="view" data-view="updates">
-        <header class="head">
-          <h1>Updates</h1>
-          <p class="sub">Veyra updates itself. A new build downloads on its own; it installs when you say so.</p>
-        </header>
-        <div class="card">
-          <div class="updateHead">
-            <div class="updateRing" id="updateRing">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M20 12a8 8 0 1 0-2.6 5.9"/><path d="M20 5v5h-5"/></svg>
-            </div>
+      <main class="main" id="main">
+        <!-- ══ OVERVIEW ══════════════════════════════════════════════════ -->
+        <section class="view isOn" data-view="overview">
+          <header class="head">
             <div>
-              <div class="updateVersion" id="updateVersion">Veyra</div>
-              <div class="hint" id="updateLine">Not checked yet.</div>
+              <p class="eyebrow">This computer</p>
+              <h1>Relay</h1>
+              <p class="sub" id="headline">Stopped.</p>
+            </div>
+            <div class="headActions">
+              <button class="btn ghost" id="copyLink"><svg><use href="#i-copy"/></svg>Pairing link</button>
+              <button class="btn primary" id="toggleBtn"><svg><use href="#i-play"/></svg><span>Start</span></button>
+            </div>
+          </header>
+
+          <div class="heroCard" id="heroCard">
+            <div class="heroGlow"></div>
+            <div class="gauge" id="gauge">
+              <svg viewBox="0 0 220 220">
+                <defs>
+                  <linearGradient id="gaugeGradient" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#8f7bff"/>
+                    <stop offset="55%" stop-color="#5b8cff"/>
+                    <stop offset="100%" stop-color="#37e0d8"/>
+                  </linearGradient>
+                  <filter id="gaugeBlur"><feGaussianBlur stdDeviation="6"/></filter>
+                </defs>
+                <circle class="gaugeTrack" cx="110" cy="110" r="88"/>
+                <circle class="gaugeGlow" cx="110" cy="110" r="88"/>
+                <circle class="gaugeArc" id="gaugeArc" cx="110" cy="110" r="88"/>
+                <circle class="gaugeInner" cx="110" cy="110" r="72"/>
+              </svg>
+              <div class="gaugeText">
+                <span class="gaugeLabel" id="gaugeLabel">Relay</span>
+                <strong id="sTunnel">—</strong>
+                <span class="gaugeMeta" id="gaugeMeta">not running</span>
+              </div>
+            </div>
+
+            <div class="heroSide">
+              <div class="heroRow">
+                <span class="heroKey">Carrying</span>
+                <span class="heroVal" id="sJobs">0</span>
+                <span class="heroUnit">pages</span>
+              </div>
+              <div class="heroRow">
+                <span class="heroKey">Rendered</span>
+                <span class="heroVal" id="sRenders">0</span>
+                <span class="heroUnit">in a browser</span>
+              </div>
+              <div class="heroRow">
+                <span class="heroKey">Throughput</span>
+                <span class="heroVal" id="sBytes">0 B</span>
+              </div>
+              <div class="heroRow">
+                <span class="heroKey">Reconnects</span>
+                <span class="heroVal" id="sDrops">0</span>
+                <span class="heroUnit">· <span id="sRecoveries">0</span> checks solved</span>
+              </div>
+              <div class="heroFoot">
+                <span class="pulseDot" id="heroDot"></span>
+                <span id="lastJob">No job yet.</span>
+              </div>
             </div>
           </div>
-          <div class="bar" id="updateBar" hidden><span id="updateBarFill"></span></div>
-          <p class="muted" id="updateNotes" hidden></p>
-          <div class="row" style="margin-top:14px">
-            <button class="btn" id="checkUpdate">Check for updates</button>
-            <button class="btn primary" id="installUpdate" hidden>Restart and install</button>
-            <button class="btn ghost" id="openUpdatePage">Open the download page</button>
-          </div>
-          <p class="hint" id="updateHint"></p>
-        </div>
-        <div class="card">
-          <h2>How this works</h2>
-          <p class="muted">The app asks Veyra for the newest build shortly after it starts and every six hours after that. The installer is downloaded to a temporary folder and checked against the build number in the release. Installing closes Veyra for a few seconds — the relay stops while that happens, then comes back on the new build with the same pairing.</p>
-        </div>
-      </section>
 
-      <!-- LOGS -->
-      <section class="view" data-view="logs">
-        <header class="head">
-          <h1>Log</h1>
-          <p class="sub">Everything the relay says, as it says it.</p>
-        </header>
-        <div class="card logCard"><pre id="logBox"></pre></div>
-      </section>
+          <div class="card pairCard" id="pairCard" hidden>
+            <div class="cardHead">
+              <h2>Pair this computer</h2>
+              <span class="tag">one line</span>
+            </div>
+            <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it below — code, secret and server are read for you.</p>
+            <div class="codeField">
+              <textarea id="pasteBox" rows="3" spellcheck="false" placeholder="node veyra-relay.js --code … --secret … --server https://…"></textarea>
+            </div>
+            <div class="row">
+              <button class="btn primary" id="pasteBtn">Pair this computer</button>
+              <span class="hint" id="pasteHint"></span>
+            </div>
+          </div>
 
-      <!-- SETTINGS -->
-      <section class="view" data-view="settings">
-        <header class="head">
-          <h1>Settings</h1>
-          <p class="sub">The relay is meant to be started once.</p>
-        </header>
-        <div class="card">
-          <label class="check"><input type="checkbox" id="setStart" /> Start Veyra with Windows, in the tray</label>
-          <label class="check"><input type="checkbox" id="setHidden" /> Start the relay as soon as Veyra starts</label>
-          <label class="check"><input type="checkbox" id="setBrowser" /> Show the relay's browser window while it works</label>
-          <label class="check"><input type="checkbox" id="setDownloads" /> Save downloads into the Veyra folder</label>
-        </div>
-        <div class="card">
-          <h2>Browser for challenged pages</h2>
-          <p class="muted">A site that runs a security check is solved in a real browser on this computer. Chrome and Edge are found automatically.</p>
-          <p class="muted mono" id="browserPath">Looking…</p>
-          <div class="row">
-            <button class="btn" id="chooseBrowser">Choose browser…</button>
-            <button class="btn" id="testBrowser">Test browser</button>
-            <span class="hint" id="browserHint"></span>
+          <div class="grid2">
+            <div class="card">
+              <div class="cardHead">
+                <h2>Live</h2>
+                <button class="btn tiny ghost" id="refreshMachines"><svg><use href="#i-refresh"/></svg>Refresh</button>
+              </div>
+              <p class="muted" id="machinesEmpty">No machine has reported in yet. The computer holding the connection appears here within a minute.</p>
+              <div id="machineList" class="machineList"></div>
+            </div>
+
+            <div class="card">
+              <div class="cardHead">
+                <h2>This computer</h2>
+                <span class="tag" id="hostTag">—</span>
+              </div>
+              <p class="muted" id="waiting" hidden>No session is using this relay yet — it stays paired and picks the next one up on its own.</p>
+              <p class="muted warnText" id="noBrowser" hidden>A browser could not be found on this computer. Pages behind a security check need Chrome, Edge or Chromium — pick one in Settings.</p>
+              <div class="miniList">
+                <div class="miniRow"><span>Browser</span><strong id="browserMini">—</strong></div>
+                <div class="miniRow"><span>Starts with Windows</span><strong id="startMini">—</strong></div>
+                <div class="miniRow"><span>Background mode</span><strong id="stealthMini">—</strong></div>
+              </div>
+              <div class="row">
+                <button class="btn" id="restartBtn"><svg><use href="#i-refresh"/></svg>Restart</button>
+                <button class="btn ghost" id="openWeb"><svg><use href="#i-arrow-up-right"/></svg>Open Veyra</button>
+                <button class="btn ghost" id="openDl"><svg><use href="#i-folder"/></svg>Folder</button>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="card">
-          <h2>Server</h2>
-          <div class="row">
-            <input class="input grow mono" id="setServer" spellcheck="false" />
-            <button class="btn" id="saveServer">Save</button>
-            <span class="hint" id="serverHint"></span>
+        </section>
+
+        <!-- ══ DOWNLOADS ═════════════════════════════════════════════════ -->
+        <section class="view" data-view="downloads">
+          <header class="head">
+            <div>
+              <p class="eyebrow">This computer's connection</p>
+              <h1>Downloads</h1>
+              <p class="sub">Fetch a file Veyra cannot reach, resume it after a drop, and open it when it lands.</p>
+            </div>
+            <div class="headActions">
+              <button class="btn ghost" id="openDlFolder"><svg><use href="#i-folder"/></svg>Veyra folder</button>
+            </div>
+          </header>
+
+          <div class="fetchCard" id="dropZone">
+            <div class="fetchRow">
+              <span class="fetchIcon"><svg><use href="#i-download"/></svg></span>
+              <input class="input grow" id="fetchUrl" spellcheck="false" placeholder="Paste a link — https://example.com/game.zip" />
+              <button class="btn ghost" id="pasteClipboard" title="Paste from clipboard"><svg><use href="#i-copy"/></svg></button>
+              <button class="btn primary" id="fetchBtn"><svg><use href="#i-zap"/></svg>Fetch</button>
+            </div>
+            <div class="fetchMeta">
+              <span class="hint" id="fetchHint">Drop a link anywhere on this card. Files land in <code>Downloads\Veyra</code>.</span>
+              <div class="filters" id="dlFilters">
+                <button class="pill isOn" data-filter="all">All</button>
+                <button class="pill" data-filter="active">Active</button>
+                <button class="pill" data-filter="done">Done</button>
+                <button class="pill" data-filter="failed">Failed</button>
+                <button class="pill quiet" id="clearFinished"><svg><use href="#i-trash"/></svg>Clear finished</button>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="card">
-          <h2>Unpair</h2>
-          <p class="muted">Forget the code this computer uses. The relay stops until a new command is pasted.</p>
-          <button class="btn danger" id="unpair">Forget this computer's code</button>
-        </div>
-      </section>
-    </main>
+
+          <div class="listCard">
+            <div class="listHead">
+              <span>Name</span><span>Progress</span><span>Size</span><span></span>
+            </div>
+            <div id="dlBody" class="listBody"></div>
+            <div class="empty" id="dlEmpty">
+              <span class="emptyIcon"><svg><use href="#i-download"/></svg></span>
+              <strong>Nothing downloaded yet</strong>
+              <span>Save a file from a page opened in Veyra, or paste a link above.</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- ══ APPS ══════════════════════════════════════════════════════ -->
+        <section class="view" data-view="apps">
+          <header class="head">
+            <div>
+              <p class="eyebrow">Emulator &amp; handoff</p>
+              <h1>Apps</h1>
+              <p class="sub">Open what this computer downloaded — in its own window — or send it to Veyra on another machine.</p>
+            </div>
+            <div class="headActions">
+              <button class="btn ghost" id="openAppsFolder"><svg><use href="#i-folder"/></svg>Apps folder</button>
+            </div>
+          </header>
+
+          <div class="appBar">
+            <label class="searchField">
+              <svg><use href="#i-search"/></svg>
+              <input id="appSearch" spellcheck="false" placeholder="Filter by name…" />
+            </label>
+            <div class="filters" id="appFilters">
+              <button class="pill isOn" data-filter="all">All</button>
+              <button class="pill" data-filter="page">Pages</button>
+              <button class="pill" data-filter="media">Media</button>
+              <button class="pill" data-filter="app">Apps</button>
+              <button class="pill" data-filter="installer">Installers</button>
+            </div>
+            <button class="btn ghost" id="refreshApps"><svg><use href="#i-refresh"/></svg></button>
+          </div>
+
+          <div class="appGrid" id="appGrid"></div>
+          <div class="empty" id="appEmpty">
+            <span class="emptyIcon"><svg><use href="#i-grid"/></svg></span>
+            <strong>No files here yet</strong>
+            <span>Anything you download lands here. A folder with an index.html opens as an app window.</span>
+          </div>
+        </section>
+
+        <!-- ══ VPN ═══════════════════════════════════════════════════════ -->
+        <section class="view" data-view="vpn">
+          <header class="head">
+            <div>
+              <p class="eyebrow">Veyra VPN</p>
+              <h1>VPN exits</h1>
+              <p class="sub">Every exit this server offers. Nothing connects until you say yes.</p>
+            </div>
+            <div class="headActions">
+              <button class="btn ghost" id="vpnRefresh"><svg><use href="#i-refresh"/></svg>Scan exits</button>
+            </div>
+          </header>
+
+          <div class="vpnBanner" id="vpnBanner">
+            <span class="vpnBannerIcon"><svg><use href="#i-shield"/></svg></span>
+            <div>
+              <strong id="vpnStatus">Not scanned yet</strong>
+              <p class="muted" id="vpnNote">Veyra asks this computer which exits exist, then asks you before it points a session at one.</p>
+            </div>
+          </div>
+
+          <div class="vpnList" id="vpnList"></div>
+          <div class="empty" id="vpnEmpty" hidden>
+            <span class="emptyIcon"><svg><use href="#i-globe"/></svg></span>
+            <strong id="vpnEmptyTitle">No exits found</strong>
+            <span id="vpnEmptyText">Scan again, or add an exit in Veyra → Settings → Veyra VPN on the server.</span>
+          </div>
+        </section>
+
+        <!-- ══ LOG ═══════════════════════════════════════════════════════ -->
+        <section class="view" data-view="log">
+          <header class="head">
+            <div>
+              <p class="eyebrow">Everything, as it happens</p>
+              <h1>Log</h1>
+              <p class="sub">The relay's own words, kept in <code>relay-app.log</code>.</p>
+            </div>
+            <div class="headActions">
+              <label class="searchField compact">
+                <svg><use href="#i-search"/></svg>
+                <input id="logSearch" spellcheck="false" placeholder="Filter lines…" />
+              </label>
+              <button class="btn ghost" id="copyLog"><svg><use href="#i-copy"/></svg>Copy</button>
+            </div>
+          </header>
+          <div class="logCard">
+            <div class="logBar">
+              <span class="dot good"></span><span id="logCount">0 lines</span>
+              <span class="spacer"></span>
+              <label class="check tiny"><input type="checkbox" id="logFollow" checked /> Follow</label>
+            </div>
+            <pre id="logBox"></pre>
+          </div>
+        </section>
+
+        <!-- ══ SETTINGS ══════════════════════════════════════════════════ -->
+        <section class="view" data-view="settings">
+          <header class="head">
+            <div>
+              <p class="eyebrow">Once, then forget</p>
+              <h1>Settings</h1>
+              <p class="sub">The relay is meant to be started once. These are the things worth starting once.</p>
+            </div>
+          </header>
+
+          <div class="settingsGrid">
+            <div class="card feature">
+              <div class="cardHead">
+                <h2>Background mode</h2>
+                <span class="tag stealth" id="stealthStateTag">Off</span>
+              </div>
+              <p class="muted">Run the relay with no window, no taskbar button, no Alt-Tab entry — and, if you want, no tray icon. It is still running; it is simply not an application you can see.</p>
+
+              <label class="switchRow">
+                <span><strong>Hide in the background</strong><small>The window never opens on start. This switch is the whole app.</small></span>
+                <span class="switch"><input type="checkbox" id="setStealth" /><i></i></span>
+              </label>
+              <div class="subSettings" id="stealthOptions">
+                <label class="check"><input type="checkbox" id="setHideTaskbar" /> Hide the taskbar button</label>
+                <label class="check"><input type="checkbox" id="setHideAltTab" /> Hide from Alt-Tab (reopens the window on change)</label>
+                <label class="check"><input type="checkbox" id="setHideTray" /> Hide the tray icon too</label>
+                <label class="check"><input type="checkbox" id="setHideUnfocused" /> Hide when the window loses focus</label>
+                <div class="fieldRow">
+                  <span class="fieldLabel">Bring it back with</span>
+                  <input class="input mono grow" id="setHotkey" spellcheck="false" placeholder="CommandOrControl+Alt+V" />
+                  <button class="btn tiny" id="saveHotkey">Save</button>
+                </div>
+                <p class="hint" id="hotkeyHint"></p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="cardHead"><h2>Startup</h2></div>
+              <label class="check"><input type="checkbox" id="setStart" /> Start Veyra with Windows, in the background</label>
+              <label class="check"><input type="checkbox" id="setHidden" /> Start the relay as soon as Veyra starts</label>
+              <label class="check"><input type="checkbox" id="setNotifications" /> Show a notification when a download lands</label>
+              <p class="hint">Notifications are suppressed in background mode unless you turn them back on here.</p>
+            </div>
+
+            <div class="card">
+              <div class="cardHead"><h2>Downloads</h2></div>
+              <label class="check"><input type="checkbox" id="setDownloads" /> Save downloads into the Veyra folder</label>
+              <div class="fieldRow">
+                <span class="fieldLabel">At once</span>
+                <input class="input narrow" id="setConcurrency" type="number" min="1" max="6" step="1" />
+                <span class="hint">files at a time</span>
+              </div>
+              <div class="row">
+                <button class="btn ghost" id="openDlSettings"><svg><use href="#i-folder"/></svg>Open folder</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="cardHead"><h2>Browser for challenged pages</h2></div>
+              <p class="muted">A site that runs a security check is solved in a real browser on this computer. Chrome and Edge are found automatically.</p>
+              <p class="muted mono small" id="browserPath">Looking…</p>
+              <div class="row">
+                <button class="btn" id="chooseBrowser">Choose browser…</button>
+                <button class="btn" id="testBrowser">Test browser</button>
+              </div>
+              <p class="hint" id="browserHint"></p>
+              <label class="check"><input type="checkbox" id="setBrowser" /> Show the relay's browser window while it works</label>
+            </div>
+
+            <div class="card">
+              <div class="cardHead"><h2>Server</h2></div>
+              <div class="fieldRow">
+                <input class="input mono grow" id="setServer" spellcheck="false" />
+                <button class="btn" id="saveServer">Save</button>
+              </div>
+              <p class="hint" id="serverHint">Changing this needs a fresh pairing command from that server.</p>
+            </div>
+
+            <div class="card danger">
+              <div class="cardHead"><h2>Unpair</h2></div>
+              <p class="muted">Forget the code this computer uses. The relay stops until a new command is pasted, and nothing is sent anywhere after that.</p>
+              <div class="row">
+                <button class="btn danger" id="unpair">Forget this computer's code</button>
+                <button class="btn ghost" id="quitApp">Quit Veyra</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
+
+  <!-- command palette -->
+  <div class="paletteWrap" id="paletteWrap" hidden>
+    <div class="paletteBackdrop" data-close-palette></div>
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Commands">
+      <div class="paletteInput">
+        <svg><use href="#i-command"/></svg>
+        <input id="paletteInput" spellcheck="false" placeholder="Type a command — start, stealth, vpn, folder…" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="paletteList" id="paletteList"></div>
+    </div>
+  </div>
+
+  <!-- confirmation, used by VPN and anything destructive -->
+  <div class="modalWrap" id="modalWrap" hidden>
+    <div class="modalBackdrop" data-close-modal></div>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modalGlyph" id="modalGlyph"><svg><use href="#i-shield"/></svg></div>
+      <h2 id="modalTitle">Are you sure?</h2>
+      <p id="modalBody" class="muted"></p>
+      <div class="modalActions">
+        <button class="btn ghost" id="modalNo">No</button>
+        <button class="btn primary" id="modalYes">Yes</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
   <script src="app.js"></script>
 </body>
 </html>

@@ -873,6 +873,99 @@ app.get(["/relay/veyra-relay.js", "/relay/veyra-relay"], (req, res) => {
 // which never reaches the server, so the page hands it to the app in the
 // browser: the app opens with the pairing already attached and browses through
 // the relay that is already running.
+// ── handing a file back to Veyra ───────────────────────────────────────────
+// The relay app downloads a file onto a computer that can reach it; Veyra runs
+// somewhere else and cannot. So the app posts the bytes here with its pairing
+// secret and gets back a link any Veyra window can open. Shares live in memory
+// with a short life: this is a handoff, not storage.
+const relayShares = new Map();
+const SHARE_TTL_MS = 12 * 60 * 60 * 1000;
+const SHARE_MAX_BYTES = 512 * 1024 * 1024;
+const SHARE_MAX_TOTAL_BYTES = 1536 * 1024 * 1024;
+const SHARE_MAX_COUNT = 48;
+const SHARE_TYPES = {
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", txt: "text/plain; charset=utf-8",
+  md: "text/plain; charset=utf-8", json: "application/json", js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8", csv: "text/csv; charset=utf-8", log: "text/plain; charset=utf-8",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+  avif: "image/avif", svg: "image/svg+xml", bmp: "image/bmp",
+  mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", m4v: "video/mp4",
+  mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", flac: "audio/flac",
+  pdf: "application/pdf", zip: "application/zip", "7z": "application/x-7z-compressed",
+  exe: "application/vnd.microsoft.portable-executable", msi: "application/x-msi"
+};
+function shareTypeFor(name) {
+  const ext = String(name).split(".").pop().toLowerCase();
+  return SHARE_TYPES[ext] || "application/octet-stream";
+}
+function shareFileName(raw) {
+  // Anything a browser will accept as one path segment, and nothing that can
+  // climb out of it: no separators, no control characters, no leading dots.
+  const cleaned = Array.from(String(raw || "file"))
+    .map(char => (/[\w.\- ()\[\]]/.test(char) ? char : "-"))
+    .join("")
+    .replace(/^\.+/, "")
+    .slice(0, 120);
+  return cleaned || "file";
+}
+function pruneShares() {
+  const now = Date.now();
+  for (const [id, share] of relayShares) if (share.expiresAt <= now) relayShares.delete(id);
+  if (relayShares.size <= SHARE_MAX_COUNT) {
+    let total = 0;
+    for (const share of relayShares.values()) total += share.size;
+    if (total <= SHARE_MAX_TOTAL_BYTES) return;
+  }
+  const oldest = [...relayShares.entries()].sort((a, b) => a[1].at - b[1].at);
+  while (oldest.length > SHARE_MAX_COUNT) {
+    const [id] = oldest.shift();
+    relayShares.delete(id);
+  }
+  let total = 0;
+  for (const share of relayShares.values()) total += share.size;
+  while (total > SHARE_MAX_TOTAL_BYTES && oldest.length) {
+    const [id, share] = oldest.shift();
+    relayShares.delete(id);
+    total -= share.size;
+  }
+}
+app.post("/api/relay/share", express.raw({ type: "*/*", limit: "512mb" }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader("cache-control", "no-store");
+  let envelope = {};
+  try { envelope = JSON.parse(String(req.get("x-veyra-relay-file") || "{}")); } catch {}
+  const body = req.body;
+  if (!Buffer.isBuffer(body) || !body.length) return respondError(res, 400, "The upload arrived empty.", "RELAY_SHARE_EMPTY");
+  if (body.length > SHARE_MAX_BYTES) return respondError(res, 413, "That file is larger than the 512 MB handoff limit.", "RELAY_SHARE_TOO_BIG");
+  const name = shareFileName(envelope.name || "file");
+  pruneShares();
+  const id = crypto.randomBytes(9).toString("base64url");
+  const expiresAt = Date.now() + SHARE_TTL_MS;
+  relayShares.set(id, {
+    id, name, size: body.length, at: Date.now(), expiresAt,
+    type: shareTypeFor(name), data: body,
+    by: verdict.session?.host || verdict.identity?.label || "a relay"
+  });
+  const url = `${req.protocol}://${req.get("host")}/r/${id}/${encodeURIComponent(name)}`;
+  console.log(`[relay] stored ${name} (${(body.length / 1048576).toFixed(1)} MB) for handoff`);
+  res.json({ ok: true, id, url, name, size: body.length, expiresAt });
+});
+app.get("/r/:id/:name", (req, res) => {
+  const share = relayShares.get(String(req.params.id || ""));
+  if (!share || share.expiresAt <= Date.now()) {
+    if (share) relayShares.delete(share.id);
+    return respondError(res, 404, "That handoff has expired. Send the file again from the relay app.", "RELAY_SHARE_GONE");
+  }
+  res.setHeader("cache-control", "private, max-age=3600");
+  res.setHeader("content-type", share.type);
+  res.setHeader("content-length", String(share.size));
+  res.setHeader("content-disposition", `inline; filename*=UTF-8''${encodeURIComponent(share.name)}`);
+  res.setHeader("x-content-type-options", "nosniff");
+  res.end(share.data);
+});
+
 app.get(["/relay", "/relay/"], (req, res) => {
   res.setHeader("cache-control", "no-store");
   res.setHeader("referrer-policy", "no-referrer");
@@ -7281,6 +7374,84 @@ app.get('/api/vpn/ip', async (req, res) => {
   if (!requireSessionOwnership(req, res, sid)) return;
   try { res.json({ ok: true, ...(await vpnManager.exitIpForSession(sid)) }); }
   catch (e) { respondError(res, vpnErrStatus(e.code) === 400 ? 502 : vpnErrStatus(e.code), e.message, e.code || 'VPN_IP_ERROR'); }
+});
+
+// ── Veyra VPN, from the relay app's side ───────────────────────────────────
+// The relay app is the one program that holds a pairing and can also ask about
+// exits, so the desktop window lists them and asks a plain yes-or-no question
+// before pointing a session anywhere. Every route below answers for the session
+// behind the relay code rather than for a cookie, because the machine holding
+// the tunnel is not the machine holding the browser session.
+app.get('/api/relay/vpn', async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  await loadConfiguredVpnProfiles().catch(() => {});
+  const sid = verdict.sid || '';
+  const info = sid ? vpnManager.sessionInfo(sid) : null;
+  const connected = Boolean(info && info.connected);
+  res.json({
+    ok: true,
+    enabled: vpnManager.enabled !== false,
+    profiles: vpnManager.list(),
+    connected,
+    profile: connected ? info.profile : null,
+    session: info,
+    defaultProfile: vpnManager.defaultProfileId || null,
+    note: connected
+      ? 'This session already leaves through an exit. Pick another to move it, or disconnect to go back to the relay computer\'s own connection.'
+      : 'Every exit this server offers. Nothing connects until the relay app asks on this computer.'
+  });
+});
+
+app.post('/api/relay/vpn/connect', express.json({ limit: '8kb' }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  // A durable relay identity can answer for a code with no session open behind
+  // it. There is then nothing to point at an exit, and saying so beats
+  // connecting a session the visitor cannot see.
+  if (!verdict.sid) {
+    return respondError(res, 409, 'This relay code has no live session right now. Open Veyra and start a session, then connect the exit again.', 'RELAY_NO_SESSION');
+  }
+  await loadConfiguredVpnProfiles().catch(() => {});
+  try {
+    const profileId = String(req.body?.profileId || '');
+    if (!profileId) return respondError(res, 400, 'Choose an exit first.', 'VPN_PROFILE_REQUIRED');
+    if (!vpnManager.get(profileId)) return respondError(res, 404, 'That exit is no longer offered by this server.', 'VPN_NOT_CONFIGURED');
+    const result = vpnManager.connect(verdict.sid, profileId, {
+      region: String(req.body?.region || ''),
+      group: String(req.body?.group || '')
+    });
+    sessionRecord(verdict.sid).vpnProfileId = result.profile?.id || null;
+    console.log(`[relay] session ${verdict.sid} now leaves through ${result.profile?.name || profileId}`);
+    res.json({
+      ok: true,
+      profile: result.profile,
+      session: vpnManager.sessionInfo(verdict.sid),
+      note: 'Every request from this Veyra session now leaves through that exit. If the tunnel drops, the kill switch blocks traffic instead of falling back to this server\'s own address.'
+    });
+  } catch (e) {
+    respondError(res, vpnErrStatus(e.code), e.message, e.code || 'VPN_CONNECT_ERROR', { profile: e.profile });
+  }
+});
+
+app.post('/api/relay/vpn/disconnect', express.json({ limit: '2kb' }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  if (!verdict.sid) return res.json({ ok: true, connected: false, note: 'No live session was using an exit.' });
+  try {
+    vpnManager.disconnect(verdict.sid);
+    sessionRecord(verdict.sid).vpnProfileId = null;
+    console.log(`[relay] session ${verdict.sid} left its VPN exit`);
+    res.json({ ok: true, connected: false, session: vpnManager.sessionInfo(verdict.sid) });
+  } catch (e) {
+    respondError(res, 400, e.message, e.code || 'VPN_DISCONNECT_ERROR');
+  }
 });
 
 
