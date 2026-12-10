@@ -1,0 +1,40 @@
+{
+  "name": "veyra-relay-app",
+  "productName": "Veyra Relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Veyra Relay on your computer — pairing, status, downloads and apps, in one window that lives in the tray.",
+  "main": "src/main.js",
+  "author": "Veyra",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --publish never",
+    "dist:portable": "electron-builder --win portable --publish never"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.veyra.relay",
+    "productName": "Veyra",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["src/**/*", "package.json"],
+    "extraResources": [
+      { "from": "../relay/veyra-relay.js", "to": "relay/veyra-relay.js" }
+    ],
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Veyra",
+      "artifactName": "Veyra-Setup-${version}.${ext}"
+    },
+    "portable": { "artifactName": "Veyra-${version}-portable.exe" }
+  }
+}
