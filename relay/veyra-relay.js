@@ -491,13 +491,16 @@ async function saveDownload(job) {
       throw error;
     }
     say(`✓   downloaded ${name} (${(written / 1048576).toFixed(1)} MB) to this computer`);
+    // `size`, not `bytes`: a result's `bytes` is read as the length of a page
+    // body, and a 700 MB download holding that name would be sent over the
+    // large-answer path with an empty body — losing the size on the way.
     return {
       id: job.id,
       ok: true,
       kind: "download",
       path: finalPath,
       name: path.basename(finalPath),
-      bytes: written,
+      size: written,
       contentType: response.headers.get("content-type") || ""
     };
   } catch (error) {

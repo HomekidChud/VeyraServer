@@ -82,10 +82,11 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
   assert.equal(job.name, "a.pdf", "and the name it was given");
   assert.ok(job.priority > 0, "a person waiting on a download is not behind page assets");
 
-  egress.complete(CODE, job.id, { id: job.id, ok: true, kind: "download", path: "/home/user/Downloads/Veyra/a.pdf", name: "a.pdf", bytes: 2048 });
+  egress.complete(CODE, job.id, { id: job.id, ok: true, kind: "download", path: "/home/user/Downloads/Veyra/a.pdf", name: "a.pdf", size: 2048 });
   const answer = await work;
   assert.equal(answer.ok, true, "the relay's answer comes back whole rather than as a page record");
-  assert.equal(answer.bytes, 2048, "the size the computer wrote is reported");
+  assert.equal(answer.size, 2048, "the size the computer wrote is reported");
+  assert.equal(answer.bytes, undefined, "it is a size, not a page body length: a big file must not take the large-answer path");
 
   const refusedJob = await (async () => {
     const waiting = egress.poll(CODE, 1_000);
