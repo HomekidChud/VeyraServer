@@ -18,7 +18,10 @@ the window is closed.
   through the same connection that carries pages — into the Veyra folder, with
   progress, then opens or reveals it.
 - **Uses a real browser.** Chrome, Edge or Chromium is found automatically;
-  Settings lets you choose a different one, and can show its window while it works.
+  Settings lets you choose a different one, can show its window while it works,
+  and has **Test browser**, which opens a real page and tells you whether this
+  machine can render at all — the difference between "the relay is broken" and
+  "this browser will not start".
 - **Stays out of the way.** Closing the window hides it to the tray. It starts
   with Windows if you leave that on, and a crash restarts it.
 
@@ -46,5 +49,8 @@ you set in Settings.
 ## Download
 
 Every push that touches this app builds a new Windows executable and publishes
-it to the `relay-app-latest` release, so the same link always gives the newest
-build.
+it to the `relay-app-latest` release. The files keep one name — `Veyra-Setup.exe`
+and `Veyra.exe` — so the same link always gives the newest build:
+
+- https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra-Setup.exe
+- https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra.exe (portable)

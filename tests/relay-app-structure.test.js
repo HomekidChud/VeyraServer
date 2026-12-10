@@ -26,8 +26,8 @@ assert.match(pkg.build.win.icon, /icon\.ico$/, "the Windows build has an icon of
 const targets = pkg.build.win.target.map(entry => entry.target);
 assert.ok(targets.includes("nsis"), "there is an installer to run");
 assert.ok(targets.includes("portable"), "and a single file that needs no install");
-assert.match(pkg.build.nsis.artifactName, /^Veyra-Setup-\$\{version\}\.\$\{ext\}$/,
-  "the installer is named so the visitor knows what they downloaded");
+assert.match(pkg.build.nsis.artifactName, /^Veyra-Setup\.\$\{ext\}$/,
+  "the installer keeps one name, so a new build replaces the old download instead of piling up");
 
 // The relay script is not copied into the app by hand: the build carries the
 // same file the console version runs, so an app can never be a version behind.
@@ -49,6 +49,11 @@ assert.match(main, /nodeIntegration: false/, "and cannot require anything");
 assert.ok(!/require\(["']electron["']\)/.test(page), "the page itself loads no Electron");
 assert.ok(!/ipcRenderer\.send\b/.test(preload.replace(/contextBridge[\s\S]*$/, "")),
   "the preload exposes named functions, not the raw IPC channel");
+
+// ── the browser it uses can be proved, not assumed ────────────────────────
+assert.match(main, /ipcMain\.handle\("browser:test"/, "the app can launch its browser and report the result");
+assert.match(main, /--dump-dom/, "the test loads a page and checks what came back");
+assert.match(page, /id="testBrowser"/, "Settings has the button");
 
 // ── downloads belong to this computer ─────────────────────────────────────
 assert.match(main, /ipcMain\.handle\("downloads:fetch"/, "a link can be fetched on demand");

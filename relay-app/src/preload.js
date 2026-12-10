@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld("veyra", {
   openWeb: url => ipcRenderer.invoke("shell:open-web", url),
   chooseBrowser: () => ipcRenderer.invoke("browser:choose"),
   browserState: () => ipcRenderer.invoke("browser:state"),
+  testBrowser: () => ipcRenderer.invoke("browser:test"),
   apps: () => ipcRenderer.invoke("apps:list"),
   fetchFile: url => ipcRenderer.invoke("downloads:fetch", url),
   onState: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload)),

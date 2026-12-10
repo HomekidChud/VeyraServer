@@ -1,9 +1,9 @@
 {
   "name": "veyra-relay-app",
   "productName": "Veyra Relay",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "Veyra Relay on your computer — pairing, status, downloads and apps, in one window that lives in the tray.",
+  "description": "Veyra Relay on your computer \u2014 pairing, status, downloads and apps, in one window that lives in the tray.",
   "main": "src/main.js",
   "author": "Veyra",
   "license": "UNLICENSED",
@@ -19,13 +19,35 @@
   "build": {
     "appId": "com.veyra.relay",
     "productName": "Veyra",
-    "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["src/**/*", "package.json"],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "../relay/veyra-relay.js", "to": "relay/veyra-relay.js" }
+      {
+        "from": "../relay/veyra-relay.js",
+        "to": "relay/veyra-relay.js"
+      }
     ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "build/icon.ico"
     },
     "nsis": {
@@ -33,8 +55,10 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "Veyra",
-      "artifactName": "Veyra-Setup-${version}.${ext}"
+      "artifactName": "Veyra-Setup.${ext}"
     },
-    "portable": { "artifactName": "Veyra-${version}-portable.exe" }
+    "portable": {
+      "artifactName": "Veyra.${ext}"
+    }
   }
 }

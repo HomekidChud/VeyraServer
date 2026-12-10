@@ -286,6 +286,49 @@ function stopRelay() {
 // Anything the app's session downloads — a file opened from a relayed page, a
 // game the visitor saved — lands in a Veyra folder and shows up in the window,
 // so "download it through Veyra" ends with a file the visitor can open.
+// A relay claims it can render before it has rendered anything, so a machine
+// whose browser cannot start answers every page with an instant failure — and
+// when two computers share one relay code, it answers for the good one. This
+// launches the chosen browser for real and says what happened, so "it does not
+// work" becomes a sentence the visitor can act on.
+function testBrowser() {
+  const config = readConfig();
+  const binary = detectBrowser(config);
+  if (!binary) return Promise.resolve({ ok: false, error: "No Chrome, Edge or Chromium was found on this computer." });
+  return new Promise(resolve => {
+    const started = Date.now();
+    let output = "";
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      resolve(result);
+    };
+    const child = spawn(binary, [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--user-data-dir=" + path.join(app.getPath("userData"), "browser-test"),
+      "--dump-dom",
+      "https://example.com/"
+    ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const timer = setTimeout(() => finish({ ok: false, error: "The browser did not open a page within 25 seconds." }), 25000);
+    child.stdout.on("data", chunk => { output += chunk.toString(); });
+    child.stderr.on("data", chunk => { output += chunk.toString(); });
+    child.on("error", error => finish({ ok: false, error: `The browser could not be started: ${error.message}` }));
+    child.on("exit", () => {
+      const ms = Date.now() - started;
+      const passed = /Example Domain/i.test(output);
+      if (passed) log(`✓   browser test passed in ${(ms / 1000).toFixed(1)}s (${path.basename(binary)})`);
+      else log(`!   browser test failed — ${path.basename(binary)} did not load a page`);
+      finish(passed ? { ok: true, ms, browser: binary } : { ok: false, error: "The browser started but could not load a page. Try another browser in Settings.", browser: binary });
+    });
+  });
+}
+
 function downloadsDir() {
   const dir = path.join(app.getPath("downloads"), "Veyra");
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
@@ -556,6 +599,7 @@ function registerIpc() {
     broadcast();
     return { ok: true, path: picked.filePaths[0] };
   });
+  ipcMain.handle("browser:test", () => testBrowser());
   ipcMain.handle("browser:state", () => ({ ...state.browser, candidates: browserCandidates().filter(candidate => { try { return fs.existsSync(candidate); } catch { return false; } }) }));
   ipcMain.handle("shell:open-web", (_event, url) => { shell.openExternal(url || WEB_APP); return { ok: true }; });
   ipcMain.handle("downloads:fetch", (_event, url) => fetchFile(url));

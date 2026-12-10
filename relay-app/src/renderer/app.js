@@ -153,6 +153,18 @@ function bind() {
     await hydrate();
   });
 
+  $("#testBrowser").addEventListener("click", async () => {
+    const button = $("#testBrowser");
+    const hint = $("#browserHint");
+    button.disabled = true;
+    hint.textContent = "Opening a page in this browser…";
+    const result = await window.veyra.testBrowser();
+    button.disabled = false;
+    hint.textContent = result.ok
+      ? `Works — loaded a page in ${(result.ms / 1000).toFixed(1)}s.`
+      : result.error;
+  });
+
   document.addEventListener("click", event => {
     const open = event.target.closest("[data-open]");
     if (open) window.veyra.openPath(open.dataset.open);
