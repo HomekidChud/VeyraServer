@@ -46,8 +46,28 @@ contextBridge.exposeInMainWorld("veyra", {
   windowClose: () => ipcRenderer.invoke("window:close"),
   windowQuit: () => ipcRenderer.invoke("window:quit"),
   windowState: () => ipcRenderer.invoke("window:state"),
+  // The built-in browser. Everything the window can ask it to do is listed
+  // here by name; the page never gets a way to run arbitrary code in the view.
+  capacity: force => ipcRenderer.invoke("capacity:probe", force === true),
+  sessions: () => ipcRenderer.invoke("sessions:list"),
+  createSession: name => ipcRenderer.invoke("sessions:create", name),
+  removeSession: id => ipcRenderer.invoke("sessions:remove", id),
+  renameSession: (id, name) => ipcRenderer.invoke("sessions:rename", id, name),
+  openSessionFolder: id => ipcRenderer.invoke("sessions:folder", id),
+  openBrowser: id => ipcRenderer.invoke("browser:open", id),
+  closeBrowser: id => ipcRenderer.invoke("browser:close", id),
+  browserNavigate: (id, url) => ipcRenderer.invoke("browser:navigate", id, url),
+  browserBack: id => ipcRenderer.invoke("browser:back", id),
+  browserForward: id => ipcRenderer.invoke("browser:forward", id),
+  browserReload: id => ipcRenderer.invoke("browser:reload", id),
+  browserStop: id => ipcRenderer.invoke("browser:stop", id),
+  browserDevTools: id => ipcRenderer.invoke("browser:devtools", id),
+  browserBounds: bounds => ipcRenderer.invoke("browser:bounds", bounds),
+  browserUse: () => ipcRenderer.invoke("browser:state"),
+  browserActive: id => ipcRenderer.invoke("browser:active", id),
   onState: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload)),
   onLog: handler => ipcRenderer.on("relay:log", (_event, payload) => handler(payload)),
   onDownloads: handler => ipcRenderer.on("downloads:changed", (_event, payload) => handler(payload)),
-  onUpdate: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload.update || {}))
+  onUpdate: handler => ipcRenderer.on("relay:state", (_event, payload) => handler(payload.update || {})),
+  onBrowser: handler => ipcRenderer.on("browser:changed", (_event, payload) => handler(payload))
 });

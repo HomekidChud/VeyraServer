@@ -16,7 +16,7 @@
  * writing into the installed app.
  */
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, session, Notification, dialog, clipboard, globalShortcut } = require("electron");
+const { app, BrowserWindow, WebContentsView, Tray, Menu, ipcMain, shell, nativeImage, session, Notification, dialog, clipboard, globalShortcut } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -24,6 +24,8 @@ const http = require("node:http");
 const https = require("node:https");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const { gradeMachine, admitSession, formatBytes } = require("./capability");
+const sessionsStore = require("./sessions");
 
 const APP_NAME = "Veyra";
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
@@ -130,6 +132,9 @@ const state = {
   machines: [],
   vpn: { loading: false, error: "", profiles: [], connected: false, profile: null, enabled: null, checkedAt: 0 },
   window: { maximized: false, stealth: false },
+  // The built-in browser: what this computer was judged able to carry, the
+  // session folders on disk, and which of them are open right now.
+  browserUse: { plan: null, sessions: [], live: [], activeId: "", checkedAt: 0, probing: false },
   // The app updates itself: a build that has to be found and downloaded by hand
   // is a build most people never take, and the relay only works as well as the
   // version running on the visitor's computer.
@@ -1288,6 +1293,391 @@ function hotkeyLabel(accelerator) {
   return String(accelerator || "CommandOrControl+Alt+V").replace("CommandOrControl", "Ctrl").replace(/\+/g, " + ");
 }
 
+// ── the built-in browser ───────────────────────────────────────────────────
+// A relay is already a program that sits on someone's computer and does work
+// for a browser somewhere else. Putting a browser inside it closes the loop:
+// the page loads here, on this machine's connection, with this machine's
+// graphics — not on a server rendering frames for a viewer.
+//
+// Chromium is not free, so the app does not just switch it on. It measures the
+// computer first (cores, free memory, disk, GPU, load), grades it, and then
+// holds the browser to that grade: how many sessions may be open at once, how
+// much memory each may count on, how much cache to allow. A machine that cannot
+// carry it is told so, plainly, instead of being handed a browser that makes
+// everything else slow.
+//
+// Sessions are folders. One relay can serve several people, and the only
+// honest way to keep them apart is to give each one their own profile, their
+// own cookies and their own downloads — never a shared jar.
+
+const BROWSER_START = WEB_APP;
+const BROWSER_BLANK = "about:blank";
+const CAPACITY_TTL = 15000;
+
+// Live sessions are held outside `state` because a WebContentsView cannot be
+// serialized, and the window would choke on it.
+const browserLive = new Map();
+const browserWiredPartitions = new Set();
+let capacityCache = { at: 0, plan: null };
+let browserBounds = { x: 0, y: 0, width: 0, height: 0, visible: false, activeId: "" };
+
+function userData() {
+  return app.getPath("userData");
+}
+
+/**
+ * Read the machine. Nothing here guesses: a value that cannot be read is left
+ * out rather than filled with a made-up number, and the grade treats missing
+ * numbers as unknown instead of as zero.
+ */
+async function probeMachine() {
+  const cpus = os.cpus() || [];
+  let diskFree = 0;
+  let diskTotal = 0;
+  try {
+    const stats = await fs.promises.statfs(userData());
+    diskFree = Number(stats.bavail) * Number(stats.bsize);
+    diskTotal = Number(stats.blocks) * Number(stats.bsize);
+  } catch {}
+  let gpu = "unknown";
+  try {
+    const info = await app.getGPUInfo("basic");
+    const devices = info?.gpuDevice || [];
+    const named = devices.find(device => device?.deviceString) || devices[0];
+    if (named?.deviceString) gpu = named.deviceString;
+    else if (named?.vendorId) gpu = `vendor ${named.vendorId}`;
+  } catch {}
+  const [load = 0] = os.loadavg?.() || [];
+  return {
+    platform: process.platform,
+    arch: process.arch,
+    cpuModel: String(cpus[0]?.model || "").replace(/\s+/g, " ").trim().slice(0, 64),
+    cpuCount: cpus.length,
+    memoryTotal: os.totalmem(),
+    memoryFree: os.freemem(),
+    diskFree,
+    diskTotal,
+    gpu,
+    loadAvg: Number(load) || 0
+  };
+}
+
+async function refreshCapacity({ force = false } = {}) {
+  if (!force && capacityCache.plan && Date.now() - capacityCache.at < CAPACITY_TTL) return capacityCache.plan;
+  state.browserUse.probing = true;
+  broadcast();
+  let plan;
+  try {
+    plan = gradeMachine(await probeMachine());
+  } catch (error) {
+    log(`!   could not measure this computer: ${error.message}`);
+    plan = gradeMachine({ cpuCount: 1, memoryTotal: 0, memoryFree: 0 });
+  }
+  capacityCache = { at: Date.now(), plan };
+  state.browserUse.plan = plan;
+  state.browserUse.checkedAt = plan.checkedAt;
+  state.browserUse.probing = false;
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  return plan;
+}
+
+function browserLiveSummary() {
+  return [...browserLive.values()].map(entry => {
+    const wc = entry.view.webContents;
+    let canGoBack = false;
+    let canGoForward = false;
+    try {
+      canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
+      canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
+    } catch {}
+    return {
+      id: entry.id,
+      name: entry.name,
+      url: wc.getURL() || entry.url || "",
+      title: wc.getTitle() || "",
+      loading: wc.isLoading(),
+      canGoBack,
+      canGoForward,
+      crashed: entry.crashed === true
+    };
+  });
+}
+
+function broadcastBrowser() {
+  state.browserUse.live = browserLiveSummary();
+  mainWindow?.webContents.send("browser:changed", state.browserUse);
+  broadcast();
+}
+
+function normalizeUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return BROWSER_START;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return text;
+  if (/^localhost(:\d+)?(\/|$)/i.test(text) || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/|$)/.test(text)) return `http://${text}`;
+  if (/^[^\s/]+\.[^\s/]{2,}/.test(text)) return `https://${text}`;
+  return `https://duckduckgo.com/?q=${encodeURIComponent(text)}`;
+}
+
+function wireBrowserDownloads(partition, id, name) {
+  if (browserWiredPartitions.has(partition)) return;
+  browserWiredPartitions.add(partition);
+  let ses;
+  try { ses = session.fromPartition(partition); } catch { return; }
+  try { ses.setDownloadPath(sessionsStore.downloadsFor(userData(), id)); } catch {}
+  ses.on("will-download", (_event, item) => {
+    const dir = sessionsStore.downloadsFor(userData(), id);
+    const target = uniquePath(dir, safeFileName(item.getFilename()));
+    item.setSavePath(target);
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: safeFileName(item.getFilename()),
+      path: target,
+      received: 0,
+      total: item.getTotalBytes() || 0,
+      state: "downloading",
+      at: Date.now(),
+      requested: item.getURL(),
+      speed: 0,
+      dir,
+      session: id,
+      sessionName: name || id
+    };
+    state.downloads.unshift(entry);
+    trimDownloads();
+    log(`↓   ${entry.name} — into the ${entry.sessionName} session folder`);
+    broadcastDownloads(true);
+    let lastAt = Date.now();
+    let lastBytes = 0;
+    item.on("updated", (_e, status) => {
+      const now = Date.now();
+      entry.received = item.getReceivedBytes();
+      entry.total = item.getTotalBytes() || entry.total;
+      if (now - lastAt > 400) {
+        entry.speed = Math.max(0, Math.round(((entry.received - lastBytes) / (now - lastAt)) * 1000));
+        lastAt = now;
+        lastBytes = entry.received;
+      }
+      if (status === "interrupted") {
+        entry.state = "failed";
+        entry.error = "The download was interrupted.";
+      } else if (status === "progressing") {
+        entry.state = "downloading";
+      }
+      broadcastDownloads();
+    });
+    item.once("done", (_e, status) => {
+      entry.received = item.getReceivedBytes();
+      entry.total = item.getTotalBytes() || entry.total;
+      entry.speed = 0;
+      if (status === "completed") {
+        entry.state = "done";
+        log(`✓   ${entry.name} downloaded into the ${entry.sessionName} session`);
+      } else if (status === "cancelled") {
+        entry.state = "cancelled";
+        log(`!   ${entry.name} was cancelled`);
+      } else {
+        entry.state = "failed";
+        entry.error = entry.error || "The download did not finish.";
+      }
+      state.browserUse.sessions = sessionsStore.listSessions(userData());
+      broadcastDownloads(true);
+      broadcast();
+    });
+  });
+}
+
+function wireBrowserWebContents(entry) {
+  const wc = entry.view.webContents;
+  const refresh = () => broadcastBrowser();
+  wc.on("did-start-loading", refresh);
+  wc.on("did-stop-loading", () => {
+    refresh();
+    const url = wc.getURL();
+    if (url && url !== BROWSER_BLANK) sessionsStore.touchSession(userData(), entry.id, { url });
+  });
+  wc.on("did-navigate", (_event, url) => {
+    entry.url = url;
+    entry.crashed = false;
+    sessionsStore.touchSession(userData(), entry.id, { url });
+    refresh();
+  });
+  wc.on("did-navigate-in-page", refresh);
+  wc.on("page-title-updated", refresh);
+  wc.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    entry.crashed = false;
+    log(`!   browser could not load ${url || "a page"} — ${description || code}`);
+    refresh();
+  });
+  wc.on("render-process-gone", (_event, details) => {
+    entry.crashed = true;
+    log(`!   a browser session stopped (${details?.reason || "unknown"}) — reload it to start it again`);
+    refresh();
+  });
+  // Somebody else's page does not get to open windows on this desktop. A link
+  // that asks for a new window is followed in the same session instead, so the
+  // visit stays inside the folder it belongs to.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) wc.loadURL(url);
+    else if (url) shell.openExternal(url).catch(() => {});
+    return { action: "deny" };
+  });
+}
+
+function applyBrowserBounds() {
+  for (const entry of browserLive.values()) {
+    try {
+      // Several sessions can be open at once, but only one is on screen. The
+      // rest keep their page alive, off-window, the way a background tab does.
+      const active = !browserBounds.activeId || browserBounds.activeId === entry.id;
+      if (!browserBounds.visible || !active || browserBounds.width < 80 || browserBounds.height < 80) entry.view.setVisible(false);
+      else {
+        entry.view.setVisible(true);
+        entry.view.setBounds({
+          x: Math.round(browserBounds.x),
+          y: Math.round(browserBounds.y),
+          width: Math.round(browserBounds.width),
+          height: Math.round(browserBounds.height)
+        });
+      }
+    } catch {}
+  }
+}
+
+async function openBrowserSession(rawId) {
+  const id = sessionsStore.safeId(rawId);
+  if (!id) return { ok: false, error: "That session folder does not exist." };
+  const existing = browserLive.get(id);
+  if (existing) return { ok: true, session: browserLiveSummary().find(item => item.id === id) };
+
+  const plan = await refreshCapacity();
+  const verdict = admitSession(plan, browserLive.size, os.freemem());
+  if (!verdict.ok) {
+    log(`!   browser session refused — ${verdict.reason}`);
+    return { ok: false, error: verdict.reason };
+  }
+  const record = sessionsStore.listSessions(userData()).find(item => item.id === id);
+  if (!record) return { ok: false, error: "That session folder is gone. Make a new one." };
+
+  const view = new WebContentsView({
+    webPreferences: {
+      partition: sessionsStore.partitionFor(id),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+      backgroundThrottling: plan.tier === "slow" || plan.tier === "medium"
+    }
+  });
+  try { view.setBackgroundColor("#0a0e1a"); } catch {}
+  const entry = { id, name: record.name, view, url: record.url || BROWSER_START, crashed: false };
+  browserLive.set(id, entry);
+
+  wireBrowserWebContents(entry);
+  wireBrowserDownloads(sessionsStore.partitionFor(id), id, record.name);
+
+  if (mainWindow) {
+    try { mainWindow.contentView.addChildView(view); } catch (error) { log(`!   could not attach the browser: ${error.message}`); }
+  }
+  applyBrowserBounds();
+  const first = record.url || BROWSER_START;
+  view.webContents.loadURL(normalizeUrl(first)).catch(error => {
+    log(`!   browser could not open ${first}: ${error.message}`);
+  });
+  sessionsStore.touchSession(userData(), id, { url: first });
+  log(`✓   browser session “${record.name}” open — ${plan.label.toLowerCase()} on this computer`);
+  broadcastBrowser();
+  return { ok: true, session: browserLiveSummary().find(item => item.id === id) };
+}
+
+function closeBrowserSession(rawId, reason = "") {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (!entry) return { ok: true };
+  browserLive.delete(id);
+  try {
+    const url = entry.view.webContents.getURL();
+    if (url && url !== BROWSER_BLANK) sessionsStore.touchSession(userData(), id, { url });
+  } catch {}
+  try { mainWindow?.contentView.removeChildView(entry.view); } catch {}
+  try { entry.view.webContents.close(); } catch {}
+  try { entry.view.webContents.destroy?.(); } catch {}
+  if (reason) log(`·   browser session “${entry.name}” closed — ${reason}`);
+  broadcastBrowser();
+  return { ok: true };
+}
+
+function closeAllBrowserSessions(reason) {
+  for (const id of [...browserLive.keys()]) closeBrowserSession(id, reason);
+}
+
+function browserAction(rawId, action, payload = {}) {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (!entry) return { ok: false, error: "That session is not open." };
+  const wc = entry.view.webContents;
+  try {
+    if (action === "navigate") {
+      const target = normalizeUrl(payload.url);
+      wc.loadURL(target).catch(error => log(`!   browser could not open ${target}: ${error.message}`));
+      return { ok: true };
+    }
+    if (action === "back") {
+      if (wc.navigationHistory?.canGoBack()) wc.navigationHistory.goBack();
+      else if (wc.canGoBack()) wc.goBack();
+      return { ok: true };
+    }
+    if (action === "forward") {
+      if (wc.navigationHistory?.canGoForward()) wc.navigationHistory.goForward();
+      else if (wc.canGoForward()) wc.goForward();
+      return { ok: true };
+    }
+    if (action === "reload") {
+      entry.crashed = false;
+      wc.reload();
+      return { ok: true };
+    }
+    if (action === "stop") {
+      wc.stop();
+      return { ok: true };
+    }
+    if (action === "devtools") {
+      wc.openDevTools({ mode: "detach" });
+      return { ok: true };
+    }
+    return { ok: false, error: "That is not something the browser does." };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+function createBrowserSession(name) {
+  const created = sessionsStore.createSession(userData(), name);
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  if (created.ok) log(`✓   session folder “${created.session.name}” made`);
+  return created;
+}
+
+function removeBrowserSession(rawId) {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (entry) return { ok: false, error: "Close this session before removing its folder." };
+  const removed = sessionsStore.removeSession(userData(), id);
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  if (removed.ok) log("·   a session folder was removed");
+  return removed;
+}
+
+function openBrowserFolder(rawId) {
+  const dir = sessionsStore.folderFor(sessionsStore.sessionsRoot(userData()), rawId);
+  if (!dir || !fs.existsSync(dir)) return { ok: false, error: "That folder is gone." };
+  shell.openPath(dir);
+  return { ok: true };
+}
+
 // ── background (stealth) mode ──────────────────────────────────────────────
 // Hiding an app is normally "minimise to tray". This goes further, because the
 // reason to run a relay is that it should not be a thing on your screen:
@@ -1325,6 +1715,10 @@ function applyStealth({ recreate = false } = {}) {
   const needsToolWindow = Boolean(stealth.enabled && stealth.hideFromAltTab && process.platform === "win32");
   const hasToolWindow = mainWindow && mainWindow.isVisible !== undefined && mainWindow.__toolWindow === true;
   if (recreate && mainWindow && needsToolWindow !== hasToolWindow) {
+    // The browser lives inside the window's view tree, so rebuilding the window
+    // would take every open session with it. Close them in order first, so the
+    // folders are saved rather than crashed out of.
+    closeAllBrowserSessions("the window was rebuilt");
     stealthRecreatePending = true;
     windowBounds = mainWindow.getBounds();
     const wasVisible = mainWindow.isVisible();
@@ -1490,6 +1884,63 @@ function registerIpc() {
   ipcMain.handle("viewer:send", (_event, target) => sendToVeyra(target));
   ipcMain.handle("viewer:copy", (_event, text) => { clipboard.writeText(String(text || "")); return { ok: true }; });
 
+  // The browser: measure the machine, keep the folders, drive the view.
+  ipcMain.handle("capacity:probe", (_event, force) => refreshCapacity({ force: force === true }).then(plan => ({ ok: true, plan, sessions: state.browserUse.sessions })));
+  ipcMain.handle("sessions:list", async () => {
+    await refreshCapacity();
+    state.browserUse.sessions = sessionsStore.listSessions(userData());
+    broadcast();
+    return state.browserUse.sessions;
+  });
+  ipcMain.handle("sessions:create", (_event, name) => createBrowserSession(name));
+  ipcMain.handle("sessions:remove", (_event, id) => removeBrowserSession(id));
+  ipcMain.handle("sessions:folder", (_event, id) => openBrowserFolder(id));
+  ipcMain.handle("sessions:rename", (_event, id, name) => {
+    const clean = String(name || "").trim().slice(0, 48);
+    if (!clean) return { ok: false, error: "A session needs a name." };
+    sessionsStore.touchSession(userData(), id, { name: clean });
+    const entry = browserLive.get(sessionsStore.safeId(id));
+    if (entry) entry.name = clean;
+    state.browserUse.sessions = sessionsStore.listSessions(userData());
+    broadcastBrowser();
+    return { ok: true };
+  });
+  ipcMain.handle("browser:open", (_event, id) => openBrowserSession(id));
+  ipcMain.handle("browser:close", (_event, id) => closeBrowserSession(id, "closed from the window"));
+  ipcMain.handle("browser:navigate", (_event, id, url) => browserAction(id, "navigate", { url }));
+  ipcMain.handle("browser:back", (_event, id) => browserAction(id, "back"));
+  ipcMain.handle("browser:forward", (_event, id) => browserAction(id, "forward"));
+  ipcMain.handle("browser:reload", (_event, id) => browserAction(id, "reload"));
+  ipcMain.handle("browser:stop", (_event, id) => browserAction(id, "stop"));
+  ipcMain.handle("browser:devtools", (_event, id) => browserAction(id, "devtools"));
+  ipcMain.handle("browser:bounds", (_event, bounds) => {
+    if (!bounds || typeof bounds !== "object") return { ok: false };
+    if (bounds.id) {
+      browserBounds.activeId = sessionsStore.safeId(bounds.id);
+      state.browserUse.activeId = browserBounds.activeId;
+    }
+    browserBounds = {
+      x: Number(bounds.x) || 0,
+      y: Number(bounds.y) || 0,
+      width: Math.max(0, Number(bounds.width) || 0),
+      height: Math.max(0, Number(bounds.height) || 0),
+      visible: bounds.visible !== false,
+      activeId: browserBounds.activeId
+    };
+    applyBrowserBounds();
+    return { ok: true };
+  });
+  ipcMain.handle("browser:state", () => state.browserUse);
+  ipcMain.handle("browser:active", (_event, id) => {
+    const clean = sessionsStore.safeId(id);
+    if (!browserLive.has(clean)) return { ok: false, error: "That session is not open." };
+    browserBounds.activeId = clean;
+    state.browserUse.activeId = clean;
+    applyBrowserBounds();
+    broadcastBrowser();
+    return { ok: true };
+  });
+
   ipcMain.handle("vpn:list", () => loadVpn());
   ipcMain.handle("vpn:connect", (_event, profileId) => connectVpn(profileId));
   ipcMain.handle("vpn:disconnect", () => disconnectVpn());
@@ -1562,7 +2013,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("activate", () => { showWindow(); });
-  app.on("before-quit", () => { quitting = true; stopRelay(); });
+  app.on("before-quit", () => { quitting = true; closeAllBrowserSessions("the relay is quitting"); stopRelay(); });
   app.on("will-quit", () => { globalShortcut.unregisterAll(); });
   app.on("window-all-closed", () => { /* the tray keeps the app alive */ });
 }

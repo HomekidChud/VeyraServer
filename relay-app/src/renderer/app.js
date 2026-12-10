@@ -97,19 +97,48 @@ function ask({ title, body, yes = "Yes", no = "No", tone = "", icon = "shield" }
   $("#modalYes").classList.toggle("primary", tone !== "danger");
   $("#modalGlyph").innerHTML = `<svg><use href="#i-${icon}"/></svg>`;
   $("#modalWrap").hidden = false;
+  suspendSurface(true);
   $("#modalNo").focus();
+  return new Promise(resolve => { modalResolve = resolve; });
+}
+
+// Same modal, with somewhere to type. Used for names — a session folder, a new
+// label for one — where a yes/no answer cannot say what is wanted.
+function askText({ title, body, value = "", placeholder = "", yes = "Save" }) {
+  if (modalResolve) { modalResolve(null); modalResolve = null; }
+  $("#modalTitle").textContent = title;
+  $("#modalBody").textContent = body || "";
+  $("#modalYes").textContent = yes;
+  $("#modalNo").textContent = "Cancel";
+  $("#modalYes").classList.remove("danger");
+  $("#modalYes").classList.add("primary");
+  $("#modalGlyph").innerHTML = '<svg><use href="#i-plus"/></svg>';
+  const field = $("#modalInput");
+  field.hidden = false;
+  field.value = value;
+  field.placeholder = placeholder;
+  $("#modalWrap").hidden = false;
+  suspendSurface(true);
+  setTimeout(() => { field.focus(); field.select(); }, 30);
   return new Promise(resolve => { modalResolve = resolve; });
 }
 
 function settleModal(answer) {
   $("#modalWrap").hidden = true;
+  const field = $("#modalInput");
+  const hadInput = !field.hidden;
+  const typed = hadInput ? field.value.trim() : "";
+  field.hidden = true;
+  field.value = "";
   const resolve = modalResolve;
   modalResolve = null;
-  resolve?.(answer);
+  suspendSurface(false);
+  if (hadInput) resolve?.(answer === true ? typed : null);
+  else resolve?.(answer === true);
 }
 
 // ── routing ────────────────────────────────────────────────────────────────
-const VIEWS = ["overview", "downloads", "apps", "vpn", "log", "settings"];
+const VIEWS = ["overview", "browser", "downloads", "apps", "vpn", "log", "settings"];
 
 function setView(view) {
   if (!VIEWS.includes(view)) view = "overview";
@@ -119,6 +148,10 @@ function setView(view) {
   if (view === "apps") refreshApps();
   if (view === "vpn") maybeScanVpn();
   if (view === "log") renderLogs();
+  // Leaving the browser tab keeps its session running; it just stops being on
+  // screen, so the view under the chrome is hidden rather than killed.
+  if (view === "browser") refreshBrowserUse();
+  else queueBounds();
 }
 
 // ── overview ───────────────────────────────────────────────────────────────
@@ -290,7 +323,7 @@ function downloadRow(entry) {
       <div class="dlName">
         <span class="dlGlyph">${escapeHtml(initials(entry.name || "file"))}</span>
         <div class="dlText">
-          <div class="dlTitle" title="${escapeHtml(entry.name || "")}">${escapeHtml(entry.name || "file")}</div>
+          <div class="dlTitle" title="${escapeHtml(entry.name || "")}">${escapeHtml(entry.name || "file")}${entry.sessionName ? `<span class="dlSess" title="Saved inside this session's folder">${escapeHtml(entry.sessionName)}</span>` : ""}</div>
           <div class="dlSub">${escapeHtml(sub)}</div>
         </div>
       </div>
@@ -446,6 +479,357 @@ async function disconnectVpn() {
   await hydrate();
 }
 
+// ── the built-in browser ───────────────────────────────────────────────────
+// The window's job here is to be honest about two things: how much browser this
+// computer can carry, and which folder the page belongs to. Everything else —
+// the page itself — is drawn by Chromium on the other side of a hole cut in the
+// window, so the space below the address bar is kept empty on purpose.
+const TIER_WORDS = { superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", blocked: "Don't load" };
+
+let browserUse = { plan: null, sessions: [], live: [], activeId: "" };
+let activeSession = "";
+let surfaceSuspended = false;
+let boundsQueued = false;
+let boundsWatch = 0;
+let liveEntry = null;
+
+function sessionInitials(name) {
+  const words = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "?";
+  if (words.length === 1) return words[0].slice(0, 2);
+  return `${words[0][0]}${words[1][0]}`;
+}
+
+function shortPath(full) {
+  const text = String(full || "");
+  const parts = text.split(/[\\/]/).filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : text;
+}
+
+function prettyHost(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname.replace(/^www\./, "");
+  } catch { return ""; }
+}
+
+function renderCapacity(plan) {
+  const card = $("#capCard");
+  const tier = plan?.tier || "checking";
+  card.dataset.tier = tier;
+  $("#capTierLabel").textContent = plan ? TIER_WORDS[tier] || "Checking…" : "Checking…";
+  $("#capBlurb").textContent = plan?.blurb
+    || "Cores, memory, disk and graphics are measured before the browser is allowed to open.";
+
+  const machine = plan?.machine || {};
+  const freeShare = machine.memoryTotal ? Math.round((machine.memoryFree / machine.memoryTotal) * 100) : 0;
+  const diskShare = machine.diskTotal ? Math.round((machine.diskFree / machine.diskTotal) * 100) : 0;
+
+  $("#capLed").textContent = plan
+    ? `${machine.cores} cores · ${bytes(machine.memoryFree)} free · checked ${ago(plan.checkedAt) || "now"}`
+    : "reading this computer";
+  $("#capCores").textContent = plan ? `${machine.cores} ${machine.cores === 1 ? "core" : "cores"}` : "—";
+  $("#capRam").textContent = plan ? `${bytes(machine.memoryFree)} free` : "—";
+  $("#capDisk").textContent = plan ? (machine.diskFree ? `${bytes(machine.diskFree)} free` : "unknown") : "—";
+  $("#capGpu").textContent = plan ? (machine.gpu && machine.gpu !== "unknown" ? machine.gpu : "not reported") : "—";
+
+  $("#capCoresBar").style.setProperty("--fill", `${Math.min(100, (machine.cores || 0) * 7)}%`);
+  $("#capRamBar").style.setProperty("--fill", `${Math.min(100, freeShare)}%`);
+  $("#capDiskBar").style.setProperty("--fill", `${Math.min(100, Math.max(0, diskShare))}%`);
+  $("#capGpuBar").style.setProperty("--fill", machine.gpu && machine.gpu !== "unknown" ? "100%" : "8%");
+
+  const why = [];
+  if (plan) {
+    (plan.reasons || []).slice(0, 3).forEach(line => why.push(`<li>${escapeHtml(line)}</li>`));
+    (plan.warnings || []).slice(0, 2).forEach(line => why.push(`<li class="warn">${escapeHtml(line)}</li>`));
+  }
+  $("#capWhy").innerHTML = why.join("");
+
+  if (!plan) {
+    $("#capLimits").textContent = "Measuring this computer…";
+    $("#capVerdict").textContent = "";
+    return;
+  }
+  $("#capLimits").textContent = plan.maxSessions
+    ? `Up to ${plan.maxSessions} session${plan.maxSessions === 1 ? "" : "s"} at once · about ${plan.memoryPerSessionMB} MB each · ${plan.cacheMB} MB cache`
+    : "No browser sessions on this computer";
+  $("#capVerdict").textContent = `score ${plan.score}/100`;
+  $("#brTierChip").textContent = TIER_WORDS[plan.tier] || "Fast";
+}
+
+function renderSessions() {
+  const sessions = browserUse.sessions || [];
+  const live = new Map((browserUse.live || []).map(entry => [entry.id, entry]));
+  $("#sessionEmpty").hidden = sessions.length > 0;
+  const plan = browserUse.plan || null;
+  const slots = plan ? (plan.maxSessions || 0) : 1;
+  const blocked = Boolean(plan) && slots < 1;
+  const full = !blocked && live.size >= slots;
+  const closed = blocked
+    ? "This computer is not rated for Chromium"
+    : full ? "Every browser slot is in use — close one first" : "";
+  $("#sessionTally").textContent = sessions.length
+    ? `${live.size} open · ${sessions.length} folder${sessions.length === 1 ? "" : "s"}`
+    : "";
+
+  $("#sessionGrid").innerHTML = sessions.map(session => {
+    const open = live.get(session.id);
+    return `
+      <article class="sessionCard ${open ? "isOpen" : ""}" data-id="${escapeHtml(session.id)}">
+        <div class="sessTop">
+          <span class="sessAvatar">${escapeHtml(sessionInitials(session.name))}</span>
+          <div class="sessName">
+            <strong>${escapeHtml(session.name)}</strong>
+            <span title="${escapeHtml(session.folder)}">${escapeHtml(shortPath(session.folder))}</span>
+          </div>
+          ${open ? '<span class="sessLive"><i></i>open</span>' : ""}
+        </div>
+        <div class="sessStats">
+          <span><b>${session.downloads || 0}</b> download${session.downloads === 1 ? "" : "s"}</span>
+          <span class="sessDot"></span>
+          <span>${bytes(session.bytes || 0)}</span>
+          <span class="sessDot"></span>
+          <span>${session.lastUsedAt ? ago(session.lastUsedAt) : "new"}</span>
+        </div>
+        <div class="sessActions">
+          <button class="btn tiny ${open ? "ghost" : "primary"} grow" data-sess="${open ? "focus" : "open"}"
+            ${open || !closed ? "" : "disabled"} title="${escapeHtml(open ? "Bring this session forward" : closed || "Open this session")}">
+            ${open ? "Show" : "Open"}
+          </button>
+          <button class="iconBtn" data-sess="folder" title="Open this session's folder"><svg><use href="#i-folder"/></svg></button>
+          <button class="iconBtn" data-sess="rename" title="Rename"><svg><use href="#i-sliders"/></svg></button>
+          <button class="iconBtn bad" data-sess="remove" title="Remove the folder"><svg><use href="#i-trash"/></svg></button>
+        </div>
+      </article>`;
+  }).join("");
+}
+
+function renderStage() {
+  const entry = (browserUse.live || []).find(item => item.id === activeSession);
+  liveEntry = entry || null;
+  if (!entry) return;
+  const url = entry.url && entry.url !== "about:blank" ? entry.url : "";
+  const field = $("#brUrl");
+  if (document.activeElement !== field) field.value = url;
+  $("#brWhoName").textContent = entry.name || "Session";
+  $("#brBack").disabled = !entry.canGoBack;
+  $("#brForward").disabled = !entry.canGoForward;
+  $("#brReload").innerHTML = entry.loading ? '<svg><use href="#i-x"/></svg>' : '<svg><use href="#i-refresh"/></svg>';
+  $("#brReload").title = entry.loading ? "Stop loading" : "Reload";
+  $("#brScheme").classList.toggle("isPlain", Boolean(url) && !url.startsWith("https:"));
+  $("#brUrl").placeholder = entry.loading ? "Loading…" : "Type an address, or a search";
+
+  const host = prettyHost(url);
+  $("#brStatus").textContent = entry.crashed
+    ? "This session stopped — reload to start it again"
+    : entry.loading ? `Loading${host ? ` ${host}` : "…"}` : entry.title || host || "Ready";
+  $("#brLoader").hidden = Boolean(url);
+  if (entry.loading) {
+    $("#brProgress").style.opacity = "1";
+    $("#brProgress i").style.width = "64%";
+  } else {
+    $("#brProgress i").style.width = "100%";
+    $("#brProgress").style.opacity = "0";
+  }
+}
+
+function applyStageVisibility() {
+  const onBrowser = $('.view[data-view="browser"]').classList.contains("isOn");
+  const entry = (browserUse.live || []).find(item => item.id === activeSession);
+  const show = Boolean(onBrowser && entry);
+  $("#stage").hidden = !show;
+  $('.view[data-view="browser"]').classList.toggle("isBrowsing", show);
+  if (show) renderStage();
+  lastBoundsKey = "";
+  queueBounds();
+  clearInterval(boundsWatch);
+  boundsWatch = 0;
+  if (show) boundsWatch = setInterval(queueBounds, 700);
+}
+
+// The window's own animation moves the stage for a fifth of a second after it
+// appears, and a transform does not disturb a ResizeObserver. So the rect is
+// compared against the last one sent, on a slow tick as well as on resize, and
+// only a real change is passed on — the browser is never left sitting a few
+// pixels off because it was told where to draw mid-animation.
+let lastBoundsKey = "";
+
+function syncStageBounds() {
+  boundsQueued = false;
+  const entry = (browserUse.live || []).find(item => item.id === activeSession);
+  const stage = $("#stage");
+  const onBrowser = $('.view[data-view="browser"]').classList.contains("isOn");
+  const visible = Boolean(entry) && Boolean(stage) && !stage.hidden && onBrowser && !surfaceSuspended;
+  if (!visible) {
+    if (lastBoundsKey !== "hidden") {
+      lastBoundsKey = "hidden";
+      window.veyra.browserBounds({ id: activeSession, visible: false });
+    }
+    return;
+  }
+  const rect = $("#brViewport").getBoundingClientRect();
+  const box = {
+    x: Math.round(rect.left),
+    y: Math.round(rect.top),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height)
+  };
+  const key = `${activeSession}:${box.x}:${box.y}:${box.width}:${box.height}`;
+  if (key === lastBoundsKey) return;
+  lastBoundsKey = key;
+  window.veyra.browserBounds({ id: activeSession, ...box, visible: true });
+}
+
+function queueBounds() {
+  if (boundsQueued) return;
+  boundsQueued = true;
+  requestAnimationFrame(syncStageBounds);
+}
+
+function suspendSurface(suspend) {
+  surfaceSuspended = suspend;
+  queueBounds();
+}
+
+function renderBrowserUse(payload) {
+  if (!payload) return;
+  browserUse = { ...browserUse, ...payload };
+  if (browserUse.activeId && browserUse.activeId !== activeSession) activeSession = browserUse.activeId;
+  if (!activeSession && (browserUse.live || []).length) activeSession = browserUse.live[0].id;
+  if (activeSession && !(browserUse.live || []).some(item => item.id === activeSession)) activeSession = "";
+  renderCapacity(browserUse.plan);
+  renderSessions();
+  applyStageVisibility();
+}
+
+async function refreshBrowserUse() {
+  const payload = await window.veyra.browserUse();
+  if (payload) renderBrowserUse(payload);
+}
+
+async function openSession(id) {
+  if (!id) return;
+  const result = await window.veyra.openBrowser(id);
+  if (!result || !result.ok) {
+    toast("The browser stayed shut", result?.error || "This computer cannot carry another session.", "bad");
+    return;
+  }
+  activeSession = id;
+  await window.veyra.browserActive(id);
+  setView("browser");
+  await refreshBrowserUse();
+  $("#brUrl").focus();
+}
+
+async function closeActiveSession() {
+  if (!activeSession) return;
+  const id = activeSession;
+  const entry = (browserUse.live || []).find(item => item.id === id);
+  await window.veyra.closeBrowser(id);
+  activeSession = "";
+  if (entry) toast("Session closed", `${entry.name} kept its folder and its history.`);
+  await refreshBrowserUse();
+}
+
+function bindBrowser() {
+  $("#capRescan").addEventListener("click", async () => {
+    toast("Measuring", "Reading this computer again…");
+    const result = await window.veyra.capacity(true);
+    if (result?.plan) {
+      browserUse.plan = result.plan;
+      renderCapacity(result.plan);
+      toast("Checked", `${TIER_WORDS[result.plan.tier] || result.plan.tier} — ${result.plan.maxSessions} session${result.plan.maxSessions === 1 ? "" : "s"} at once.`, "good");
+    }
+    await refreshBrowserUse();
+  });
+
+  $("#sessionNew").addEventListener("click", async () => {
+    const name = await askText({
+      title: "New session folder",
+      body: "One folder per person. Their cookies, their history and their downloads stay inside it, separate from everyone else's.",
+      placeholder: "Jamie",
+      yes: "Create"
+    });
+    if (!name) return;
+    const result = await window.veyra.createSession(name);
+    if (!result?.ok) { toast("Could not make the folder", result?.error || "", "bad"); return; }
+    toast("Session made", `${result.session.name} — opening it now.`, "good");
+    await refreshBrowserUse();
+    await openSession(result.session.id);
+  });
+
+  $("#sessionGrid").addEventListener("click", async event => {
+    const button = event.target.closest("[data-sess]");
+    if (!button) return;
+    const card = button.closest("[data-id]");
+    const id = card?.dataset.id;
+    const session = (browserUse.sessions || []).find(item => item.id === id);
+    const action = button.dataset.sess;
+
+    if (action === "open" || action === "focus") { openSession(id); return; }
+    if (action === "folder") { window.veyra.openSessionFolder(id); return; }
+    if (action === "rename") {
+      const name = await askText({
+        title: "Rename this session",
+        body: "Only the label changes. The folder, the profile and the downloads stay where they are.",
+        value: session?.name || "",
+        yes: "Save"
+      });
+      if (!name) return;
+      const result = await window.veyra.renameSession(id, name);
+      if (!result?.ok) { toast("Could not rename", result?.error || "", "bad"); return; }
+      await refreshBrowserUse();
+      return;
+    }
+    if (action === "remove") {
+      const yes = await ask({
+        title: "Remove this session folder?",
+        body: `“${session?.name || "This session"}” and everything in it — downloads, cookies, history — would be deleted. This cannot be undone.`,
+        yes: "Remove",
+        tone: "danger",
+        icon: "trash"
+      });
+      if (!yes) return;
+      const result = await window.veyra.removeSession(id);
+      if (!result?.ok) { toast("Could not remove it", result?.error || "", "bad"); return; }
+      toast("Folder removed", "That session is gone from this computer.");
+      await refreshBrowserUse();
+    }
+  });
+
+  $("#brBack").addEventListener("click", () => activeSession && window.veyra.browserBack(activeSession));
+  $("#brForward").addEventListener("click", () => activeSession && window.veyra.browserForward(activeSession));
+  $("#brReload").addEventListener("click", () => {
+    if (!activeSession) return;
+    if (liveEntry?.loading) window.veyra.browserStop(activeSession);
+    else window.veyra.browserReload(activeSession);
+  });
+  $("#brFolder").addEventListener("click", () => activeSession && window.veyra.openSessionFolder(activeSession));
+  $("#brClose").addEventListener("click", closeActiveSession);
+
+  const go = () => {
+    if (!activeSession) return;
+    const value = $("#brUrl").value.trim();
+    if (!value) return;
+    window.veyra.browserNavigate(activeSession, value);
+  };
+  $("#brGo").addEventListener("click", go);
+  $("#brUrl").addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); go(); event.target.blur(); }
+    if (event.key === "Escape") { event.preventDefault(); event.target.blur(); }
+  });
+  $("#brUrl").addEventListener("focus", event => event.target.select());
+
+  $("#main").addEventListener("scroll", queueBounds, { passive: true });
+  window.addEventListener("resize", queueBounds);
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => queueBounds());
+    observer.observe($("#brViewport"));
+    observer.observe($("#stage"));
+  }
+}
+
+
 // ── log ────────────────────────────────────────────────────────────────────
 function renderLogs() {
   const box = $("#logBox");
@@ -477,6 +861,8 @@ const COMMANDS = [
   { id: "restart", label: "Restart the relay", icon: "refresh", run: () => window.veyra.restart().then(hydrate) },
   { id: "hide", label: "Hide in the background", hint: "Ctrl H", icon: "eye-off", run: () => window.veyra.windowHide() },
   { id: "stealth", label: "Turn background mode on or off", icon: "lock", run: () => toggleStealth() },
+  { id: "browser", label: "Go to the Browser", hint: "Ctrl 2", icon: "globe", run: () => setView("browser") },
+  { id: "session", label: "New browser session", icon: "plus", run: () => { setView("browser"); $("#sessionNew").click(); } },
   { id: "downloads", label: "Go to Downloads", icon: "download", run: () => setView("downloads") },
   { id: "apps", label: "Go to Apps", icon: "grid", run: () => setView("apps") },
   { id: "vpn", label: "Go to VPN exits", icon: "globe", run: () => { setView("vpn"); maybeScanVpn(); } },
@@ -493,6 +879,7 @@ let paletteRows = COMMANDS;
 
 function openPalette() {
   $("#paletteWrap").hidden = false;
+  suspendSurface(true);
   $("#paletteInput").value = "";
   paletteIndex = 0;
   renderPalette("");
@@ -501,6 +888,7 @@ function openPalette() {
 
 function closePalette() {
   $("#paletteWrap").hidden = true;
+  suspendSurface(false);
 }
 
 function renderPalette(query) {
@@ -791,9 +1179,14 @@ function bind() {
   $$("[data-close-palette]").forEach(node => node.addEventListener("click", closePalette));
 
   // modal
-  $("#modalYes").addEventListener("click", () => { $("#modalWrap").hidden = true; const resolve = modalResolve; modalResolve = null; resolve?.(true); });
+  $("#modalYes").addEventListener("click", () => settleModal(true));
+  $("#modalInput").addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); settleModal(true); }
+  });
   $("#modalNo").addEventListener("click", () => settleModal(false));
   $$("[data-close-modal]").forEach(node => node.addEventListener("click", () => settleModal(false)));
+
+  bindBrowser();
 
   // keyboard
   document.addEventListener("keydown", event => {
@@ -806,7 +1199,7 @@ function bind() {
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openPalette(); return; }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "h") { event.preventDefault(); window.veyra.windowHide(); return; }
-    if ((event.ctrlKey || event.metaKey) && /^[1-6]$/.test(event.key)) { event.preventDefault(); setView(VIEWS[Number(event.key) - 1]); return; }
+    if ((event.ctrlKey || event.metaKey) && /^[1-7]$/.test(event.key)) { event.preventDefault(); setView(VIEWS[Number(event.key) - 1]); return; }
     if (typing) return;
   });
 
@@ -830,6 +1223,8 @@ async function hydrate() {
   renderUpdate(next.update || {});
   await renderBrowser();
   if (next.vpn) renderVpn(next.vpn);
+  if (next.browserUse) renderBrowserUse(next.browserUse);
+  else await refreshBrowserUse();
   if (!snapshot?.machines?.length) refreshMachines();
 }
 
@@ -840,7 +1235,10 @@ window.veyra.onState(payload => {
   snapshot = { ...(snapshot || {}), ...clean };
   renderStatus(clean);
   if (payload.vpn) renderVpn(payload.vpn);
+  if (payload.browserUse) renderBrowserUse(payload.browserUse);
 });
+
+window.veyra.onBrowser(payload => renderBrowserUse(payload));
 
 window.veyra.onLog(entry => {
   if (!snapshot) snapshot = { logs: [] };

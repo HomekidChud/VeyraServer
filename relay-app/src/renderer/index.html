@@ -31,6 +31,9 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.4"/><path d="m16 16 3.6 3.6"/></symbol>
     <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13.5 3 6 13.2h4.6L10.4 21 18 10.8h-4.6L13.5 3Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2.6"/><path d="M9 20h6"/><path d="M12 16.5V20"/></symbol>
     <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9L12 3.5Z"/></symbol>
     <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 6.5A2.5 2.5 0 1 0 6.5 9H9V6.5Zm0 0H15m0 0A2.5 2.5 0 1 1 17.5 9H15V6.5Zm0 0V15m0 0h2.5A2.5 2.5 0 1 1 15 17.5V15Zm-6 2.5A2.5 2.5 0 1 0 6.5 15H9v2.5Zm0 0V9"/></symbol>
   </svg>
@@ -72,20 +75,23 @@
           <button class="navItem isOn" data-view="overview">
             <svg><use href="#i-pulse"/></svg><span>Overview</span><em>1</em>
           </button>
+          <button class="navItem" data-view="browser">
+            <svg><use href="#i-globe"/></svg><span>Browser</span><em>2</em>
+          </button>
           <button class="navItem" data-view="downloads">
-            <svg><use href="#i-download"/></svg><span>Downloads</span><em>2</em><b class="navCount" id="navDlCount" hidden>0</b>
+            <svg><use href="#i-download"/></svg><span>Downloads</span><em>3</em><b class="navCount" id="navDlCount" hidden>0</b>
           </button>
           <button class="navItem" data-view="apps">
-            <svg><use href="#i-grid"/></svg><span>Apps</span><em>3</em>
+            <svg><use href="#i-grid"/></svg><span>Apps</span><em>4</em>
           </button>
           <button class="navItem" data-view="vpn">
-            <svg><use href="#i-globe"/></svg><span>VPN exits</span><em>4</em><b class="navCount" id="navVpnCount" hidden>0</b>
+            <svg><use href="#i-globe"/></svg><span>VPN exits</span><em>5</em><b class="navCount" id="navVpnCount" hidden>0</b>
           </button>
           <button class="navItem" data-view="log">
-            <svg><use href="#i-terminal"/></svg><span>Log</span><em>5</em>
+            <svg><use href="#i-terminal"/></svg><span>Log</span><em>6</em>
           </button>
           <button class="navItem" data-view="settings">
-            <svg><use href="#i-sliders"/></svg><span>Settings</span><em>6</em>
+            <svg><use href="#i-sliders"/></svg><span>Settings</span><em>7</em>
           </button>
         </nav>
 
@@ -215,6 +221,89 @@
                 <button class="btn ghost" id="openWeb"><svg><use href="#i-arrow-up-right"/></svg>Open Veyra</button>
                 <button class="btn ghost" id="openDl"><svg><use href="#i-folder"/></svg>Folder</button>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ══ BROWSER ═══════════════════════════════════════════════════ -->
+        <section class="view browserView" data-view="browser">
+          <header class="head">
+            <div>
+              <p class="eyebrow">Runs on this computer</p>
+              <h1>Browser</h1>
+              <p class="sub">A real Chromium inside the relay. Pages load on this PC — its connection, its CPU, its memory — instead of being drawn on a server somewhere.</p>
+            </div>
+            <div class="headActions">
+              <button class="btn ghost" id="capRescan"><svg><use href="#i-refresh"/></svg>Recheck PC</button>
+              <button class="btn primary" id="sessionNew"><svg><use href="#i-plus"/></svg>New session</button>
+            </div>
+          </header>
+
+          <div class="capCard" id="capCard" data-tier="checking">
+            <div class="capTop">
+              <span class="capTier" id="capTier"><i class="capTierDot"></i><b id="capTierLabel">Checking…</b></span>
+              <span class="capLed" id="capLed">reading this computer</span>
+            </div>
+            <p class="capBlurb" id="capBlurb">Cores, memory, disk and graphics are measured before the browser is allowed to open.</p>
+            <div class="capStats">
+              <div class="capStat"><span>CPU</span><b id="capCores">—</b><i id="capCoresBar"></i></div>
+              <div class="capStat"><span>Memory</span><b id="capRam">—</b><i id="capRamBar"></i></div>
+              <div class="capStat"><span>Disk</span><b id="capDisk">—</b><i id="capDiskBar"></i></div>
+              <div class="capStat"><span>Graphics</span><b id="capGpu">—</b><i id="capGpuBar"></i></div>
+            </div>
+            <ul class="capWhy" id="capWhy"></ul>
+            <div class="capFoot">
+              <span class="capLimits" id="capLimits"></span>
+              <span class="capVerdict" id="capVerdict"></span>
+            </div>
+          </div>
+
+          <div class="sessionBar">
+            <div>
+              <h2 class="sectionTitle">Sessions</h2>
+              <p class="muted">One folder per person: own profile, own cookies, own downloads.</p>
+            </div>
+            <span class="sessionTally" id="sessionTally"></span>
+          </div>
+
+          <div class="sessionGrid" id="sessionGrid"></div>
+          <div class="empty" id="sessionEmpty" hidden>
+            <span class="emptyIcon"><svg><use href="#i-grid"/></svg></span>
+            <strong>No session folders yet</strong>
+            <span>Make one for each person who uses this relay. Nothing is shared between them.</span>
+          </div>
+
+          <div class="stage" id="stage" hidden>
+            <div class="stageChrome">
+              <div class="stageNav">
+                <button class="stageBtn" id="brBack" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+                <button class="stageBtn" id="brForward" aria-label="Forward"><svg><use href="#i-chevron"/></svg></button>
+                <button class="stageBtn" id="brReload" aria-label="Reload"><svg><use href="#i-refresh"/></svg></button>
+              </div>
+              <label class="stageUrl">
+                <span class="stageLock" id="brScheme"><svg><use href="#i-lock"/></svg></span>
+                <input id="brUrl" spellcheck="false" placeholder="Type an address, or a search" />
+                <button class="stageGo" id="brGo" aria-label="Open address"><svg><use href="#i-chevron"/></svg></button>
+              </label>
+              <div class="stageRight">
+                <span class="stageWho" id="brWho"><svg><use href="#i-globe"/></svg><b id="brWhoName">Session</b></span>
+                <button class="stageBtn" id="brFolder" aria-label="Open this session's folder"><svg><use href="#i-folder"/></svg></button>
+                <button class="stageBtn" id="brClose" aria-label="Close this session"><svg><use href="#i-x"/></svg></button>
+              </div>
+            </div>
+            <div class="stageBar" id="brProgress"><i></i></div>
+            <div class="stageViewport" id="brViewport">
+              <div class="stageLoader" id="brLoader">
+                <span class="stageOrb"></span>
+                <strong id="brLoaderTitle">Starting Chromium on this PC</strong>
+                <span class="muted" id="brLoaderNote">The first page takes a moment while the profile opens.</span>
+              </div>
+            </div>
+            <div class="stageFoot">
+              <span id="brStatus">Ready</span>
+              <span class="stageFootSpacer"></span>
+              <span class="stageChip"><svg><use href="#i-monitor"/></svg><b id="brTierChip">Fast</b> on this machine</span>
+              <span class="stageChip"><svg><use href="#i-lock"/></svg>own profile</span>
             </div>
           </div>
         </section>
@@ -467,6 +556,7 @@
       <div class="modalGlyph" id="modalGlyph"><svg><use href="#i-shield"/></svg></div>
       <h2 id="modalTitle">Are you sure?</h2>
       <p id="modalBody" class="muted"></p>
+      <input id="modalInput" class="input modalInput" hidden spellcheck="false" />
       <div class="modalActions">
         <button class="btn ghost" id="modalNo">No</button>
         <button class="btn primary" id="modalYes">Yes</button>
