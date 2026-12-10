@@ -1,0 +1,147 @@
+:root {
+  --bg: #0b1020;
+  --panel: #121a30;
+  --panel-2: #172039;
+  --line: #223052;
+  --text: #e8ecf8;
+  --muted: #93a0bd;
+  --accent: #5b8cff;
+  --good: #35d39a;
+  --warn: #ffb020;
+  --danger: #ff6b6b;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.shell { display: grid; grid-template-columns: 212px 1fr; height: 100%; }
+
+.rail {
+  background: linear-gradient(180deg, #0d1428, #0a0f1e);
+  border-right: 1px solid var(--line);
+  padding: 18px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .2px; }
+.brandName { font-size: 16px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 4px rgba(255,255,255,.04); }
+.dot.on { background: var(--good); }
+.dot.warn { background: var(--warn); }
+
+nav { display: flex; flex-direction: column; gap: 4px; }
+
+.navItem {
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.navItem:hover { background: rgba(255,255,255,.04); color: var(--text); }
+.navItem.isOn { background: var(--panel-2); color: var(--text); }
+
+.railFoot { margin-top: auto; color: var(--muted); font-size: 12px; }
+
+.main { padding: 26px 30px 40px; overflow: auto; }
+
+.view { display: none; }
+.view.isOn { display: block; }
+
+.head h1 { margin: 0 0 4px; font-size: 22px; font-weight: 650; }
+.sub { margin: 0 0 20px; color: var(--muted); }
+.muted { color: var(--muted); margin: 6px 0; }
+.hint { color: var(--muted); font-size: 12.5px; }
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+
+.card h2 { margin: 0 0 8px; font-size: 14.5px; font-weight: 600; }
+
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+
+.stat {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.statLabel { color: var(--muted); font-size: 12px; }
+.stat strong { font-size: 17px; font-weight: 620; }
+
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.spread { justify-content: space-between; }
+
+.btn {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 8px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.btn:hover { border-color: #2f4372; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn.ghost { background: transparent; }
+.btn.danger { background: transparent; border-color: #4a2330; color: var(--danger); }
+
+textarea, .input {
+  width: 100%;
+  background: #0e1526;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  padding: 10px 12px;
+  font: 12.5px/1.5 ui-monospace, "Cascadia Code", Consolas, monospace;
+  resize: vertical;
+  margin: 8px 0 10px;
+}
+
+.check { display: flex; align-items: center; gap: 10px; padding: 7px 0; color: var(--text); }
+
+.table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.table th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.table td { padding: 9px 8px; border-bottom: 1px solid rgba(34,48,82,.5); }
+.table tr:last-child td { border-bottom: 0; }
+.table .name { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; word-break: break-all; }
+
+.logCard { padding: 0; background: #0a0f1d; }
+#logBox {
+  margin: 0;
+  padding: 14px 16px;
+  max-height: calc(100vh - 210px);
+  overflow: auto;
+  font: 12px/1.6 ui-monospace, "Cascadia Code", Consolas, monospace;
+  color: #c6d0e6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+#logBox .warn { color: var(--warn); }
+#logBox .good { color: var(--good); }
+
+button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.warnText { color: var(--warn); }
+.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; word-break: break-all; }

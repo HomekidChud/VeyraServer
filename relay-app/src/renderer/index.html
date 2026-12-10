@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'" />
+  <title>Veyra</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <span class="dot" id="brandDot"></span>
+        <span class="brandName">Veyra</span>
+      </div>
+      <nav>
+        <button class="navItem isOn" data-view="status">Status</button>
+        <button class="navItem" data-view="downloads">Downloads</button>
+        <button class="navItem" data-view="logs">Log</button>
+        <button class="navItem" data-view="settings">Settings</button>
+      </nav>
+      <div class="railFoot" id="railFoot">Not paired</div>
+    </aside>
+
+    <main class="main">
+      <!-- STATUS -->
+      <section class="view isOn" data-view="status">
+        <header class="head">
+          <h1>Relay</h1>
+          <p class="sub" id="headline">Stopped.</p>
+        </header>
+
+        <div class="card pairCard" id="pairCard">
+          <h2>Pair this computer</h2>
+          <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it here — one line is all it takes.</p>
+          <textarea id="pasteBox" rows="3" spellcheck="false" placeholder="node veyra-relay.js --code … --secret … --server https://…"></textarea>
+          <div class="row">
+            <button class="btn primary" id="pasteBtn">Pair</button>
+            <span class="hint" id="pasteHint"></span>
+          </div>
+        </div>
+
+        <div class="grid" id="statGrid">
+          <div class="stat"><span class="statLabel">Connection</span><strong id="sTunnel">—</strong></div>
+          <div class="stat"><span class="statLabel">Jobs carried</span><strong id="sJobs">0</strong></div>
+          <div class="stat"><span class="statLabel">Pages rendered</span><strong id="sRenders">0</strong></div>
+          <div class="stat"><span class="statLabel">Data</span><strong id="sBytes">0 B</strong></div>
+          <div class="stat"><span class="statLabel">Reconnects</span><strong id="sDrops">0</strong></div>
+          <div class="stat"><span class="statLabel">Checks passed</span><strong id="sRecoveries">0</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="row spread">
+            <h2>This computer</h2>
+            <div class="row">
+              <button class="btn" id="restartBtn">Restart relay</button>
+              <button class="btn primary" id="toggleBtn">Start</button>
+            </div>
+          </div>
+          <p class="muted" id="lastJob">No job yet.</p>
+          <p class="muted warnText" id="noBrowser" hidden>A browser could not be found on this computer. Pages behind a security check need Chrome, Edge or Chromium — pick one in Settings.</p>
+          <p class="muted" id="waiting" hidden>No session is using this relay yet — it stays paired and picks the next one up on its own.</p>
+          <div class="row">
+            <button class="btn ghost" id="copyLink">Copy pairing link</button>
+            <button class="btn ghost" id="openWeb">Open Veyra</button>
+            <button class="btn ghost" id="openDl">Open downloads folder</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- DOWNLOADS -->
+      <section class="view" data-view="downloads">
+        <header class="head">
+          <h1>Downloads</h1>
+          <p class="sub">Files this computer saved while browsing through Veyra, and files in the Veyra folder.</p>
+        </header>
+        <div class="card">
+          <h2>Fetch a file through this computer</h2>
+          <p class="muted">A file Veyra cannot reach from the server is one this computer can. Paste the link and it is saved in the Veyra folder, ready to open.</p>
+          <div class="row">
+            <input class="input" id="fetchUrl" spellcheck="false" placeholder="https://example.com/installer.exe" />
+            <button class="btn primary" id="fetchBtn">Fetch</button>
+          </div>
+          <p class="hint" id="fetchHint"></p>
+        </div>
+        <div class="card">
+          <table class="table">
+            <thead><tr><th>Name</th><th>Size</th><th>State</th><th></th></tr></thead>
+            <tbody id="dlBody"></tbody>
+          </table>
+          <p class="muted" id="dlEmpty">Nothing here yet. Save a file from a page opened in Veyra and it lands here.</p>
+        </div>
+      </section>
+
+      <!-- LOGS -->
+      <section class="view" data-view="logs">
+        <header class="head">
+          <h1>Log</h1>
+          <p class="sub">Everything the relay says, as it says it.</p>
+        </header>
+        <div class="card logCard"><pre id="logBox"></pre></div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="view" data-view="settings">
+        <header class="head">
+          <h1>Settings</h1>
+          <p class="sub">The relay is meant to be started once.</p>
+        </header>
+        <div class="card">
+          <label class="check"><input type="checkbox" id="setStart" /> Start Veyra with Windows, in the tray</label>
+          <label class="check"><input type="checkbox" id="setHidden" /> Start the relay as soon as Veyra starts</label>
+          <label class="check"><input type="checkbox" id="setBrowser" /> Show the relay's browser window while it works</label>
+          <label class="check"><input type="checkbox" id="setDownloads" /> Save downloads into the Veyra folder</label>
+        </div>
+        <div class="card">
+          <h2>Browser for challenged pages</h2>
+          <p class="muted">A site that runs a security check is solved in a real browser on this computer. Chrome and Edge are found automatically.</p>
+          <p class="muted mono" id="browserPath">Looking…</p>
+          <div class="row"><button class="btn" id="chooseBrowser">Choose browser…</button><span class="hint" id="browserHint"></span></div>
+        </div>
+        <div class="card">
+          <h2>Server</h2>
+          <input class="input" id="setServer" spellcheck="false" />
+          <div class="row"><button class="btn" id="saveServer">Save</button><span class="hint" id="serverHint"></span></div>
+        </div>
+        <div class="card">
+          <h2>Unpair</h2>
+          <p class="muted">Forget the code this computer uses. The relay stops until a new command is pasted.</p>
+          <button class="btn danger" id="unpair">Forget this computer's code</button>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
