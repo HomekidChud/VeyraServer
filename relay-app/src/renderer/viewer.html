@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: blob:; img-src 'self' file: data: blob:; media-src 'self' file: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' file: data: blob:; object-src 'self' file:; font-src 'self' data:;" />
+<title>Veyra</title>
+<style>
+  :root {
+    --bg: #06080f;
+    --panel: rgba(255, 255, 255, 0.045);
+    --line: rgba(255, 255, 255, 0.09);
+    --ink: #eef1ff;
+    --muted: #97a0bd;
+    --violet: #8b7bfa;
+    --cyan: #37e0d8;
+    --good: #3ddc97;
+    --warn: #ffb454;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    background:
+      radial-gradient(900px 520px at 12% -10%, rgba(139, 123, 250, 0.28), transparent 62%),
+      radial-gradient(760px 460px at 92% 8%, rgba(55, 224, 216, 0.18), transparent 60%),
+      var(--bg);
+    color: var(--ink);
+    font: 13.5px/1.5 "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif;
+    overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    background: rgba(8, 11, 20, 0.72);
+    backdrop-filter: blur(18px);
+    -webkit-app-region: drag;
+    flex: 0 0 auto;
+  }
+  header > * { -webkit-app-region: no-drag; }
+  .mark {
+    width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center;
+    background: linear-gradient(140deg, var(--violet), var(--cyan));
+    box-shadow: 0 8px 22px -10px rgba(139, 123, 250, 0.9);
+    font-weight: 700; font-size: 13px; color: #07080f;
+  }
+  .titles { min-width: 0; flex: 1; }
+  .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { color: var(--muted); font-size: 11.5px; letter-spacing: 0.02em; }
+  .actions { display: flex; gap: 8px; }
+  button {
+    font: inherit; color: var(--ink); cursor: pointer;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 9px; padding: 7px 11px;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2); }
+  button:active { transform: translateY(1px); }
+  button.primary {
+    background: linear-gradient(140deg, rgba(139, 123, 250, 0.95), rgba(55, 224, 216, 0.9));
+    border-color: transparent; color: #080a12; font-weight: 650;
+  }
+  button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  main { flex: 1; min-height: 0; position: relative; display: flex; }
+  iframe { flex: 1; border: 0; background: #0a0d18; width: 100%; height: 100%; }
+  .stage { flex: 1; min-height: 0; display: grid; place-items: center; padding: 18px; overflow: auto; }
+  .stage img, .stage video { max-width: 100%; max-height: 100%; border-radius: 12px; box-shadow: 0 30px 70px -40px rgba(0, 0, 0, 0.9); background: #0a0d18; }
+  .stage audio { width: min(560px, 100%); }
+  .stage object { width: 100%; height: 100%; border: 0; border-radius: 10px; }
+  pre.text {
+    margin: 0; padding: 20px 22px; flex: 1; overflow: auto;
+    font: 12.5px/1.65 "Cascadia Code", "Consolas", ui-monospace, monospace;
+    color: #d7dcf2; white-space: pre-wrap; word-break: break-word;
+    background: rgba(9, 12, 21, 0.6);
+  }
+  .notice {
+    margin: auto; max-width: 460px; text-align: center; padding: 34px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 18px;
+  }
+  .notice h2 { margin: 0 0 8px; font-size: 15px; }
+  .notice p { margin: 0 0 18px; color: var(--muted); font-size: 12.5px; }
+  .notice .glyph {
+    width: 46px; height: 46px; margin: 0 auto 14px; border-radius: 14px;
+    display: grid; place-items: center; font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+    background: rgba(139, 123, 250, 0.16); color: #c3baff; border: 1px solid rgba(139, 123, 250, 0.3);
+  }
+  .foot {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+    padding: 8px 16px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 11.5px;
+    background: rgba(8, 11, 20, 0.6);
+  }
+  .foot .spacer { flex: 1; }
+  ::-webkit-scrollbar { width: 11px; height: 11px; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 8px; border: 3px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); background-clip: content-box; }
+</style>
+</head>
+<body>
+  <header>
+    <span class="mark">V</span>
+    <div class="titles">
+      <div class="name" id="name">Opening…</div>
+      <div class="meta" id="meta"></div>
+    </div>
+    <div class="actions">
+      <button id="send" title="Upload this file to Veyra and copy the link">
+        <svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5L4 12z"/></svg>Send to Veyra
+      </button>
+      <button id="reveal" title="Show in folder">
+        <svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg>Folder
+      </button>
+      <button class="primary" id="external" title="Open with the default app">
+        <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8 8M18 14v6H4V6h6"/></svg>Open
+      </button>
+    </div>
+  </header>
+  <main id="main"></main>
+  <div class="foot">
+    <span id="hint">Carried by Veyra</span>
+    <span class="spacer"></span>
+    <span id="path"></span>
+  </div>
+  <script src="viewer.js"></script>
+</body>
+</html>

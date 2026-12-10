@@ -413,6 +413,129 @@ async function readCapped(response, cap) {
   return { buffer: Buffer.concat(chunks, total) };
 }
 
+// ── files and programs, on this computer ───────────────────────────────────
+// Veyra does not keep a copy of what a person downloads, and it does not open
+// an app in a window of its own. A download the visitor starts in Veyra is
+// fetched by this program and written to this disk; a file they ask to open is
+// opened here, by the program this computer already uses for it. The relay is
+// the only path between the two.
+const DOWNLOAD_ROOT = process.env.VEYRA_DOWNLOAD_DIR || path.join(os.homedir(), "Downloads", "Veyra");
+const MAX_DOWNLOAD_BYTES = Math.max(64, Number(process.env.VEYRA_DOWNLOAD_MAX_MB) || 4096) * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+
+function downloadRoot() {
+  fs.mkdirSync(DOWNLOAD_ROOT, { recursive: true });
+  return DOWNLOAD_ROOT;
+}
+
+function cleanFileName(value, fallback) {
+  const base = String(value || "").split(/[\\/]/).pop() || "";
+  const safe = base.replace(/[^\w.\- ()]/g, "").replace(/^\.+/, "").trim().slice(0, 120);
+  return safe || fallback;
+}
+
+function uniquePath(dir, name) {
+  let target = path.join(dir, name);
+  if (!fs.existsSync(target)) return target;
+  const ext = path.extname(name);
+  const stem = name.slice(0, name.length - ext.length);
+  for (let i = 2; i < 500; i += 1) {
+    target = path.join(dir, `${stem} (${i})${ext}`);
+    if (!fs.existsSync(target)) return target;
+  }
+  return path.join(dir, `${stem}-${Date.now()}${ext}`);
+}
+
+async function saveDownload(job) {
+  let target = allowedTarget(job.url);
+  if (!target) return { id: job.id, error: "That address is not a public web address.", errorCode: "DEVICE_TARGET_REFUSED" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(10000, Math.min(Number(job.deadlineMs) || 600000, 1800000)));
+  try {
+    let response = null;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      response = await fetch(target.href, { redirect: "manual", signal: controller.signal });
+      const location = response.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
+      try { await response.body?.cancel(); } catch {}
+      const next = allowedTarget(new URL(location, target).href);
+      if (!next) return { id: job.id, error: "That download redirects somewhere this relay will not go.", errorCode: "DEVICE_TARGET_REFUSED" };
+      target = next;
+      if (hop === MAX_REDIRECTS) return { id: job.id, error: "That download redirects too many times.", errorCode: "DEVICE_DOWNLOAD_REDIRECTS" };
+    }
+    if (!response || !response.ok) {
+      return { id: job.id, error: `The server answered ${response ? response.status : "nothing"} for that download.`, errorCode: "DEVICE_DOWNLOAD_FAILED" };
+    }
+    const declared = Number(response.headers.get("content-length") || 0);
+    if (declared > MAX_DOWNLOAD_BYTES) {
+      try { await response.body?.cancel(); } catch {}
+      return { id: job.id, error: `That file is ${(declared / 1073741824).toFixed(1)} GB, past the ${Math.round(MAX_DOWNLOAD_BYTES / 1073741824)} GB this relay will hold.`, errorCode: "DEVICE_DOWNLOAD_TOO_LARGE" };
+    }
+    const dir = downloadRoot();
+    const name = cleanFileName(job.name, cleanFileName(decodeURIComponent(target.pathname.split("/").pop() || ""), "download"));
+    const finalPath = uniquePath(dir, name);
+    const partPath = `${finalPath}.part`;
+    let written = 0;
+    const counter = new (require("node:stream").Transform)({
+      transform(chunk, _enc, done) {
+        written += chunk.length;
+        if (written > MAX_DOWNLOAD_BYTES) return done(Object.assign(new Error("That file is larger than this relay will hold."), { code: "DEVICE_DOWNLOAD_TOO_LARGE" }));
+        done(null, chunk);
+      }
+    });
+    try {
+      await require("node:stream/promises").pipeline(require("node:stream").Readable.fromWeb(response.body), counter, fs.createWriteStream(partPath));
+      fs.renameSync(partPath, finalPath);
+    } catch (error) {
+      try { fs.unlinkSync(partPath); } catch {}
+      throw error;
+    }
+    say(`✓   downloaded ${name} (${(written / 1048576).toFixed(1)} MB) to this computer`);
+    return {
+      id: job.id,
+      ok: true,
+      kind: "download",
+      path: finalPath,
+      name: path.basename(finalPath),
+      bytes: written,
+      contentType: response.headers.get("content-type") || ""
+    };
+  } catch (error) {
+    const code = error?.code === "DEVICE_DOWNLOAD_TOO_LARGE" ? "DEVICE_DOWNLOAD_TOO_LARGE" : controller.signal.aborted ? "DEVICE_RELAY_TIMEOUT" : "DEVICE_DOWNLOAD_FAILED";
+    return { id: job.id, error: controller.signal.aborted ? "That download took too long and was stopped." : `That download did not finish: ${error.message}`, errorCode: code };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Opening a file is opening a file on someone's computer, so the path has to be
+// one this relay put there. Anything outside the download folder is refused:
+// a job that could name any path could name an untrusted program.
+function openOnComputer(job) {
+  const raw = String(job.path || "");
+  if (!raw) return { id: job.id, error: "No file was named.", errorCode: "DEVICE_OPEN_PATH_REQUIRED" };
+  let resolved;
+  try { resolved = path.resolve(raw); } catch { return { id: job.id, error: "That path cannot be read.", errorCode: "DEVICE_OPEN_REFUSED" }; }
+  const root = path.resolve(downloadRoot()) + path.sep;
+  if (!(resolved + path.sep).startsWith(root)) {
+    return { id: job.id, error: "That file is outside the folder this relay downloads into.", errorCode: "DEVICE_OPEN_REFUSED" };
+  }
+  if (!fs.existsSync(resolved)) return { id: job.id, error: "That file is no longer on this computer.", errorCode: "DEVICE_OPEN_MISSING" };
+  const [command, args] = process.platform === "win32"
+    ? ["cmd", ["/c", "start", "", resolved]]
+    : process.platform === "darwin"
+      ? ["open", [resolved]]
+      : ["xdg-open", [resolved]];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+    say(`✓   opened ${path.basename(resolved)} on this computer`);
+    return { id: job.id, ok: true, kind: "open", path: resolved, name: path.basename(resolved) };
+  } catch (error) {
+    return { id: job.id, error: `This computer could not open that file: ${error.message}`, errorCode: "DEVICE_OPEN_FAILED" };
+  }
+}
+
 function tooLarge(job, bytes) {
   const size = (Number(bytes || 0) / (1024 * 1024)).toFixed(1);
   const limit = (MAX_BODY_BYTES / (1024 * 1024)).toFixed(0);
@@ -425,6 +548,8 @@ function tooLarge(job, bytes) {
 }
 
 async function runJob(job) {
+  if (job && job.kind === "download") return saveDownload(job);
+  if (job && job.kind === "open") return openOnComputer(job);
   if (job && job.kind === "stream-open") return openEventStream(job);
   if (job && job.kind === "stream-close") return closeEventStream(job);
   if (job && job.kind === "ws-open") return openSiteSocket(job);
@@ -1391,9 +1516,12 @@ function relayCaps() {
   // machine without one must not be handed work it will fail. `act` rides with
   // `render`: the same browser that built the page is the one that can press
   // the button on it, and a relay cannot press what it cannot open.
-  if (!BROWSER_MODE || browserDisabled) return "";
-  if (!browserState && !findBrowser()) return "";
-  return "render,act";
+  // Downloads and opens need no browser: they are the disk and the programs
+  // this computer already has, so a machine without Chrome can still hold a
+  // file Veyra downloaded or start the app it needs.
+  const caps = ["download", "open"];
+  if (BROWSER_MODE && !browserDisabled && (browserState || findBrowser())) caps.push("render", "act");
+  return caps.join(",");
 }
 
 // Render a page in the visitor's own browser. A site that needs a browser — a
@@ -2456,7 +2584,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, wantsDocumentRequest, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
+module.exports = { solveInBrowser, renderPage, actPage, saveDownload, openOnComputer, cleanFileName, uniquePath, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, wantsDocumentRequest, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output

@@ -1066,7 +1066,7 @@ class DeviceEgress {
   }
 
   /** Queue one job and resolve with a plain record other callers can share. */
-  dispatch(state, job, signal) {
+  dispatch(state, job, signal, { raw = false } = {}) {
     job.relayCode = state.code || job.relayCode;
     const answer = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1099,7 +1099,9 @@ class DeviceEgress {
     const waiter = state.waiters.values().next().value;
     if (waiter) waiter.done(job);
     else this.enqueue(state, job);
-    return this.tracked(answer, job);
+    // A task that is not a page has no status line to build a record from, so
+    // its answer is handed back exactly as the relay sent it.
+    return raw ? answer : this.tracked(answer, job);
   }
 
   /**
@@ -1120,6 +1122,36 @@ class DeviceEgress {
       if ((Number(state.queue[i].job?.priority) || 0) < priority) { index = i; break; }
     }
     state.queue.splice(index, 0, { job });
+  }
+
+  /**
+   * Send one job that is not a page fetch.
+   *
+   * A download Veyra asked this computer to hold, an app it asked this computer
+   * to open: these have no status line and no body, so they cannot go through
+   * the record path. They still take the same queue and the same tunnel, which
+   * is the point — the relay stays the only thing that talks to the computer.
+   */
+  act(code, job) {
+    const key = normalizeRelayCode(code);
+    const state = this.agents.get(key);
+    const offline = () => Object.assign(new Error("The relay on this computer is not answering right now."), { code: "DEVICE_RELAY_OFFLINE", status: 503 });
+    if (!state) return Promise.reject(offline());
+    if (!this.connected(key)) return Promise.reject(offline());
+    const full = {
+      ...job,
+      id: job.id || `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`,
+      priority: Number(job.priority) || 2,
+      timeoutMs: Number(job.timeoutMs) || 180000
+    };
+    this.metrics.jobs += 1;
+    return this.dispatch(state, full, null, { raw: true }).then(result => {
+      if (result && result.error) {
+        this.metrics.failed += 1;
+        throw Object.assign(new Error(String(result.error)), { code: String(result.errorCode || "DEVICE_RELAY_ERROR") });
+      }
+      return result || {};
+    });
   }
 
   /**

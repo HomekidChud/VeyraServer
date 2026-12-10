@@ -6,8 +6,9 @@
  * The relay used to be a console program: one window of scrolling text, no way
  * to see whether it was working, no way to keep it running without leaving the
  * terminal open, and nothing to do with the files it fetched. This is the same
- * relay with a home. It starts with Windows, lives in the tray, shows what it is
- * doing, and hands back the things it downloaded so they can be opened.
+ * relay with a home. It starts with Windows, lives in the tray, can disappear
+ * from the desktop entirely, shows what it is doing, and hands back the things
+ * it downloaded.
  *
  * The relay itself is not reimplemented here. The app copies the relay script
  * out of its own resources into the user's data folder and runs it as a child
@@ -15,16 +16,22 @@
  * writing into the installed app.
  */
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, session, Notification, dialog } = require("electron");
+const { app, BrowserWindow, WebContentsView, Tray, Menu, ipcMain, shell, nativeImage, session, Notification, dialog, clipboard, globalShortcut } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
+const http = require("node:http");
+const https = require("node:https");
+const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const { gradeMachine, admitSession, formatBytes } = require("./capability");
+const sessionsStore = require("./sessions");
 
 const APP_NAME = "Veyra";
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
 const WEB_APP = "https://homekidchud.github.io/VeyraBrowser/web/browse";
 const MAX_LOG_LINES = 800;
+const MAX_DOWNLOADS_KEPT = 120;
 // Where a new build of this app comes from. The release keeps one tag and one
 // file name, so "the newest Veyra" is a fixed address instead of a page of
 // versioned downloads.
@@ -52,22 +59,47 @@ const defaultConfig = {
   startHidden: true,
   browserWindow: false,      // show the relay's browser window while it works
   saveDownloads: true,
-  browserPath: ""            // Chrome/Edge/Chromium used for challenged pages
+  browserPath: "",           // Chrome/Edge/Chromium used for challenged pages
+  downloadConcurrency: 2,
+  notifications: true,
+  stealth: {
+    // "Stealth" is the short name for the setting the app shows as
+    // "Background mode": no taskbar button, no Alt-Tab entry, optionally no
+    // tray icon — a relay that is running but is not an application on screen.
+    enabled: false,
+    hideFromTaskbar: true,
+    hideFromAltTab: true,
+    hideTrayIcon: false,
+    hideWhenUnfocused: false,
+    hotkey: "CommandOrControl+Alt+V"
+  }
 };
 
 function configPath() { return path.join(app.getPath("userData"), "config.json"); }
 
+function mergeConfig(base, patch) {
+  const next = { ...base };
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (value && typeof value === "object" && !Array.isArray(value) && typeof next[key] === "object" && next[key] && !Array.isArray(next[key])) {
+      next[key] = { ...next[key], ...value };
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
 function readConfig() {
   try {
     const parsed = JSON.parse(fs.readFileSync(configPath(), "utf8"));
-    return { ...defaultConfig, ...parsed };
+    return mergeConfig(defaultConfig, parsed);
   } catch {
-    return { ...defaultConfig };
+    return JSON.parse(JSON.stringify(defaultConfig));
   }
 }
 
 function writeConfig(next) {
-  const merged = { ...readConfig(), ...next };
+  const merged = mergeConfig(readConfig(), next);
   try {
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
     fs.writeFileSync(configPath(), JSON.stringify(merged, null, 2));
@@ -98,6 +130,14 @@ const state = {
   logs: [],
   downloads: [],
   machines: [],
+  vpn: { loading: false, error: "", profiles: [], connected: false, profile: null, enabled: null, checkedAt: 0 },
+  window: { maximized: false, stealth: false },
+  // The built-in browser: what this computer was judged able to carry, the
+  // session folders on disk, and which of them are open right now.
+  browserUse: { plan: null, sessions: [], live: [], activeId: "", checkedAt: 0, probing: false },
+  // The Veyra session this relay is currently holding, learned from the
+  // pairing code. Its folder is made here the moment it is known.
+  veyraSession: { id: "", name: "", code: "", at: 0, error: "" },
   // The app updates itself: a build that has to be found and downloaded by hand
   // is a build most people never take, and the relay only works as well as the
   // version running on the visitor's computer.
@@ -130,6 +170,16 @@ function broadcast() {
   const payload = { ...state, logs: undefined, downloads: undefined };
   mainWindow?.webContents.send("relay:state", payload);
   updateTray();
+}
+
+// Some values change many times a second (a download's byte count). Sending the
+// whole state for each tick would make the window re-render itself into a
+// stutter, so those go out separately and the window only repaints the row.
+let downloadTickAt = 0;
+function broadcastDownloads(force = false) {
+  if (!force && Date.now() - downloadTickAt < 250) return;
+  downloadTickAt = Date.now();
+  mainWindow?.webContents.send("downloads:changed", state.downloads.map(publicDownload));
 }
 
 // ── the browser the relay drives ───────────────────────────────────────────
@@ -228,6 +278,61 @@ function parseLine(line) {
   if (link) { state.link = link[0]; broadcast(); }
 }
 
+// ── the session behind the pairing code ─────────────────────────────────────
+// A pairing code is not a person: the server knows which Veyra session that
+// code is holding, and hands it over to the machine that owns the secret. The
+// app then makes that session's folder itself, so nothing on this computer is
+// shared by accident and nobody has to type a name.
+let adoptTimer = null;
+let adopting = false;
+
+async function adoptVeyraSession() {
+  const config = readConfig();
+  if (!config.code || !config.secret || adopting) return null;
+  adopting = true;
+  try {
+    const url = new URL("/api/relay/session", config.server || DEFAULT_SERVER);
+    url.searchParams.set("code", config.code);
+    const response = await fetch(url, {
+      headers: { "x-veyra-relay-secret": config.secret, authorization: `Bearer ${config.secret}` },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    const body = await response.json();
+    const list = Array.isArray(body.sessions) ? body.sessions : [];
+    // Newest first: the session that just connected is the one to show.
+    list.sort((a, b) => (Number(b.lastUsed) || Number(b.createdAt) || 0) - (Number(a.lastUsed) || Number(a.createdAt) || 0));
+    if (!list.length) {
+      if (state.veyraSession.id) state.veyraSession = { id: "", name: "", code: config.code, at: Date.now(), error: "" };
+      broadcast();
+      return null;
+    }
+    const current = list[0];
+    const made = sessionsStore.ensureSession(userData(), { id: current.id, name: current.name, code: config.code });
+    if (!made.ok) throw new Error(made.error);
+    const changed = state.veyraSession.id !== made.session.id;
+    state.veyraSession = { id: made.session.id, name: made.session.name, code: config.code, at: Date.now(), error: "" };
+    if (made.created) log(`✓   made a folder for session ${made.session.name}`);
+    // The folder list in the window is refreshed by the same answer, so a
+    // session that arrives while the window is open appears without a reload.
+    state.browserUse = { ...state.browserUse, sessions: sessionsStore.listSessions(userData()) };
+    if (changed) { broadcast(); broadcastBrowser(); } else broadcast();
+    return made.session;
+  } catch (error) {
+    state.veyraSession = { ...state.veyraSession, error: String(error.message || error), at: Date.now() };
+    broadcast();
+    return null;
+  } finally {
+    adopting = false;
+  }
+}
+
+function watchVeyraSession() {
+  clearInterval(adoptTimer);
+  adoptTimer = setInterval(() => { if (state.running) adoptVeyraSession(); }, 30000);
+  setTimeout(() => adoptVeyraSession(), 1500);
+}
+
 function startRelay() {
   if (relay) return { ok: true, already: true };
   const config = readConfig();
@@ -242,7 +347,15 @@ function startRelay() {
   // runs the relay, so a machine with Veyra installed needs no second install.
   const browser = detectBrowser(config);
   relay = spawn(process.execPath, [script, ...relayArgs(config)], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", ...(browser ? { VEYRA_RELAY_CHROME: browser } : {}) },
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      // Where a download Veyra asks this computer to hold is written. It sits
+      // in the ordinary Downloads folder, not inside the app, so a file is
+      // where the person would look for it after closing Veyra.
+      VEYRA_DOWNLOAD_DIR: path.join(app.getPath("downloads"), "Veyra"),
+      ...(browser ? { VEYRA_RELAY_CHROME: browser } : {})
+    },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true
   });
@@ -276,15 +389,14 @@ function startRelay() {
       setTimeout(() => { if (!relay && !quitting) startRelay(); }, 4000);
     }
   });
-  if (Notification.isSupported()) {
-    // One notification per start, not per event: a relay that reconnects every
-    // half minute must not become a notification machine.
-    new Notification({ title: "Veyra Relay is running", body: "Pages that refuse Veyra now come through this computer." }).show();
-  }
+  notify("Veyra Relay is running", "Pages that refuse Veyra now come through this computer.");
+  watchVeyraSession();
   return { ok: true };
 }
 
 function stopRelay() {
+  clearInterval(adoptTimer);
+  adoptTimer = null;
   if (!relay) return { ok: true };
   const child = relay;
   relay = null;
@@ -293,6 +405,19 @@ function stopRelay() {
   broadcast();
   try { child.kill(); } catch {}
   return { ok: true };
+}
+
+function notify(title, body) {
+  const config = readConfig();
+  // Background mode is a promise that the app will not put itself in front of
+  // the visitor, and a toast is exactly that. It is silent unless asked.
+  if (config.notifications === false) return;
+  if (config.stealth?.enabled && config.stealth?.silent !== false) return;
+  if (Notification.isSupported()) {
+    // One notification per start, not per event: a relay that reconnects every
+    // half minute must not become a notification machine.
+    try { new Notification({ title, body, silent: true }).show(); } catch {}
+  }
 }
 
 // ── downloads ──────────────────────────────────────────────────────────────
@@ -373,11 +498,12 @@ function downloadsDir() {
   return dir;
 }
 
-// ── downloads this computer does the work for ──────────────────────────────
-// A file Veyra cannot reach is one this computer can: the same connection that
-// carries pages also fetches the file, and it is saved where the app can show
-// it, open it, and hand it on.
-let lastDownloadTick = 0;
+function appsDir() {
+  const dir = path.join(downloadsDir(), "Apps");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  return dir;
+}
+
 const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 function safeFileName(raw) {
@@ -393,33 +519,173 @@ function nameFromUrl(url) {
   } catch { return `veyra-file-${Date.now()}`; }
 }
 
-function fetchFile(rawUrl) {
+function uniquePath(dir, name) {
+  let target = path.join(dir, name);
+  if (!fs.existsSync(target)) return target;
+  const ext = path.extname(name);
+  const base = path.basename(name, ext);
+  target = path.join(dir, `${base} (${new Date().toISOString().slice(11, 19).replace(/:/g, "")})${ext}`);
+  let index = 2;
+  while (fs.existsSync(target)) target = path.join(dir, `${base} (${index += 1})${ext}`);
+  return target;
+}
+
+// ── files Veyra asked this computer to keep ────────────────────────────────
+// A download started in Veyra is written by the relay into a folder in this
+// computer's own Downloads. The window watches that folder, so the file appears
+// in the list the moment it lands — with the same Open, Show and Send actions as
+// anything this app fetched itself.
+let veyraWatch = null;
+const veyraSeen = new Set();
+
+function veyraDownloadDir() {
+  return path.join(app.getPath("downloads"), "Veyra");
+}
+
+function scanVeyraDownloads() {
+  const dir = veyraDownloadDir();
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  let added = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.endsWith(".part")) continue;
+    const full = path.join(dir, entry.name);
+    if (veyraSeen.has(full) || state.downloads.some(item => item.path === full)) continue;
+    let stats;
+    try { stats = fs.statSync(full); } catch { continue; }
+    veyraSeen.add(full);
+    state.downloads.unshift({
+      id: `veyra-${stats.mtimeMs}-${entry.name}`,
+      name: entry.name,
+      path: full,
+      received: stats.size,
+      total: stats.size,
+      state: "done",
+      at: stats.mtimeMs,
+      speed: 0,
+      dir,
+      requested: "",
+      sessionName: "Veyra"
+    });
+    added += 1;
+  }
+  if (!added) return;
+  trimDownloads();
+  broadcastDownloads(true);
+  broadcast();
+  log(added === 1 ? "↓   a file from Veyra landed in this computer's Downloads" : `↓   ${added} files from Veyra landed in this computer's Downloads`);
+}
+
+function watchVeyraDownloads() {
+  if (veyraWatch) return;
+  const dir = veyraDownloadDir();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return; }
+  scanVeyraDownloads();
+  try {
+    veyraWatch = fs.watch(dir, { persistent: false }, () => setTimeout(scanVeyraDownloads, 500));
+    veyraWatch.on("error", () => { try { veyraWatch.close(); } catch {} veyraWatch = null; });
+  } catch {}
+}
+
+function publicDownload(entry) {
+  return {
+    id: entry.id,
+    name: entry.name,
+    path: entry.path,
+    received: entry.received,
+    total: entry.total,
+    state: entry.state,
+    at: entry.at,
+    requested: entry.requested,
+    error: entry.error || "",
+    speed: entry.speed || 0,
+    dir: entry.dir || ""
+  };
+}
+
+function downloadById(id) {
+  return state.downloads.find(entry => entry.id === id) || null;
+}
+
+function fetchFile(rawUrl, options = {}) {
   let target;
   try { target = new URL(String(rawUrl || "").trim()); } catch { return { ok: false, error: "That does not look like a link." }; }
   if (!/^https?:$/.test(target.protocol)) return { ok: false, error: "Only http and https links can be fetched." };
   const entry = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    name: nameFromUrl(target.href),
+    name: safeFileName(options.name || nameFromUrl(target.href)),
     path: "",
     received: 0,
     total: 0,
-    state: "starting",
+    state: "queued",
     at: Date.now(),
-    requested: target.href
+    requested: target.href,
+    speed: 0,
+    dir: options.dir || "",
+    _target: target,
+    _hops: 0
   };
   state.downloads.unshift(entry);
+  trimDownloads();
+  log(`↓   queued ${target.href}`);
+  broadcastDownloads(true);
   broadcast();
-  log(`↓   fetching ${target.href}`);
-  followDownload(target, 0, entry);
-  return { ok: true, entry };
+  pumpDownloads();
+  return { ok: true, entry: publicDownload(entry) };
+}
+
+function trimDownloads() {
+  const finished = state.downloads.filter(entry => ["done", "failed", "cancelled"].includes(entry.state));
+  if (state.downloads.length <= MAX_DOWNLOADS_KEPT) return;
+  for (const entry of finished.reverse()) {
+    if (state.downloads.length <= MAX_DOWNLOADS_KEPT) break;
+    state.downloads = state.downloads.filter(item => item.id !== entry.id);
+  }
+}
+
+function activeDownloads() {
+  return state.downloads.filter(entry => entry.state === "downloading");
+}
+
+function pumpDownloads() {
+  const limit = Math.max(1, Math.min(6, Number(readConfig().downloadConcurrency) || 2));
+  while (activeDownloads().length < limit) {
+    const next = state.downloads.slice().reverse().find(entry => entry.state === "queued");
+    if (!next) break;
+    startDownload(next);
+  }
+}
+
+function startDownload(entry) {
+  entry.state = "downloading";
+  entry.startedAt = Date.now();
+  entry.speedAt = Date.now();
+  entry.speedBytes = entry.received;
+  entry.speed = 0;
+  broadcastDownloads(true);
+  followDownload(entry._target, entry._hops || 0, entry);
+  if (entry._timer) clearInterval(entry._timer);
+  entry._timer = setInterval(() => {
+    const now = Date.now();
+    const elapsed = Math.max(250, now - (entry.speedAt || now));
+    entry.speed = Math.round(((entry.received - (entry.speedBytes || 0)) / elapsed) * 1000);
+    entry.speedAt = now;
+    entry.speedBytes = entry.received;
+    broadcastDownloads(true);
+  }, 700);
+}
+
+function stopTimer(entry) {
+  if (entry._timer) { clearInterval(entry._timer); entry._timer = null; }
 }
 
 function followDownload(target, hops, entry) {
   if (hops > 6) { finishDownload(entry, "failed", "too many redirects"); return; }
-  const client = target.protocol === "http:" ? require("http") : require("https");
-  const request = client.get(target.href, {
-    headers: { "user-agent": DESKTOP_UA, accept: "*/*", "accept-encoding": "identity" }
-  }, response => {
+  if (entry.state === "cancelled") return;
+  const client = target.protocol === "http:" ? http : https;
+  const headers = { "user-agent": DESKTOP_UA, accept: "*/*", "accept-encoding": "identity" };
+  if (entry.received > 0) headers.range = `bytes=${entry.received}-`;
+  const request = client.get(target.href, { headers }, response => {
     const status = response.statusCode || 0;
     if (status >= 300 && status < 400 && response.headers.location) {
       response.resume();
@@ -428,81 +694,458 @@ function followDownload(target, hops, entry) {
       followDownload(next, hops + 1, entry);
       return;
     }
-    if (status !== 200) {
+    if (status === 416) {
+      // We already have every byte: the previous run was interrupted after the
+      // last chunk but before the rename.
+      response.resume();
+      finishDownload(entry, "done", "");
+      return;
+    }
+    if (status !== 200 && status !== 206) {
       response.resume();
       finishDownload(entry, "failed", `server said ${status}`);
       return;
+    }
+    if (status === 200 && entry.received > 0) {
+      // The server ignored the Range header and is sending the file again from
+      // the start, so start over rather than writing a duplicate into the tail.
+      entry.received = 0;
+      if (entry._partial) { try { fs.truncateSync(entry._partial, 0); } catch {} }
     }
     const disposition = String(response.headers["content-disposition"] || "");
     const named = /filename\*=UTF-8''([^;]+)/i.exec(disposition) || /filename="?([^";]+)"?/i.exec(disposition);
     if (named && named[1]) {
       try { entry.name = safeFileName(decodeURIComponent(named[1])); } catch { entry.name = safeFileName(named[1]); }
     }
-    let finalPath = path.join(downloadsDir(), entry.name);
-    if (fs.existsSync(finalPath)) {
-      const ext = path.extname(entry.name);
-      finalPath = path.join(downloadsDir(), `${path.basename(entry.name, ext)} (${new Date().toISOString().slice(11, 19).replace(/:/g, "")})${ext}`);
+    if (!entry.path) {
+      const dir = entry.dir ? (fs.mkdirSync(entry.dir, { recursive: true }), entry.dir) : downloadsDir();
+      entry.path = uniquePath(dir, entry.name);
+      entry.name = path.basename(entry.path);
+      entry._partial = `${entry.path}.part`;
     }
-    entry.path = finalPath;
-    entry.name = path.basename(finalPath);
-    entry.total = Number(response.headers["content-length"] || 0);
+    const length = Number(response.headers["content-length"] || 0);
+    entry.total = status === 206 ? entry.received + length : length;
     entry.state = "downloading";
-    broadcast();
-    const out = fs.createWriteStream(finalPath);
+    entry.request = request;
+    broadcastDownloads(true);
+    const out = fs.createWriteStream(entry._partial, { flags: entry.received > 0 ? "a" : "w" });
     response.on("data", chunk => {
       entry.received += chunk.length;
-      if (!lastDownloadTick || Date.now() - lastDownloadTick > 250) {
-        lastDownloadTick = Date.now();
-        mainWindow?.webContents.send("downloads:changed", state.downloads);
-      }
+      broadcastDownloads();
     });
     response.pipe(out);
-    out.on("finish", () => { finishDownload(entry, "done", ""); });
-    out.on("error", error => { finishDownload(entry, "failed", error.message); });
-    response.on("error", error => { finishDownload(entry, "failed", error.message); });
+    out.on("finish", () => {
+      stopTimer(entry);
+      try {
+        fs.renameSync(entry._partial, entry.path);
+      } catch (error) {
+        finishDownload(entry, "failed", error.message);
+        return;
+      }
+      finishDownload(entry, "done", "");
+    });
+    out.on("error", error => { stopTimer(entry); finishDownload(entry, "failed", error.message); });
+    response.on("error", error => { stopTimer(entry); finishDownload(entry, "failed", error.message); });
   });
-  request.on("error", error => { finishDownload(entry, "failed", error.message); });
+  request.on("error", error => {
+    stopTimer(entry);
+    // A paused or cancelled download destroys its own request; that is not a
+    // failure, and calling it one would mark a resumable file as broken.
+    if (entry.state === "paused" || entry.state === "cancelled") return;
+    finishDownload(entry, "failed", error.message);
+  });
   request.setTimeout(120000, () => { request.destroy(new Error("the download timed out")); });
 }
 
 function finishDownload(entry, status, detail) {
+  stopTimer(entry);
+  entry.request = null;
   const already = entry.state === "done" || entry.state === "failed";
   entry.state = status === "done" ? "done" : "failed";
   if (status === "done") {
     entry.total = entry.received;
+    entry.speed = 0;
     log(`✓   saved ${entry.name} (${(entry.received / 1024).toFixed(1)} kB) to the Veyra folder`);
-    if (Notification.isSupported()) new Notification({ title: "Downloaded through Veyra", body: entry.name }).show();
+    notify("Downloaded through Veyra", entry.name);
   } else if (!already) {
     entry.error = detail || "the download failed";
     log(`!   could not fetch ${entry.requested || entry.name} — ${entry.error}`);
   }
+  broadcastDownloads(true);
   broadcast();
-  mainWindow?.webContents.send("downloads:changed", state.downloads);
+  pumpDownloads();
+}
+
+function pauseDownload(id) {
+  const entry = downloadById(id);
+  if (!entry || entry.state !== "downloading") return { ok: false, error: "That download is not running." };
+  entry.state = "paused";
+  stopTimer(entry);
+  try { entry.request?.destroy(); } catch {}
+  entry.request = null;
+  entry.speed = 0;
+  log(`⏸   paused ${entry.name}`);
+  broadcastDownloads(true);
+  broadcast();
+  pumpDownloads();
+  return { ok: true };
+}
+
+function resumeDownload(id) {
+  const entry = downloadById(id);
+  if (!entry || !["paused", "failed"].includes(entry.state)) return { ok: false, error: "That download cannot be resumed." };
+  entry.state = "queued";
+  entry.error = "";
+  log(`▶   resuming ${entry.name}`);
+  broadcastDownloads(true);
+  broadcast();
+  pumpDownloads();
+  return { ok: true };
+}
+
+function cancelDownload(id) {
+  const entry = downloadById(id);
+  if (!entry) return { ok: false, error: "That download is gone." };
+  entry.state = "cancelled";
+  stopTimer(entry);
+  try { entry.request?.destroy(); } catch {}
+  entry.request = null;
+  entry.speed = 0;
+  if (entry._partial) { try { fs.unlinkSync(entry._partial); } catch {} }
+  broadcastDownloads(true);
+  broadcast();
+  pumpDownloads();
+  return { ok: true };
+}
+
+function removeDownload(id) {
+  const entry = downloadById(id);
+  if (!entry) return { ok: false };
+  if (entry.state === "downloading") cancelDownload(id);
+  state.downloads = state.downloads.filter(item => item.id !== id);
+  broadcastDownloads(true);
+  broadcast();
+  return { ok: true };
+}
+
+function clearFinishedDownloads() {
+  state.downloads = state.downloads.filter(entry => !["done", "failed", "cancelled"].includes(entry.state));
+  broadcastDownloads(true);
+  broadcast();
+  return { ok: true };
 }
 
 function watchDownloads() {
   session.defaultSession.on("will-download", (event, item) => {
     if (!readConfig().saveDownloads) return;
     const name = item.getFilename() || `veyra-download-${Date.now()}`;
-    const target = path.join(downloadsDir(), name);
+    const target = uniquePath(downloadsDir(), safeFileName(name));
     item.setSavePath(target);
-    const entry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, path: target, received: 0, total: item.getTotalBytes(), state: "downloading", at: Date.now() };
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: path.basename(target), path: target, received: 0, total: item.getTotalBytes(),
+      state: "downloading", at: Date.now(), speed: 0
+    };
     state.downloads.unshift(entry);
-    mainWindow?.webContents.send("downloads:changed", state.downloads);
+    broadcastDownloads(true);
     item.on("updated", () => {
       entry.received = item.getReceivedBytes();
       entry.total = item.getTotalBytes();
-      mainWindow?.webContents.send("downloads:changed", state.downloads);
+      broadcastDownloads();
     });
     item.once("done", (_event, status) => {
       entry.state = status === "completed" ? "done" : status;
       entry.received = item.getReceivedBytes();
-      mainWindow?.webContents.send("downloads:changed", state.downloads);
-      if (status === "completed" && Notification.isSupported()) {
-        new Notification({ title: "Downloaded through Veyra", body: name }).show();
-      }
+      broadcastDownloads(true);
+      if (status === "completed") notify("Downloaded through Veyra", entry.name);
+      broadcast();
     });
   });
+}
+
+// ── apps: the things this computer downloaded ──────────────────────────────
+// A downloaded file is only half the job. A page saved through Veyra, a game,
+// an installer, a folder with an index.html in it — the app can open all of
+// them, in its own window where that makes sense, and hand any of them on to
+// Veyra on another machine.
+const KIND_BY_EXTENSION = {
+  ".html": "page", ".htm": "page", ".xhtml": "page",
+  ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image", ".webp": "image", ".avif": "image", ".svg": "image", ".bmp": "image",
+  ".mp4": "video", ".webm": "video", ".mkv": "video", ".mov": "video", ".m4v": "video",
+  ".mp3": "audio", ".wav": "audio", ".ogg": "audio", ".m4a": "audio", ".flac": "audio",
+  ".pdf": "pdf",
+  ".zip": "archive", ".7z": "archive", ".rar": "archive", ".tar": "archive", ".gz": "archive",
+  ".exe": "installer", ".msi": "installer", ".bat": "installer", ".cmd": "installer", ".ps1": "installer",
+  ".txt": "text", ".md": "text", ".json": "text", ".js": "text", ".css": "text", ".csv": "text", ".log": "text"
+};
+
+function kindFor(name) {
+  return KIND_BY_EXTENSION[path.extname(String(name || "")).toLowerCase()] || "file";
+}
+
+function describeFile(full, name) {
+  let stat;
+  try { stat = fs.statSync(full); } catch { return null; }
+  const kind = stat.isDirectory() ? (fs.existsSync(path.join(full, "index.html")) ? "app" : "folder") : kindFor(name);
+  return {
+    name,
+    path: full,
+    size: stat.size,
+    at: stat.mtimeMs,
+    kind,
+    emulated: kind === "app",
+    openable: kind !== "folder"
+  };
+}
+
+function listApps() {
+  const rows = [];
+  const seen = new Set();
+  const collect = dir => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name.endsWith(".part")) continue;
+      const full = path.join(dir, entry.name);
+      if (seen.has(full)) continue;
+      seen.add(full);
+      const described = describeFile(full, entry.name);
+      if (described) rows.push(described);
+    }
+  };
+  collect(downloadsDir());
+  // A folder inside Apps is an app the visitor unzipped or saved: it is worth
+  // listing even though it is a directory, because index.html is what the
+  // emulator window loads.
+  collect(appsDir());
+  return rows.sort((a, b) => b.at - a.at).slice(0, 300);
+}
+
+function confirmDangerous(file) {
+  const answer = dialog.showMessageBoxSync(mainWindow, {
+    type: "warning",
+    buttons: ["Cancel", "Run it"],
+    defaultId: 0,
+    cancelId: 0,
+    title: "Run this file?",
+    message: `Run ${path.basename(file)}?`,
+    detail: "This is an installer or a script. Only run files you trust — Veyra carried it, but it did not write it."
+  });
+  return answer === 1;
+}
+
+const viewerWindows = new Set();
+
+function openViewer(file, kind) {
+  const window = new BrowserWindow({
+    width: 980,
+    height: 740,
+    minWidth: 520,
+    minHeight: 420,
+    backgroundColor: "#070a14",
+    title: path.basename(file),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "renderer", "viewer-preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  viewerWindows.add(window);
+  window.on("closed", () => viewerWindows.delete(window));
+  const url = new URL(`file://${path.join(__dirname, "renderer", "viewer.html").replace(/\\/g, "/")}`);
+  url.searchParams.set("file", file);
+  url.searchParams.set("kind", kind);
+  url.searchParams.set("name", path.basename(file));
+  window.loadURL(url.toString());
+  return window;
+}
+
+function openAppWindow(app) {
+  const index = path.join(app.path, "index.html");
+  if (!fs.existsSync(index)) return { ok: false, error: "That folder has no index.html to open." };
+  openViewer(index, "app");
+  log(`▶   opened ${path.basename(app.path)} in an app window`);
+  return { ok: true };
+}
+
+async function launchApp(target) {
+  if (!target || !fs.existsSync(target)) return { ok: false, error: "That file is no longer there." };
+  const stat = fs.statSync(target);
+  const kind = stat.isDirectory() ? (fs.existsSync(path.join(target, "index.html")) ? "app" : "folder") : kindFor(target);
+  if (kind === "app") return openAppWindow({ path: target });
+
+  if (kind === "folder") {
+    const error = await shell.openPath(target);
+    return error ? { ok: false, error } : { ok: true };
+  }
+  if (["page", "image", "video", "audio", "pdf", "text"].includes(kind)) {
+    openViewer(target, kind);
+    return { ok: true };
+  }
+  if (kind === "archive") {
+    // A .zip of a web app is the common shape for "a game I downloaded", so the
+    // app offers to unpack it somewhere it can run instead of just revealing it.
+    const answer = dialog.showMessageBoxSync(mainWindow, {
+      type: "question",
+      buttons: ["Keep it zipped", "Unpack and open"],
+      defaultId: 1,
+      cancelId: 0,
+      title: "Open this archive?",
+      message: `${path.basename(target)} is an archive.`,
+      detail: "Veyra can unpack it into the Veyra Apps folder and open it if it contains a web app (index.html)."
+    });
+    if (answer === 1) return unpackArchive(target);
+    return { ok: true };
+  }
+  if (kind === "installer") {
+    if (!confirmDangerous(target)) return { ok: false, error: "Cancelled." };
+    const error = await shell.openPath(target);
+    return error ? { ok: false, error } : { ok: true };
+  }
+  const error = await shell.openPath(target);
+  return error ? { ok: false, error } : { ok: true };
+}
+
+function unpackArchive(target) {
+  // Electron ships no unzip, and adding a dependency for one button is not worth
+  // it: PowerShell's Expand-Archive is on every Windows machine this app runs on.
+  const name = path.basename(target, path.extname(target));
+  const destination = uniquePath(appsDir(), safeFileName(name));
+  if (process.platform === "win32") {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Expand-Archive -LiteralPath '${target.replace(/'/g, "''")}' -DestinationPath '${destination.replace(/'/g, "''")}' -Force`], { windowsHide: true, stdio: "ignore" });
+    child.on("exit", code => {
+      if (code === 0) {
+        log(`✓   unpacked ${path.basename(target)} into Veyra Apps`);
+        broadcast();
+      } else {
+        log(`!   could not unpack ${path.basename(target)}`);
+      }
+    });
+    return { ok: true, unpacking: true, path: destination };
+  }
+  return { ok: false, error: "Unpacking archives is only supported on Windows." };
+}
+
+function sendToVeyra(target) {
+  return new Promise(resolve => {
+    if (!target || !fs.existsSync(target)) { resolve({ ok: false, error: "That file is no longer there." }); return; }
+    const config = readConfig();
+    if (!config.code || !config.secret) { resolve({ ok: false, error: "Pair this computer first — sending a file needs the relay's code." }); return; }
+    let stat;
+    try { stat = fs.statSync(target); } catch (error) { resolve({ ok: false, error: error.message }); return; }
+    if (!stat.isFile()) { resolve({ ok: false, error: "Only a single file can be sent." }); return; }
+    if (stat.size > 512 * 1024 * 1024) { resolve({ ok: false, error: "That file is larger than the 512 MB limit." }); return; }
+    const base = String(config.server || DEFAULT_SERVER).replace(/\/+$/, "");
+    const envelope = JSON.stringify({ name: path.basename(target), type: kindFor(target), size: stat.size });
+    const url = new URL(`${base}/api/relay/share?code=${encodeURIComponent(config.code)}`);
+    const request = (url.protocol === "http:" ? http : https).request(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-length": stat.size,
+        "x-veyra-relay-secret": config.secret,
+        "x-veyra-relay-file": envelope,
+        "user-agent": `Veyra/${app.getVersion()}`
+      }
+    }, response => {
+      let body = "";
+      response.on("data", chunk => { body += chunk; });
+      response.on("end", () => {
+        let payload = null;
+        try { payload = JSON.parse(body); } catch {}
+        if (response.statusCode === 200 && payload?.ok) {
+          log(`↑   sent ${path.basename(target)} to Veyra (${(stat.size / 1048576).toFixed(1)} MB)`);
+          clipboard.writeText(payload.url || "");
+          notify("Sent to Veyra", `${path.basename(target)} — the link is on your clipboard.`);
+          resolve({ ok: true, ...payload });
+        } else {
+          resolve({ ok: false, error: payload?.error || `the server answered ${response.statusCode}` });
+        }
+      });
+    });
+    request.on("error", error => resolve({ ok: false, error: error.message }));
+    request.setTimeout(300000, () => request.destroy(new Error("the upload timed out")));
+    fs.createReadStream(target).pipe(request);
+  });
+}
+
+// ── VPN: what exits Veyra has, and whether this session should use one ─────
+// The relay is the one program that knows both sides: it holds this computer's
+// pairing and it can ask the server which exits exist. So the app asks, shows
+// every exit, and — the part that matters — asks a plain yes-or-no question
+// before pointing a session's traffic somewhere.
+async function vpnRequest(pathname, options = {}) {
+  const config = readConfig();
+  if (!config.code || !config.secret) throw new Error("Pair this computer first — VPN exits come from the Veyra server.");
+  const base = String(config.server || DEFAULT_SERVER).replace(/\/+$/, "");
+  const response = await fetch(`${base}${pathname}`, {
+    ...options,
+    headers: {
+      accept: "application/json",
+      "x-veyra-relay-secret": config.secret,
+      "user-agent": `Veyra/${app.getVersion()}`,
+      ...(options.headers || {})
+    }
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.ok === false) {
+    throw new Error(payload.error || `the server answered ${response.status}`);
+  }
+  return payload;
+}
+
+async function loadVpn() {
+  state.vpn.loading = true;
+  state.vpn.error = "";
+  broadcast();
+  try {
+    const payload = await vpnRequest(`/api/relay/vpn?code=${encodeURIComponent(readConfig().code)}`);
+    state.vpn = {
+      loading: false,
+      error: "",
+      enabled: payload.enabled !== false,
+      profiles: Array.isArray(payload.profiles) ? payload.profiles : [],
+      connected: Boolean(payload.connected),
+      profile: payload.profile || null,
+      session: payload.session || null,
+      note: payload.note || "",
+      checkedAt: Date.now()
+    };
+    log(`✓   ${state.vpn.profiles.length} VPN exit${state.vpn.profiles.length === 1 ? "" : "s"} available`);
+    broadcast();
+    return { ok: true, ...state.vpn };
+  } catch (error) {
+    state.vpn = { ...state.vpn, loading: false, error: error.message, checkedAt: Date.now() };
+    broadcast();
+    return { ok: false, error: error.message };
+  }
+}
+
+async function connectVpn(profileId) {
+  if (!profileId) return { ok: false, error: "Choose an exit first." };
+  const payload = await vpnRequest(`/api/relay/vpn/connect?code=${encodeURIComponent(readConfig().code)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ profileId })
+  }).catch(error => ({ ok: false, error: error.message }));
+  if (payload.ok === false) return payload;
+  log(`✓   this session now leaves through ${payload.profile?.name || profileId}`);
+  await loadVpn();
+  return { ok: true, ...payload };
+}
+
+async function disconnectVpn() {
+  const payload = await vpnRequest(`/api/relay/vpn/disconnect?code=${encodeURIComponent(readConfig().code)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}"
+  }).catch(error => ({ ok: false, error: error.message }));
+  if (payload.ok === false) return payload;
+  log("✓   this session left the VPN exit");
+  await loadVpn();
+  return { ok: true, ...payload };
 }
 
 // ── starting up ────────────────────────────────────────────────────────────
@@ -520,7 +1163,7 @@ function createSplash() {
     resizable: false,
     show: true,
     transparent: false,
-    backgroundColor: "#0b1020",
+    backgroundColor: "#070a14",
     icon: iconPath("icon.png") || undefined,
     webPreferences: { contextIsolation: true, nodeIntegration: false }
   });
@@ -622,7 +1265,7 @@ async function downloadUpdate() {
     state.update.path = target;
     log(`✓   downloaded Veyra ${state.update.version} (${(received / 1048576).toFixed(1)} MB)`);
     broadcast();
-    if (Notification.isSupported()) new Notification({ title: `Veyra ${state.update.version} is ready`, body: "Open Veyra and choose Restart to update." }).show();
+    notify(`Veyra ${state.update.version} is ready`, "Open Veyra and choose Restart to update.");
     return { ok: true, path: target };
   } catch (error) {
     state.update.error = `Could not download the update: ${error.message}`;
@@ -684,44 +1327,537 @@ function iconPath(name) {
   return candidates.find(candidate => fs.existsSync(candidate)) || "";
 }
 
-function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1020,
-    height: 720,
-    minWidth: 860,
-    minHeight: 600,
+let windowBounds = null;
+
+function windowOptions(config) {
+  const stealth = config.stealth || {};
+  return {
+    width: windowBounds?.width || 1120,
+    height: windowBounds?.height || 760,
+    x: windowBounds?.x,
+    y: windowBounds?.y,
+    minWidth: 940,
+    minHeight: 640,
     show: false,
-    backgroundColor: "#0b1020",
+    frame: false,
+    titleBarStyle: "hidden",
+    trafficLightPosition: { x: 18, y: 18 },
+    backgroundColor: "#070a14",
     title: "Veyra",
     icon: iconPath("icon.png") || undefined,
     autoHideMenuBar: true,
+    // A tool window is the only frameless window Windows leaves out of Alt-Tab;
+    // it has to be chosen when the window is created, which is why changing the
+    // setting rebuilds the window instead of just toggling a flag.
+    ...(stealth.enabled && stealth.hideFromAltTab && process.platform === "win32" ? { type: "toolbar" } : {}),
+    skipTaskbar: Boolean(stealth.enabled && stealth.hideFromTaskbar),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false
     }
-  });
+  };
+}
+
+function createWindow({ show = true } = {}) {
+  const config = readConfig();
+  mainWindow = new BrowserWindow(windowOptions(config));
   mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
   mainWindow.once("ready-to-show", () => {
     setTimeout(closeSplash, 450);
-    // Quiet only when Windows started it at login, which is the one launch
-    // nobody asked to watch. A window opened by hand always shows itself, and
-    // the relay inside it starts on its own because the app is paired.
-    const quiet = process.argv.includes("--hidden");
-    if (!quiet) mainWindow.show();
+    if (show) mainWindow.show();
+    state.window = { maximized: mainWindow.isMaximized(), stealth: Boolean(config.stealth?.enabled) };
+    broadcast();
+  });
+  mainWindow.on("maximize", () => { state.window.maximized = true; broadcast(); });
+  mainWindow.on("unmaximize", () => { state.window.maximized = false; broadcast(); });
+  mainWindow.on("resize", () => {
+    if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) windowBounds = mainWindow.getBounds();
+  });
+  mainWindow.on("move", () => {
+    if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) windowBounds = mainWindow.getBounds();
   });
   // Closing the window leaves the relay running: that is the point of an app
-  // that lives in the tray.
+  // that lives in the tray. In background mode there is not even a tray icon
+  // left behind — the window is the only surface, and hiding it is the whole
+  // gesture.
   mainWindow.on("close", event => {
     if (quitting) return;
     event.preventDefault();
-    mainWindow.hide();
-    if (!state.hintShown) {
-      state.hintShown = true;
-      if (Notification.isSupported()) new Notification({ title: "Veyra is still running", body: "The relay stays on in the tray. Right-click the icon to quit." }).show();
+    hideWindow();
+  });
+  mainWindow.on("blur", () => {
+    const stealth = readConfig().stealth || {};
+    if (stealth.enabled && stealth.hideWhenUnfocused) hideWindow();
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  return mainWindow;
+}
+
+function showWindow() {
+  if (!mainWindow) { createWindow({ show: true }); return; }
+  mainWindow.setSkipTaskbar(Boolean(readConfig().stealth?.enabled && readConfig().stealth?.hideFromTaskbar));
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function hideWindow() {
+  if (!mainWindow) return { ok: true };
+  mainWindow.hide();
+  const stealth = readConfig().stealth || {};
+  if (stealth.enabled && !stealth.hideTrayIcon) {
+    notify("Veyra is still running", `Press ${hotkeyLabel(stealth.hotkey)} to bring the window back.`);
+  }
+  return { ok: true };
+}
+
+function hotkeyLabel(accelerator) {
+  return String(accelerator || "CommandOrControl+Alt+V").replace("CommandOrControl", "Ctrl").replace(/\+/g, " + ");
+}
+
+// ── the built-in browser ───────────────────────────────────────────────────
+// A relay is already a program that sits on someone's computer and does work
+// for a browser somewhere else. Putting a browser inside it closes the loop:
+// the page loads here, on this machine's connection, with this machine's
+// graphics — not on a server rendering frames for a viewer.
+//
+// Chromium is not free, so the app does not just switch it on. It measures the
+// computer first (cores, free memory, disk, GPU, load), grades it, and then
+// holds the browser to that grade: how many sessions may be open at once, how
+// much memory each may count on, how much cache to allow. A machine that cannot
+// carry it is told so, plainly, instead of being handed a browser that makes
+// everything else slow.
+//
+// Sessions are folders. One relay can serve several people, and the only
+// honest way to keep them apart is to give each one their own profile, their
+// own cookies and their own downloads — never a shared jar.
+
+const BROWSER_START = WEB_APP;
+const BROWSER_BLANK = "about:blank";
+const CAPACITY_TTL = 15000;
+
+// Live sessions are held outside `state` because a WebContentsView cannot be
+// serialized, and the window would choke on it.
+const browserLive = new Map();
+const browserWiredPartitions = new Set();
+let capacityCache = { at: 0, plan: null };
+let browserBounds = { x: 0, y: 0, width: 0, height: 0, visible: false, activeId: "" };
+
+function userData() {
+  return app.getPath("userData");
+}
+
+/**
+ * Read the machine. Nothing here guesses: a value that cannot be read is left
+ * out rather than filled with a made-up number, and the grade treats missing
+ * numbers as unknown instead of as zero.
+ */
+async function probeMachine() {
+  const cpus = os.cpus() || [];
+  let diskFree = 0;
+  let diskTotal = 0;
+  try {
+    const stats = await fs.promises.statfs(userData());
+    diskFree = Number(stats.bavail) * Number(stats.bsize);
+    diskTotal = Number(stats.blocks) * Number(stats.bsize);
+  } catch {}
+  let gpu = "unknown";
+  try {
+    const info = await app.getGPUInfo("basic");
+    const devices = info?.gpuDevice || [];
+    const named = devices.find(device => device?.deviceString) || devices[0];
+    if (named?.deviceString) gpu = named.deviceString;
+    else if (named?.vendorId) gpu = `vendor ${named.vendorId}`;
+  } catch {}
+  const [load = 0] = os.loadavg?.() || [];
+  return {
+    platform: process.platform,
+    arch: process.arch,
+    cpuModel: String(cpus[0]?.model || "").replace(/\s+/g, " ").trim().slice(0, 64),
+    cpuCount: cpus.length,
+    memoryTotal: os.totalmem(),
+    memoryFree: os.freemem(),
+    diskFree,
+    diskTotal,
+    gpu,
+    loadAvg: Number(load) || 0
+  };
+}
+
+async function refreshCapacity({ force = false } = {}) {
+  if (!force && capacityCache.plan && Date.now() - capacityCache.at < CAPACITY_TTL) return capacityCache.plan;
+  state.browserUse.probing = true;
+  broadcast();
+  let plan;
+  try {
+    plan = gradeMachine(await probeMachine());
+  } catch (error) {
+    log(`!   could not measure this computer: ${error.message}`);
+    plan = gradeMachine({ cpuCount: 1, memoryTotal: 0, memoryFree: 0 });
+  }
+  capacityCache = { at: Date.now(), plan };
+  state.browserUse.plan = plan;
+  state.browserUse.checkedAt = plan.checkedAt;
+  state.browserUse.probing = false;
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  return plan;
+}
+
+function browserLiveSummary() {
+  return [...browserLive.values()].map(entry => {
+    const wc = entry.view.webContents;
+    let canGoBack = false;
+    let canGoForward = false;
+    try {
+      canGoBack = wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack();
+      canGoForward = wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward();
+    } catch {}
+    return {
+      id: entry.id,
+      name: entry.name,
+      url: wc.getURL() || entry.url || "",
+      title: wc.getTitle() || "",
+      loading: wc.isLoading(),
+      canGoBack,
+      canGoForward,
+      crashed: entry.crashed === true
+    };
+  });
+}
+
+function broadcastBrowser() {
+  state.browserUse.live = browserLiveSummary();
+  mainWindow?.webContents.send("browser:changed", state.browserUse);
+  broadcast();
+}
+
+function normalizeUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return BROWSER_START;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return text;
+  if (/^localhost(:\d+)?(\/|$)/i.test(text) || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/|$)/.test(text)) return `http://${text}`;
+  if (/^[^\s/]+\.[^\s/]{2,}/.test(text)) return `https://${text}`;
+  return `https://duckduckgo.com/?q=${encodeURIComponent(text)}`;
+}
+
+function wireBrowserDownloads(partition, id, name) {
+  if (browserWiredPartitions.has(partition)) return;
+  browserWiredPartitions.add(partition);
+  let ses;
+  try { ses = session.fromPartition(partition); } catch { return; }
+  try { ses.setDownloadPath(sessionsStore.downloadsFor(userData(), id)); } catch {}
+  ses.on("will-download", (_event, item) => {
+    const dir = sessionsStore.downloadsFor(userData(), id);
+    const target = uniquePath(dir, safeFileName(item.getFilename()));
+    item.setSavePath(target);
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: safeFileName(item.getFilename()),
+      path: target,
+      received: 0,
+      total: item.getTotalBytes() || 0,
+      state: "downloading",
+      at: Date.now(),
+      requested: item.getURL(),
+      speed: 0,
+      dir,
+      session: id,
+      sessionName: name || id
+    };
+    state.downloads.unshift(entry);
+    trimDownloads();
+    log(`↓   ${entry.name} — into the ${entry.sessionName} session folder`);
+    broadcastDownloads(true);
+    let lastAt = Date.now();
+    let lastBytes = 0;
+    item.on("updated", (_e, status) => {
+      const now = Date.now();
+      entry.received = item.getReceivedBytes();
+      entry.total = item.getTotalBytes() || entry.total;
+      if (now - lastAt > 400) {
+        entry.speed = Math.max(0, Math.round(((entry.received - lastBytes) / (now - lastAt)) * 1000));
+        lastAt = now;
+        lastBytes = entry.received;
+      }
+      if (status === "interrupted") {
+        entry.state = "failed";
+        entry.error = "The download was interrupted.";
+      } else if (status === "progressing") {
+        entry.state = "downloading";
+      }
+      broadcastDownloads();
+    });
+    item.once("done", (_e, status) => {
+      entry.received = item.getReceivedBytes();
+      entry.total = item.getTotalBytes() || entry.total;
+      entry.speed = 0;
+      if (status === "completed") {
+        entry.state = "done";
+        log(`✓   ${entry.name} downloaded into the ${entry.sessionName} session`);
+      } else if (status === "cancelled") {
+        entry.state = "cancelled";
+        log(`!   ${entry.name} was cancelled`);
+      } else {
+        entry.state = "failed";
+        entry.error = entry.error || "The download did not finish.";
+      }
+      state.browserUse.sessions = sessionsStore.listSessions(userData());
+      broadcastDownloads(true);
+      broadcast();
+    });
+  });
+}
+
+function wireBrowserWebContents(entry) {
+  const wc = entry.view.webContents;
+  const refresh = () => broadcastBrowser();
+  wc.on("did-start-loading", refresh);
+  wc.on("did-stop-loading", () => {
+    refresh();
+    const url = wc.getURL();
+    if (url && url !== BROWSER_BLANK) sessionsStore.touchSession(userData(), entry.id, { url });
+  });
+  wc.on("did-navigate", (_event, url) => {
+    entry.url = url;
+    entry.crashed = false;
+    sessionsStore.touchSession(userData(), entry.id, { url });
+    refresh();
+  });
+  wc.on("did-navigate-in-page", refresh);
+  wc.on("page-title-updated", refresh);
+  wc.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    entry.crashed = false;
+    log(`!   browser could not load ${url || "a page"} — ${description || code}`);
+    refresh();
+  });
+  wc.on("render-process-gone", (_event, details) => {
+    entry.crashed = true;
+    log(`!   a browser session stopped (${details?.reason || "unknown"}) — reload it to start it again`);
+    refresh();
+  });
+  // Somebody else's page does not get to open windows on this desktop. A link
+  // that asks for a new window is followed in the same session instead, so the
+  // visit stays inside the folder it belongs to.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) wc.loadURL(url);
+    else if (url) shell.openExternal(url).catch(() => {});
+    return { action: "deny" };
+  });
+}
+
+function applyBrowserBounds() {
+  for (const entry of browserLive.values()) {
+    try {
+      // Several sessions can be open at once, but only one is on screen. The
+      // rest keep their page alive, off-window, the way a background tab does.
+      const active = !browserBounds.activeId || browserBounds.activeId === entry.id;
+      if (!browserBounds.visible || !active || browserBounds.width < 80 || browserBounds.height < 80) entry.view.setVisible(false);
+      else {
+        entry.view.setVisible(true);
+        entry.view.setBounds({
+          x: Math.round(browserBounds.x),
+          y: Math.round(browserBounds.y),
+          width: Math.round(browserBounds.width),
+          height: Math.round(browserBounds.height)
+        });
+      }
+    } catch {}
+  }
+}
+
+async function openBrowserSession(rawId) {
+  const id = sessionsStore.safeId(rawId);
+  if (!id) return { ok: false, error: "That session folder does not exist." };
+  const existing = browserLive.get(id);
+  if (existing) return { ok: true, session: browserLiveSummary().find(item => item.id === id) };
+
+  const plan = await refreshCapacity();
+  const verdict = admitSession(plan, browserLive.size, os.freemem());
+  if (!verdict.ok) {
+    log(`!   browser session refused — ${verdict.reason}`);
+    return { ok: false, error: verdict.reason };
+  }
+  const record = sessionsStore.listSessions(userData()).find(item => item.id === id);
+  if (!record) return { ok: false, error: "That session folder is gone. Make a new one." };
+
+  const view = new WebContentsView({
+    webPreferences: {
+      partition: sessionsStore.partitionFor(id),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+      backgroundThrottling: plan.tier === "slow" || plan.tier === "medium"
     }
   });
+  try { view.setBackgroundColor("#0a0e1a"); } catch {}
+  const entry = { id, name: record.name, view, url: record.url || BROWSER_START, crashed: false };
+  browserLive.set(id, entry);
+
+  wireBrowserWebContents(entry);
+  wireBrowserDownloads(sessionsStore.partitionFor(id), id, record.name);
+
+  if (mainWindow) {
+    try { mainWindow.contentView.addChildView(view); } catch (error) { log(`!   could not attach the browser: ${error.message}`); }
+  }
+  applyBrowserBounds();
+  const first = record.url || BROWSER_START;
+  view.webContents.loadURL(normalizeUrl(first)).catch(error => {
+    log(`!   browser could not open ${first}: ${error.message}`);
+  });
+  sessionsStore.touchSession(userData(), id, { url: first });
+  log(`✓   browser session “${record.name}” open — ${plan.label.toLowerCase()} on this computer`);
+  broadcastBrowser();
+  return { ok: true, session: browserLiveSummary().find(item => item.id === id) };
+}
+
+function closeBrowserSession(rawId, reason = "") {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (!entry) return { ok: true };
+  browserLive.delete(id);
+  try {
+    const url = entry.view.webContents.getURL();
+    if (url && url !== BROWSER_BLANK) sessionsStore.touchSession(userData(), id, { url });
+  } catch {}
+  try { mainWindow?.contentView.removeChildView(entry.view); } catch {}
+  try { entry.view.webContents.close(); } catch {}
+  try { entry.view.webContents.destroy?.(); } catch {}
+  if (reason) log(`·   browser session “${entry.name}” closed — ${reason}`);
+  broadcastBrowser();
+  return { ok: true };
+}
+
+function closeAllBrowserSessions(reason) {
+  for (const id of [...browserLive.keys()]) closeBrowserSession(id, reason);
+}
+
+function browserAction(rawId, action, payload = {}) {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (!entry) return { ok: false, error: "That session is not open." };
+  const wc = entry.view.webContents;
+  try {
+    if (action === "navigate") {
+      const target = normalizeUrl(payload.url);
+      wc.loadURL(target).catch(error => log(`!   browser could not open ${target}: ${error.message}`));
+      return { ok: true };
+    }
+    if (action === "back") {
+      if (wc.navigationHistory?.canGoBack()) wc.navigationHistory.goBack();
+      else if (wc.canGoBack()) wc.goBack();
+      return { ok: true };
+    }
+    if (action === "forward") {
+      if (wc.navigationHistory?.canGoForward()) wc.navigationHistory.goForward();
+      else if (wc.canGoForward()) wc.goForward();
+      return { ok: true };
+    }
+    if (action === "reload") {
+      entry.crashed = false;
+      wc.reload();
+      return { ok: true };
+    }
+    if (action === "stop") {
+      wc.stop();
+      return { ok: true };
+    }
+    if (action === "devtools") {
+      wc.openDevTools({ mode: "detach" });
+      return { ok: true };
+    }
+    return { ok: false, error: "That is not something the browser does." };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+function createBrowserSession(name) {
+  const created = sessionsStore.createSession(userData(), name);
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  if (created.ok) log(`✓   session folder “${created.session.name}” made`);
+  return created;
+}
+
+function removeBrowserSession(rawId) {
+  const id = sessionsStore.safeId(rawId);
+  const entry = browserLive.get(id);
+  if (entry) return { ok: false, error: "Close this session before removing its folder." };
+  const removed = sessionsStore.removeSession(userData(), id);
+  state.browserUse.sessions = sessionsStore.listSessions(userData());
+  broadcast();
+  if (removed.ok) log("·   a session folder was removed");
+  return removed;
+}
+
+function openBrowserFolder(rawId) {
+  const dir = sessionsStore.folderFor(sessionsStore.sessionsRoot(userData()), rawId);
+  if (!dir || !fs.existsSync(dir)) return { ok: false, error: "That folder is gone." };
+  shell.openPath(dir);
+  return { ok: true };
+}
+
+// ── background (stealth) mode ──────────────────────────────────────────────
+// Hiding an app is normally "minimise to tray". This goes further, because the
+// reason to run a relay is that it should not be a thing on your screen:
+// no taskbar button, no Alt-Tab entry, optionally no tray icon, no window on
+// start — and a hotkey that brings it back.
+let stealthRecreatePending = false;
+
+function applyStealth({ recreate = false } = {}) {
+  const config = readConfig();
+  const stealth = config.stealth || {};
+  state.window.stealth = Boolean(stealth.enabled);
+
+  if (process.platform === "darwin") {
+    try { stealth.enabled ? app.dock.hide() : app.dock.show(); } catch {}
+  }
+  mainWindow?.setSkipTaskbar(Boolean(stealth.enabled && stealth.hideFromTaskbar));
+
+  // The tray icon is the usual way back, so hiding it is only offered together
+  // with a hotkey that still works.
+  if (stealth.enabled && stealth.hideTrayIcon) {
+    if (tray) { tray.destroy(); tray = null; }
+  } else if (!tray) {
+    createTray();
+  }
+
+  globalShortcut.unregisterAll();
+  if (stealth.enabled) {
+    try {
+      globalShortcut.register(stealth.hotkey || "CommandOrControl+Alt+V", () => showWindow());
+    } catch (error) {
+      log(`!   could not register the background hotkey: ${error.message}`);
+    }
+  }
+
+  const needsToolWindow = Boolean(stealth.enabled && stealth.hideFromAltTab && process.platform === "win32");
+  const hasToolWindow = mainWindow && mainWindow.isVisible !== undefined && mainWindow.__toolWindow === true;
+  if (recreate && mainWindow && needsToolWindow !== hasToolWindow) {
+    // The browser lives inside the window's view tree, so rebuilding the window
+    // would take every open session with it. Close them in order first, so the
+    // folders are saved rather than crashed out of.
+    closeAllBrowserSessions("the window was rebuilt");
+    stealthRecreatePending = true;
+    windowBounds = mainWindow.getBounds();
+    const wasVisible = mainWindow.isVisible();
+    const old = mainWindow;
+    mainWindow = null;
+    try { old.destroy(); } catch {}
+    createWindow({ show: wasVisible });
+    mainWindow.__toolWindow = needsToolWindow;
+    stealthRecreatePending = false;
+    log(`✓   background mode ${stealth.enabled ? "on" : "off"} — window rebuilt`);
+  }
+  broadcast();
+  return { ok: true, stealth: state.window.stealth };
 }
 
 function trayTooltip() {
@@ -736,11 +1872,16 @@ function updateTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: trayTooltip(), enabled: false },
     { type: "separator" },
-    { label: "Open Veyra", click: () => { mainWindow?.show(); mainWindow?.focus(); } },
+    { label: "Open Veyra", click: () => showWindow() },
     { label: state.running ? "Stop the relay" : "Start the relay", click: () => (state.running ? stopRelay() : startRelay()) },
-    { label: "Copy pairing link", enabled: Boolean(state.link), click: () => { if (state.link) require("electron").clipboard.writeText(state.link); } },
+    { label: "Copy pairing link", enabled: Boolean(state.link), click: () => { if (state.link) clipboard.writeText(state.link); } },
     { label: "Open downloads", click: () => shell.openPath(downloadsDir()) },
     { type: "separator" },
+    { label: "Background mode", type: "checkbox", checked: Boolean(readConfig().stealth?.enabled), click: () => {
+      const config = readConfig();
+      writeConfig({ stealth: { enabled: !config.stealth?.enabled } });
+      applyStealth({ recreate: true });
+    } },
     { label: "Quit", click: () => { quitting = true; stopRelay(); app.quit(); } }
   ]));
 }
@@ -748,7 +1889,7 @@ function updateTray() {
 function createTray() {
   const trayIcon = iconPath("tray.png") || iconPath("icon.png");
   tray = new Tray(trayIcon ? nativeImage.createFromPath(trayIcon) : nativeImage.createEmpty());
-  tray.on("click", () => { mainWindow?.show(); mainWindow?.focus(); });
+  tray.on("click", () => showWindow());
   updateTray();
 }
 
@@ -765,11 +1906,22 @@ function parseCredentials(input) {
 }
 
 function registerIpc() {
-  ipcMain.handle("app:state", () => ({ ...state, config: readConfig(), logs: state.logs.slice(-300), downloads: state.downloads }));
+  ipcMain.handle("app:state", () => ({
+    ...state,
+    config: readConfig(),
+    logs: state.logs.slice(-300),
+    downloads: state.downloads.map(publicDownload),
+    version: app.getVersion(),
+    platform: process.platform,
+    hostname: os.hostname(),
+    downloadsDir: downloadsDir(),
+    hotkeyLabel: hotkeyLabel(readConfig().stealth?.hotkey)
+  }));
   ipcMain.handle("app:logs", () => state.logs.slice(-400));
   ipcMain.handle("config:save", (_event, patch) => {
     const config = writeConfig(patch || {});
     if (patch && patch.startWithWindows !== undefined) applyLoginItem(config);
+    if (patch && patch.stealth !== undefined) applyStealth({ recreate: true });
     state.config = config;
     broadcast();
     return config;
@@ -786,15 +1938,17 @@ function registerIpc() {
   ipcMain.handle("relay:stop", () => stopRelay());
   ipcMain.handle("relay:restart", () => { stopRelay(); return startRelay(); });
   ipcMain.handle("relay:copy-link", () => {
-    if (state.link) require("electron").clipboard.writeText(state.link);
+    if (state.link) clipboard.writeText(state.link);
     return { ok: Boolean(state.link), link: state.link };
   });
   ipcMain.handle("shell:open-downloads", () => shell.openPath(downloadsDir()));
+  ipcMain.handle("shell:open-apps", () => shell.openPath(appsDir()));
   ipcMain.handle("shell:open-path", (_event, target) => {
     if (!target || !fs.existsSync(target)) return { ok: false, error: "That file is no longer there." };
     return { ok: true, error: shell.openPath(target) };
   });
   ipcMain.handle("shell:show-path", (_event, target) => { if (target) shell.showItemInFolder(target); return { ok: true }; });
+  ipcMain.handle("clipboard:write", (_event, text) => { clipboard.writeText(String(text || "")); return { ok: true }; });
   ipcMain.handle("browser:choose", async () => {
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: "Choose the browser the relay drives",
@@ -816,17 +1970,121 @@ function registerIpc() {
   ipcMain.handle("update:install", () => installUpdate());
   ipcMain.handle("update:open-page", () => { shell.openExternal(`https://github.com/${UPDATE_REPO}/releases/tag/${UPDATE_TAG}`); return { ok: true }; });
   ipcMain.handle("relay:machines", () => loadMachines());
+
   ipcMain.handle("downloads:fetch", (_event, url) => fetchFile(url));
-  ipcMain.handle("apps:list", () => {
-    const dir = downloadsDir();
+  ipcMain.handle("downloads:pause", (_event, id) => pauseDownload(id));
+  ipcMain.handle("downloads:resume", (_event, id) => resumeDownload(id));
+  ipcMain.handle("downloads:cancel", (_event, id) => cancelDownload(id));
+  ipcMain.handle("downloads:remove", (_event, id) => removeDownload(id));
+  ipcMain.handle("downloads:clear", () => clearFinishedDownloads());
+  ipcMain.handle("downloads:list", () => state.downloads.map(publicDownload));
+
+  ipcMain.handle("apps:list", () => listApps());
+  ipcMain.handle("apps:launch", (_event, target) => launchApp(target));
+  ipcMain.handle("apps:send", (_event, target) => sendToVeyra(target));
+
+  // The viewer window is separate and gets its own four verbs, so a page that
+  // happens to be open in it cannot reach the relay's controls.
+  ipcMain.handle("viewer:read", (_event, target) => {
+    if (!target || !fs.existsSync(target)) return { ok: false, error: "That file is no longer there." };
     try {
-      return fs.readdirSync(dir).map(name => {
-        const full = path.join(dir, name);
-        const stat = fs.statSync(full);
-        return { name, path: full, size: stat.size, at: stat.mtimeMs };
-      }).sort((a, b) => b.at - a.at).slice(0, 100);
-    } catch { return []; }
+      const stat = fs.statSync(target);
+      if (stat.size > 2 * 1024 * 1024) {
+        const full = fs.readFileSync(target, "utf8");
+        return { ok: true, text: full.slice(0, 2 * 1024 * 1024), size: stat.size, truncated: true };
+      }
+      return { ok: true, text: fs.readFileSync(target, "utf8"), size: stat.size, truncated: false };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
   });
+  ipcMain.handle("viewer:reveal", (_event, target) => { if (target) shell.showItemInFolder(target); return { ok: true }; });
+  ipcMain.handle("viewer:openExternal", async (_event, target) => {
+    if (!target || !fs.existsSync(target)) return { ok: false, error: "That file is no longer there." };
+    if (["exe", "msi", "bat", "cmd", "ps1"].includes(path.extname(target).slice(1).toLowerCase())) {
+      if (!confirmDangerous(target)) return { ok: false, error: "Cancelled." };
+    }
+    const error = await shell.openPath(target);
+    return error ? { ok: false, error } : { ok: true };
+  });
+  ipcMain.handle("viewer:send", (_event, target) => sendToVeyra(target));
+  ipcMain.handle("viewer:copy", (_event, text) => { clipboard.writeText(String(text || "")); return { ok: true }; });
+
+  // The browser: measure the machine, keep the folders, drive the view.
+  ipcMain.handle("capacity:probe", (_event, force) => refreshCapacity({ force: force === true }).then(plan => ({ ok: true, plan, sessions: state.browserUse.sessions })));
+  ipcMain.handle("sessions:list", async () => {
+    await refreshCapacity();
+    state.browserUse.sessions = sessionsStore.listSessions(userData());
+    broadcast();
+    return state.browserUse.sessions;
+  });
+  ipcMain.handle("sessions:create", (_event, name) => createBrowserSession(name));
+  ipcMain.handle("sessions:remove", (_event, id) => removeBrowserSession(id));
+  ipcMain.handle("sessions:folder", (_event, id) => openBrowserFolder(id));
+  ipcMain.handle("sessions:rename", (_event, id, name) => {
+    const clean = String(name || "").trim().slice(0, 48);
+    if (!clean) return { ok: false, error: "A session needs a name." };
+    sessionsStore.touchSession(userData(), id, { name: clean });
+    const entry = browserLive.get(sessionsStore.safeId(id));
+    if (entry) entry.name = clean;
+    state.browserUse.sessions = sessionsStore.listSessions(userData());
+    broadcastBrowser();
+    return { ok: true };
+  });
+  ipcMain.handle("browser:open", (_event, id) => openBrowserSession(id));
+  ipcMain.handle("browser:close", (_event, id) => closeBrowserSession(id, "closed from the window"));
+  ipcMain.handle("browser:navigate", (_event, id, url) => browserAction(id, "navigate", { url }));
+  ipcMain.handle("browser:back", (_event, id) => browserAction(id, "back"));
+  ipcMain.handle("browser:forward", (_event, id) => browserAction(id, "forward"));
+  ipcMain.handle("browser:reload", (_event, id) => browserAction(id, "reload"));
+  ipcMain.handle("browser:stop", (_event, id) => browserAction(id, "stop"));
+  ipcMain.handle("browser:devtools", (_event, id) => browserAction(id, "devtools"));
+  ipcMain.handle("browser:bounds", (_event, bounds) => {
+    if (!bounds || typeof bounds !== "object") return { ok: false };
+    if (bounds.id) {
+      browserBounds.activeId = sessionsStore.safeId(bounds.id);
+      state.browserUse.activeId = browserBounds.activeId;
+    }
+    browserBounds = {
+      x: Number(bounds.x) || 0,
+      y: Number(bounds.y) || 0,
+      width: Math.max(0, Number(bounds.width) || 0),
+      height: Math.max(0, Number(bounds.height) || 0),
+      visible: bounds.visible !== false,
+      activeId: browserBounds.activeId
+    };
+    applyBrowserBounds();
+    return { ok: true };
+  });
+  ipcMain.handle("browser:useState", () => state.browserUse);
+  ipcMain.handle("browser:active", (_event, id) => {
+    const clean = sessionsStore.safeId(id);
+    if (!browserLive.has(clean)) return { ok: false, error: "That session is not open." };
+    browserBounds.activeId = clean;
+    state.browserUse.activeId = clean;
+    applyBrowserBounds();
+    broadcastBrowser();
+    return { ok: true };
+  });
+
+  ipcMain.handle("vpn:list", () => loadVpn());
+  ipcMain.handle("vpn:connect", (_event, profileId) => connectVpn(profileId));
+  ipcMain.handle("vpn:disconnect", () => disconnectVpn());
+
+  ipcMain.handle("window:minimize", () => { mainWindow?.minimize(); return { ok: true }; });
+  ipcMain.handle("window:maximize", () => {
+    if (!mainWindow) return { ok: false };
+    if (mainWindow.isMaximized()) mainWindow.unmaximize(); else mainWindow.maximize();
+    return { ok: true, maximized: mainWindow.isMaximized() };
+  });
+  ipcMain.handle("window:hide", () => hideWindow());
+  ipcMain.handle("window:close", () => hideWindow());
+  ipcMain.handle("window:quit", () => { quitting = true; stopRelay(); app.quit(); return { ok: true }; });
+  ipcMain.handle("window:state", () => ({
+    maximized: Boolean(mainWindow?.isMaximized()),
+    visible: Boolean(mainWindow?.isVisible()),
+    stealth: Boolean(readConfig().stealth?.enabled)
+  }));
 }
 
 function applyLoginItem(config) {
@@ -843,7 +2101,7 @@ function applyLoginItem(config) {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => { mainWindow?.show(); mainWindow?.focus(); });
+  app.on("second-instance", () => { showWindow(); });
 
   app.whenReady().then(() => {
     app.setAppUserModelId("com.veyra.relay");
@@ -854,27 +2112,39 @@ if (!app.requestSingleInstanceLock()) {
     detectBrowser(config);
     applyLoginItem(config);
     registerIpc();
-    createSplash();
-    createWindow();
+    const quiet = process.argv.includes("--hidden") || Boolean(config.startHidden);
+    if (!quiet) createSplash();
+    createWindow({ show: false });
+    // Measure this computer once at start so the Browser tab opens with a
+    // verdict already in hand instead of a spinner.
+    refreshCapacity().catch(() => {});
+    mainWindow.__toolWindow = Boolean(config.stealth?.enabled && config.stealth?.hideFromAltTab && process.platform === "win32");
     createTray();
+    applyStealth();
+    mainWindow.once("ready-to-show", () => {
+      // Background mode is a promise that launching the app does not put a
+      // window on screen; the hotkey and the tray are how it comes back.
+      if (!quiet && !config.stealth?.enabled) mainWindow.show();
+    });
     watchDownloads();
-    if (process.argv.includes("--hidden") || config.startHidden) {
-      // Starting with Windows means starting quietly: the tray is the app at that
-      // point, and a window at login is a window nobody asked for.
-    }
+    watchVeyraDownloads();
     // Only a configured relay starts on its own; a fresh install opens the
     // window so the visitor can paste the command. Once paired, the relay is
     // running whenever the app is — "start it as soon as Veyra starts" — and it
     // keeps running through every session that ends.
-    if (config.code && config.secret) startRelay();
+    if (config.code && config.secret) {
+      startRelay();
+      loadVpn();
+    }
     loadMachines();
     setTimeout(() => checkForUpdate({ quiet: true }), 4000);
     setInterval(() => checkForUpdate({ quiet: true }), 6 * 60 * 60_000).unref?.();
     setInterval(() => loadMachines(), 60_000).unref?.();
   });
 
-  app.on("activate", () => { mainWindow?.show(); });
-  app.on("before-quit", () => { quitting = true; stopRelay(); });
+  app.on("activate", () => { showWindow(); });
+  app.on("before-quit", () => { quitting = true; closeAllBrowserSessions("the relay is quitting"); stopRelay(); });
+  app.on("will-quit", () => { globalShortcut.unregisterAll(); });
   app.on("window-all-closed", () => { /* the tray keeps the app alive */ });
 }
 

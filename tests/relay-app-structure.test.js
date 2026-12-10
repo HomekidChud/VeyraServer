@@ -20,6 +20,10 @@ const main = read("src/main.js");
 const preload = read("src/preload.js");
 const page = read("src/renderer/index.html");
 const renderer = read("src/renderer/app.js");
+const styles = read("src/renderer/styles.css");
+const viewer = read("src/renderer/viewer.js");
+const viewerPage = read("src/renderer/viewer.html");
+const server = fs.readFileSync(path.join(__dirname, "..", "src", "server.js"), "utf8");
 
 // ── it builds a real Windows program ──────────────────────────────────────
 assert.match(pkg.build.win.icon, /icon\.ico$/, "the Windows build has an icon of its own");
@@ -59,7 +63,7 @@ assert.match(page, /id="testBrowser"/, "Settings has the button");
 assert.match(main, /ipcMain\.handle\("downloads:fetch"/, "a link can be fetched on demand");
 assert.match(main, /function fetchFile\(/, "the fetch is a real stream with progress");
 assert.match(main, /"content-disposition"/, "the server's own filename is used when it gives one");
-assert.match(renderer, /savePath|data-open/, "a saved file can be opened from the app");
+assert.match(renderer, /data-act="open"/, "a saved file can be opened from the app");
 assert.match(page, /id="fetchUrl"/, "the Downloads view offers somewhere to paste a link");
 
 // ── the state the window shows is the relay's own words ───────────────────
@@ -67,5 +71,59 @@ for (const field of ["tunnel", "jobs", "renders", "drops", "recoveries", "bytes"
   assert.ok(new RegExp(`\\b${field}\\b`).test(main), `the app tracks ${field}`);
 }
 assert.match(main, /function parseLine/, "counters come from the relay's own output");
+
+// ── background mode: running without being an application ─────────────────
+// "Hide it in the background so the UI doesn't show, not even as an
+// application" is a set of separate Windows behaviours, and each one has to be
+// switched deliberately: no taskbar button, no Alt-Tab entry, optionally no
+// tray icon, and always a way back.
+assert.match(main, /skipTaskbar: Boolean\(/, "the window can leave the taskbar");
+assert.match(main, /type: "toolbar"/, "and leave Alt-Tab as a tool window on Windows");
+assert.match(main, /globalShortcut\.register\(/, "a global hotkey is what brings it back");
+assert.match(main, /hideWhenUnfocused/, "and it can hide itself when focus is lost");
+assert.match(page, /id="setHideTaskbar"/, "Settings exposes the taskbar switch");
+assert.match(page, /id="setHideAltTab"/, "Settings exposes the Alt-Tab switch");
+assert.match(page, /id="setHideTray"/, "Settings exposes the tray switch");
+assert.match(page, /id="setHotkey"/, "Settings exposes the way back");
+assert.match(renderer, /toggleStealth/, "the window can turn it on without a restart");
+
+// ── downloads are a queue, not one request ────────────────────────────────
+assert.match(main, /downloadConcurrency/, "several files can be in flight at once");
+assert.match(main, /ipcMain\.handle\("downloads:pause"/, "a download can be paused");
+assert.match(main, /ipcMain\.handle\("downloads:resume"/, "and resumed from where it stopped");
+assert.match(main, /ipcMain\.handle\("downloads:cancel"/, "and cancelled");
+assert.match(renderer, /data-filter/, "the list can be filtered");
+assert.match(page, /id="dlFilters"/, "Downloads has its filters");
+
+// ── the apps tab opens what was downloaded ────────────────────────────────
+assert.match(main, /function openViewer\(/, "a file opens in a window of its own");
+assert.match(main, /viewer\.html/, "that window is the viewer");
+assert.match(viewer, /kind === "video"/, "video plays inside it");
+assert.match(viewer, /kind === "text"/, "text is read rather than framed");
+assert.match(viewerPage, /Content-Security-Policy/, "and the viewer only loads local files");
+assert.match(main, /Expand-Archive/, "an archive can be unpacked into the apps folder");
+assert.match(renderer, /apps\.launch|window\.veyra\.launch/, "the grid launches what is listed");
+assert.match(page, /id="appGrid"/, "Apps has a grid");
+
+// ── sending a file back to Veyra ──────────────────────────────────────────
+assert.match(main, /x-veyra-relay-file/, "the app tells the server what it is uploading");
+assert.match(server, /app\.post\("\/api\/relay\/share"/, "the server accepts the handoff");
+assert.match(server, /app\.get\("\/r\/:id\/:name"/, "and serves it back at a link");
+assert.match(server, /SHARE_TTL_MS/, "shares expire instead of living forever");
+assert.match(renderer, /sendToVeyra/, "the window offers it per file");
+
+// ── VPN: list every exit, then ask yes or no ──────────────────────────────
+assert.match(main, /\/api\/relay\/vpn\?code=/, "the app asks this server which exits exist");
+assert.match(server, /app\.get\('\/api\/relay\/vpn'/, "the server answers with the catalogue");
+assert.match(server, /app\.post\('\/api\/relay\/vpn\/connect'/, "and can point the session at one");
+assert.match(server, /RELAY_NO_SESSION/, "a code with no live session is refused, not guessed at");
+assert.match(renderer, /Connect this to Veyra\?/, "the question is asked in words");
+assert.match(page, /id="modalYes"/, "with a Yes");
+assert.match(page, /id="modalNo"/, "and a No");
+
+// ── the window is styled as one thing, not six pages ──────────────────────
+assert.match(styles, /--color-ink:/, "the palette lives in one place");
+assert.match(styles, /prefers-reduced-motion/, "animation is optional");
+assert.match(styles, /@media \(max-width/, "and the layout narrows with the window");
 
 console.log("relay-app-structure: ok");

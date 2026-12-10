@@ -24,7 +24,7 @@ const relaySource = fs.readFileSync(path.join(__dirname, "..", "relay", "veyra-r
 const egressSource = fs.readFileSync(path.join(__dirname, "..", "src", "network", "device-egress.js"), "utf8");
 
 // The program has to claim the capability before the server may ask for it.
-assert.match(relaySource, /return "render,act";/,
+assert.match(relaySource, /caps\.push\("render", "act"\)/,
   "a relay with a browser must advertise that it can press pages too");
 assert.match(relaySource, /if \(job && job\.kind === "act"\) return actPage\(job\);/,
   "an act job has to reach the press engine");
