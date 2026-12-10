@@ -122,7 +122,7 @@ assert.match(page, /id="modalYes"/, "with a Yes");
 assert.match(page, /id="modalNo"/, "and a No");
 
 // ── the window is styled as one thing, not six pages ──────────────────────
-assert.match(styles, /--violet/, "the palette lives in one place");
+assert.match(styles, /--color-ink:/, "the palette lives in one place");
 assert.match(styles, /prefers-reduced-motion/, "animation is optional");
 assert.match(styles, /@media \(max-width/, "and the layout narrows with the window");
 

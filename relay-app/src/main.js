@@ -135,6 +135,9 @@ const state = {
   // The built-in browser: what this computer was judged able to carry, the
   // session folders on disk, and which of them are open right now.
   browserUse: { plan: null, sessions: [], live: [], activeId: "", checkedAt: 0, probing: false },
+  // The Veyra session this relay is currently holding, learned from the
+  // pairing code. Its folder is made here the moment it is known.
+  veyraSession: { id: "", name: "", code: "", at: 0, error: "" },
   // The app updates itself: a build that has to be found and downloaded by hand
   // is a build most people never take, and the relay only works as well as the
   // version running on the visitor's computer.
@@ -275,6 +278,61 @@ function parseLine(line) {
   if (link) { state.link = link[0]; broadcast(); }
 }
 
+// ── the session behind the pairing code ─────────────────────────────────────
+// A pairing code is not a person: the server knows which Veyra session that
+// code is holding, and hands it over to the machine that owns the secret. The
+// app then makes that session's folder itself, so nothing on this computer is
+// shared by accident and nobody has to type a name.
+let adoptTimer = null;
+let adopting = false;
+
+async function adoptVeyraSession() {
+  const config = readConfig();
+  if (!config.code || !config.secret || adopting) return null;
+  adopting = true;
+  try {
+    const url = new URL("/api/relay/session", config.server || DEFAULT_SERVER);
+    url.searchParams.set("code", config.code);
+    const response = await fetch(url, {
+      headers: { "x-veyra-relay-secret": config.secret, authorization: `Bearer ${config.secret}` },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    const body = await response.json();
+    const list = Array.isArray(body.sessions) ? body.sessions : [];
+    // Newest first: the session that just connected is the one to show.
+    list.sort((a, b) => (Number(b.lastUsed) || Number(b.createdAt) || 0) - (Number(a.lastUsed) || Number(a.createdAt) || 0));
+    if (!list.length) {
+      if (state.veyraSession.id) state.veyraSession = { id: "", name: "", code: config.code, at: Date.now(), error: "" };
+      broadcast();
+      return null;
+    }
+    const current = list[0];
+    const made = sessionsStore.ensureSession(userData(), { id: current.id, name: current.name, code: config.code });
+    if (!made.ok) throw new Error(made.error);
+    const changed = state.veyraSession.id !== made.session.id;
+    state.veyraSession = { id: made.session.id, name: made.session.name, code: config.code, at: Date.now(), error: "" };
+    if (made.created) log(`✓   made a folder for session ${made.session.name}`);
+    // The folder list in the window is refreshed by the same answer, so a
+    // session that arrives while the window is open appears without a reload.
+    state.browserUse = { ...state.browserUse, sessions: sessionsStore.listSessions(userData()) };
+    if (changed) { broadcast(); broadcastBrowser(); } else broadcast();
+    return made.session;
+  } catch (error) {
+    state.veyraSession = { ...state.veyraSession, error: String(error.message || error), at: Date.now() };
+    broadcast();
+    return null;
+  } finally {
+    adopting = false;
+  }
+}
+
+function watchVeyraSession() {
+  clearInterval(adoptTimer);
+  adoptTimer = setInterval(() => { if (state.running) adoptVeyraSession(); }, 30000);
+  setTimeout(() => adoptVeyraSession(), 1500);
+}
+
 function startRelay() {
   if (relay) return { ok: true, already: true };
   const config = readConfig();
@@ -289,7 +347,15 @@ function startRelay() {
   // runs the relay, so a machine with Veyra installed needs no second install.
   const browser = detectBrowser(config);
   relay = spawn(process.execPath, [script, ...relayArgs(config)], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", ...(browser ? { VEYRA_RELAY_CHROME: browser } : {}) },
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      // Where a download Veyra asks this computer to hold is written. It sits
+      // in the ordinary Downloads folder, not inside the app, so a file is
+      // where the person would look for it after closing Veyra.
+      VEYRA_DOWNLOAD_DIR: path.join(app.getPath("downloads"), "Veyra"),
+      ...(browser ? { VEYRA_RELAY_CHROME: browser } : {})
+    },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true
   });
@@ -324,10 +390,13 @@ function startRelay() {
     }
   });
   notify("Veyra Relay is running", "Pages that refuse Veyra now come through this computer.");
+  watchVeyraSession();
   return { ok: true };
 }
 
 function stopRelay() {
+  clearInterval(adoptTimer);
+  adoptTimer = null;
   if (!relay) return { ok: true };
   const child = relay;
   relay = null;
@@ -459,6 +528,63 @@ function uniquePath(dir, name) {
   let index = 2;
   while (fs.existsSync(target)) target = path.join(dir, `${base} (${index += 1})${ext}`);
   return target;
+}
+
+// ── files Veyra asked this computer to keep ────────────────────────────────
+// A download started in Veyra is written by the relay into a folder in this
+// computer's own Downloads. The window watches that folder, so the file appears
+// in the list the moment it lands — with the same Open, Show and Send actions as
+// anything this app fetched itself.
+let veyraWatch = null;
+const veyraSeen = new Set();
+
+function veyraDownloadDir() {
+  return path.join(app.getPath("downloads"), "Veyra");
+}
+
+function scanVeyraDownloads() {
+  const dir = veyraDownloadDir();
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  let added = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.endsWith(".part")) continue;
+    const full = path.join(dir, entry.name);
+    if (veyraSeen.has(full) || state.downloads.some(item => item.path === full)) continue;
+    let stats;
+    try { stats = fs.statSync(full); } catch { continue; }
+    veyraSeen.add(full);
+    state.downloads.unshift({
+      id: `veyra-${stats.mtimeMs}-${entry.name}`,
+      name: entry.name,
+      path: full,
+      received: stats.size,
+      total: stats.size,
+      state: "done",
+      at: stats.mtimeMs,
+      speed: 0,
+      dir,
+      requested: "",
+      sessionName: "Veyra"
+    });
+    added += 1;
+  }
+  if (!added) return;
+  trimDownloads();
+  broadcastDownloads(true);
+  broadcast();
+  log(added === 1 ? "↓   a file from Veyra landed in this computer's Downloads" : `↓   ${added} files from Veyra landed in this computer's Downloads`);
+}
+
+function watchVeyraDownloads() {
+  if (veyraWatch) return;
+  const dir = veyraDownloadDir();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return; }
+  scanVeyraDownloads();
+  try {
+    veyraWatch = fs.watch(dir, { persistent: false }, () => setTimeout(scanVeyraDownloads, 500));
+    veyraWatch.on("error", () => { try { veyraWatch.close(); } catch {} veyraWatch = null; });
+  } catch {}
 }
 
 function publicDownload(entry) {
@@ -2001,6 +2127,7 @@ if (!app.requestSingleInstanceLock()) {
       if (!quiet && !config.stealth?.enabled) mainWindow.show();
     });
     watchDownloads();
+    watchVeyraDownloads();
     // Only a configured relay starts on its own; a fresh install opens the
     // window so the visitor can paste the command. Once paired, the relay is
     // running whenever the app is — "start it as soon as Veyra starts" — and it

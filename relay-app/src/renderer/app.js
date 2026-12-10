@@ -76,7 +76,7 @@ function toast(title, body = "", tone = "") {
   const host = $("#toasts");
   const node = document.createElement("div");
   node.className = `toast ${tone}`.trim();
-  node.innerHTML = `<span class="tDot"></span><div><strong>${escapeHtml(title)}</strong>${body ? `<span>${escapeHtml(body)}</span>` : ""}</div>`;
+  node.innerHTML = `<div><strong>${escapeHtml(title)}</strong>${body ? `<span>${escapeHtml(body)}</span>` : ""}</div>`;
   host.appendChild(node);
   setTimeout(() => {
     node.classList.add("out");
@@ -170,10 +170,9 @@ function renderStatus(next) {
   $("#tbState").className = `chip ${live ? "isGood" : running ? "isWarn" : ""}`;
   $("#tbStateText").textContent = stateText;
 
-  $("#brandDot").className = `dot ${live ? "on" : running ? "warn" : ""}`;
   $("#railFoot").textContent = running
     ? next.waitingForSession ? "Waiting for a session" : tunnel === "open" ? "Connected" : "Reconnecting"
-    : paired ? "Paired · stopped" : "Not paired";
+    : paired ? "Paired, stopped" : "Not paired";
 
   $("#headline").textContent = running
     ? next.waitingForSession
@@ -181,18 +180,13 @@ function renderStatus(next) {
       : tunnel === "open" ? "Pages that refuse Veyra come through this computer." : "The link dropped; reconnecting."
     : paired ? "Stopped. Start it to carry pages again." : "Paste the command from Veyra to pair this computer.";
 
-  const circumference = 553;
-  const ratio = running ? (live ? 0.92 : 0.38) : 0.04;
-  $("#gaugeArc").setAttribute("stroke-dasharray", `${(circumference * ratio).toFixed(1)} ${circumference}`);
-  $(".gaugeGlow")?.setAttribute("stroke-dasharray", `${(circumference * ratio).toFixed(1)} ${circumference}`);
-  $("#gauge").classList.toggle("isLive", live);
   $("#heroCard").classList.toggle("isLive", live);
 
   const tunnelText = running ? (tunnel === "open" ? "Connected" : "Reconnecting") : "Stopped";
   $("#sTunnel").textContent = tunnelText;
-  $("#gaugeLabel").textContent = live ? "Tunnel open" : running ? "Tunnel" : "Relay";
-  $("#gaugeMeta").textContent = running ? (next.waitingForSession ? "no session yet" : live ? "relaying now" : "reconnecting") : "not running";
-  $("#heroDot").className = `pulseDot ${live ? "on" : ""}`;
+  $("#stateNote").textContent = running
+    ? next.waitingForSession ? "waiting for a session" : live ? "relaying now" : "reconnecting"
+    : paired ? "paired, not running" : "not running";
 
   $("#sJobs").textContent = String(next.jobs || 0);
   $("#sRenders").textContent = String(next.renders || 0);
@@ -209,7 +203,7 @@ function renderStatus(next) {
   $("#waiting").hidden = !(running && next.waitingForSession);
   const browserFound = Boolean(next.browser && next.browser.found);
   $("#noBrowser").hidden = browserFound || !paired;
-  $("#lastJob").textContent = next.lastJob ? `${next.lastJob} · ${ago(next.lastJobAt)}` : "No job yet.";
+  $("#lastJob").textContent = next.lastJob ? `Last job: ${next.lastJob}, ${ago(next.lastJobAt)}` : "No job yet.";
 
   const browserName = next.browser && next.browser.found ? String(next.browser.found).split(/[\\/]/).pop() : "Not found";
   $("#browserMini").textContent = browserName;
@@ -222,7 +216,7 @@ function renderStatus(next) {
   $("#stealthLabel").textContent = stealth ? "Hidden" : "Visible";
   $("#railQuietSwitch").className = `switch ${stealth ? "isOn" : ""}`;
   $("#railQuietTitle").textContent = stealth ? "Hidden in background" : "Background mode";
-  $("#railQuietHint").textContent = stealth ? `${next.hotkeyLabel || "Ctrl + Alt + V"} returns` : "No window, no taskbar";
+  $("#railQuietHint").textContent = stealth ? `${next.hotkeyLabel || "Ctrl + Alt + V"} returns` : "No taskbar button";
   $("#stealthStateTag").textContent = stealth ? "On" : "Off";
   $("#stealthOptions").classList.toggle("isOff", !stealth);
 
@@ -269,7 +263,7 @@ function renderMachines(machines) {
       machine.browser,
       test ? (test.ok ? `browser passed in ${(test.ms / 1000).toFixed(1)}s` : `browser failed${test.error ? ` — ${test.error}` : ""}`) : "",
       `seen ${ago(Date.now() - (machine.lastSeenMs || 0))}`
-    ].filter(Boolean).join(" · ");
+    ].filter(Boolean).join(", ");
     return `
       <div class="machine">
         <span class="dot ${canRender ? "on" : "warn"}"></span>
@@ -330,7 +324,7 @@ function downloadRow(entry) {
       <div class="dlProgress">
         ${active && !entry.total
           ? '<div class="progress indeterminate"><span></span></div>'
-          : `<div class="progress"><span style="width:${done ? 100 : percent}%"></span></div>`}
+          : `<div class="progress"><span style="--fill:${(done ? 1 : percent / 100).toFixed(3)}"></span></div>`}
         <div class="progMeta"><span>${done ? "100%" : entry.total ? `${percent}%` : active ? "…" : ""}</span><span>${escapeHtml(eta ? `${eta} left` : "")}</span></div>
       </div>
       <div class="dlSize">${bytes(entry.total || entry.received)}</div>
@@ -377,7 +371,7 @@ function appCard(app) {
         <span class="appGlyph ${kindClass(app.kind)}">${escapeHtml(glyph)}</span>
         <div class="appMeta">
           <div class="appName" title="${escapeHtml(app.name)}">${escapeHtml(app.name)}</div>
-          <div class="appSub">${escapeHtml(app.kind)} · ${bytes(app.size)} · ${ago(app.at)}</div>
+          <div class="appSub">${escapeHtml(app.kind)}, ${bytes(app.size)}, ${ago(app.at)}</div>
         </div>
       </div>
       <div class="appActions">
@@ -432,7 +426,7 @@ function renderVpn(vpn) {
         <span class="vpnFlag">${escapeHtml(region)}</span>
         <div class="vpnInfo">
           <div class="vpnName">${escapeHtml(profile.name || profile.id)} ${isConnected ? '<span class="vpnBadge">in use</span>' : ""}</div>
-          <div class="vpnMeta">${bits.map(bit => `<span><b>${escapeHtml(bit)}</b></span>`).join(" · ")}</div>
+          <div class="vpnMeta">${bits.map(bit => `<span><b>${escapeHtml(bit)}</b></span>`).join("")}</div>
         </div>
         <span class="vpnDot ${isConnected ? "on" : health.healthy === false ? "warn" : ""}"></span>
         ${isConnected
@@ -487,6 +481,10 @@ async function disconnectVpn() {
 const TIER_WORDS = { superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", blocked: "Don't load" };
 
 let browserUse = { plan: null, sessions: [], live: [], activeId: "" };
+// The folder Veyra's own pairing code owns. It is made from that code, so the
+// window can say "this one is the session you are in Veyra with" instead of
+// leaving the person to guess which of several folders is theirs.
+let veyraSession = { id: "", name: "", error: "" };
 let activeSession = "";
 let surfaceSuspended = false;
 let boundsQueued = false;
@@ -526,14 +524,14 @@ function renderCapacity(plan) {
   const diskShare = machine.diskTotal ? Math.round((machine.diskFree / machine.diskTotal) * 100) : 0;
 
   $("#capLed").textContent = plan
-    ? `${machine.cores} cores · ${bytes(machine.memoryFree)} free · checked ${ago(plan.checkedAt) || "now"}`
+    ? `${machine.cores} cores, ${bytes(machine.memoryFree)} free, checked ${ago(plan.checkedAt) || "now"}`
     : "reading this computer";
   $("#capCores").textContent = plan ? `${machine.cores} ${machine.cores === 1 ? "core" : "cores"}` : "—";
   $("#capRam").textContent = plan ? `${bytes(machine.memoryFree)} free` : "—";
   $("#capDisk").textContent = plan ? (machine.diskFree ? `${bytes(machine.diskFree)} free` : "unknown") : "—";
   $("#capGpu").textContent = plan ? (machine.gpu && machine.gpu !== "unknown" ? machine.gpu : "not reported") : "—";
 
-  $("#capCoresBar").style.setProperty("--fill", `${Math.min(100, (machine.cores || 0) * 7)}%`);
+  $("#capCoresBar").style.setProperty("--fill", (Math.min(100, (machine.cores || 0) * 7) / 100).toFixed(3));
   $("#capRamBar").style.setProperty("--fill", `${Math.min(100, freeShare)}%`);
   $("#capDiskBar").style.setProperty("--fill", `${Math.min(100, Math.max(0, diskShare))}%`);
   $("#capGpuBar").style.setProperty("--fill", machine.gpu && machine.gpu !== "unknown" ? "100%" : "8%");
@@ -551,7 +549,7 @@ function renderCapacity(plan) {
     return;
   }
   $("#capLimits").textContent = plan.maxSessions
-    ? `Up to ${plan.maxSessions} session${plan.maxSessions === 1 ? "" : "s"} at once · about ${plan.memoryPerSessionMB} MB each · ${plan.cacheMB} MB cache`
+    ? `Up to ${plan.maxSessions} session${plan.maxSessions === 1 ? "" : "s"} at once, about ${plan.memoryPerSessionMB} MB each, ${plan.cacheMB} MB cache`
     : "No browser sessions on this computer";
   $("#capVerdict").textContent = `score ${plan.score}/100`;
   $("#brTierChip").textContent = TIER_WORDS[plan.tier] || "Fast";
@@ -569,7 +567,7 @@ function renderSessions() {
     ? "This computer is not rated for Chromium"
     : full ? "Every browser slot is in use — close one first" : "";
   $("#sessionTally").textContent = sessions.length
-    ? `${live.size} open · ${sessions.length} folder${sessions.length === 1 ? "" : "s"}`
+    ? `${live.size} open, ${sessions.length} folder${sessions.length === 1 ? "" : "s"}`
     : "";
 
   $("#sessionGrid").innerHTML = sessions.map(session => {
@@ -582,6 +580,7 @@ function renderSessions() {
             <strong>${escapeHtml(session.name)}</strong>
             <span title="${escapeHtml(session.folder)}">${escapeHtml(shortPath(session.folder))}</span>
           </div>
+          ${session.id && session.id === veyraSession.id ? '<span class="sessLink" title="This folder is the session your Veyra account is paired with">Veyra</span>' : ""}
           ${open ? '<span class="sessLive"><i></i>open</span>' : ""}
         </div>
         <div class="sessStats">
@@ -626,9 +625,9 @@ function renderStage() {
   $("#brLoader").hidden = Boolean(url);
   if (entry.loading) {
     $("#brProgress").style.opacity = "1";
-    $("#brProgress i").style.width = "64%";
+    $("#brProgress i").style.transform = "scaleX(0.64)";
   } else {
-    $("#brProgress i").style.width = "100%";
+    $("#brProgress i").style.transform = "scaleX(1)";
     $("#brProgress").style.opacity = "0";
   }
 }
@@ -1233,32 +1232,60 @@ async function hydrate() {
   if (next.vpn) renderVpn(next.vpn);
   if (next.browserUse) renderBrowserUse(next.browserUse);
   else await refreshBrowserUse();
+  // Which folder the pairing code owns, so the card that belongs to the person
+  // in Veyra says so.
+  if (next.veyraSession) {
+    const linked = next.veyraSession;
+    const id = linked.id || "";
+    if (id !== veyraSession.id || (linked.error || "") !== veyraSession.error) {
+      veyraSession = { id, name: linked.name || "", error: linked.error || "" };
+      renderSessions();
+    }
+  }
   if (!snapshot?.machines?.length) refreshMachines();
 }
 
-window.veyra.onState(payload => {
-  // The main process blanks `logs` and `downloads` when it broadcasts whole
-  // state, so drop those keys instead of letting them wipe what is on screen.
-  const clean = Object.fromEntries(Object.entries(payload || {}).filter(([, value]) => value !== undefined));
-  snapshot = { ...(snapshot || {}), ...clean };
-  renderStatus(clean);
-  if (payload.vpn) renderVpn(payload.vpn);
-  if (payload.browserUse) renderBrowserUse(payload.browserUse);
-});
+// The window is only useful with the app behind it; a plain browser tab shows
+// the layout and says so instead of throwing on every missing bridge call.
+const standalone = !window.veyra;
+if (standalone) {
+  const idle = { ok: false, found: "", plan: null, sessions: [], live: [], profiles: [], machines: [], logs: [], downloads: [], apps: [], available: false };
+  window.veyra = new Proxy({}, { get: () => async () => idle });
+}
+const host = window.veyra;
 
-window.veyra.onBrowser(payload => renderBrowserUse(payload));
+if (standalone) {
+  document.documentElement.dataset.host = "none";
+  const note = document.createElement("p");
+  note.className = "hint standaloneNote";
+  note.textContent = "This screen is drawn by the Veyra relay app. Nothing here is live without it.";
+  $(".view[data-view=overview] .head > div")?.append(note);
+  bind();
+} else {
+  host.onState(payload => {
+    // The main process blanks `logs` and `downloads` when it broadcasts whole
+    // state, so drop those keys instead of letting them wipe what is on screen.
+    const clean = Object.fromEntries(Object.entries(payload || {}).filter(([, value]) => value !== undefined));
+    snapshot = { ...(snapshot || {}), ...clean };
+    renderStatus(clean);
+    if (payload.vpn) renderVpn(payload.vpn);
+    if (payload.browserUse) renderBrowserUse(payload.browserUse);
+  });
 
-window.veyra.onLog(entry => {
-  if (!snapshot) snapshot = { logs: [] };
-  snapshot.logs = [...(snapshot.logs || []), entry].slice(-400);
-  if ($(".view[data-view=log]").classList.contains("isOn")) renderLogs();
-});
+  host.onBrowser(payload => renderBrowserUse(payload));
 
-window.veyra.onDownloads(list => {
-  downloads = Array.isArray(list) ? list : [];
-  renderDownloads();
-});
+  host.onLog(entry => {
+    if (!snapshot) snapshot = { logs: [] };
+    snapshot.logs = [...(snapshot.logs || []), entry].slice(-400);
+    if ($(".view[data-view=log]").classList.contains("isOn")) renderLogs();
+  });
 
-bind();
-hydrate();
-setInterval(() => { if (snapshot?.lastJobAt) renderStatus(snapshot); }, 15000);
+  host.onDownloads(list => {
+    downloads = Array.isArray(list) ? list : [];
+    renderDownloads();
+  });
+
+  bind();
+  hydrate();
+  setInterval(() => { if (snapshot?.lastJobAt) renderStatus(snapshot); }, 15000);
+}

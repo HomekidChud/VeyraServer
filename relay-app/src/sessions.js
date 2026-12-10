@@ -130,6 +130,49 @@ function createSession(userData, name) {
   return { ok: true, session: describe(root, id) };
 }
 
+/**
+ * A folder for a session that is already paired to Veyra.
+ *
+ * The pairing command carries a code, and the server knows which Veyra
+ * session that code is holding. The app asks for it and makes the folder
+ * itself, so a person who paired this computer never has to name anything:
+ * their downloads, profile and history are already separate from the next
+ * person's the moment they connect.
+ *
+ * It is idempotent on purpose. Every relay restart asks again, and a session
+ * that already has a folder keeps it, its files and its name.
+ */
+function ensureSession(userData, { id, name, code } = {}) {
+  const clean = safeId(id);
+  if (!clean) return { ok: false, error: "A session id is needed to make a folder." };
+  const root = ensureDir(sessionsRoot(userData));
+  const dir = folderFor(root, clean);
+  const existing = fs.existsSync(dir) ? readSession(dir) : null;
+  if (existing) {
+    const patched = touchSession(userData, clean, code ? { code: String(code).slice(0, 32) } : {});
+    return { ok: true, created: false, session: patched };
+  }
+  if (listSessions(userData).length >= MAX_SESSIONS) {
+    return { ok: false, error: `This computer already has ${MAX_SESSIONS} session folders. Remove one before another session can land here.` };
+  }
+  ensureDir(dir);
+  ensureDir(path.join(dir, "Downloads"));
+  ensureDir(path.join(dir, "Notes"));
+  const now = Date.now();
+  const label = String(name || "").trim().slice(0, 48) || `Veyra ${clean.replace(/^s-/, "").slice(0, 6).toUpperCase()}`;
+  const record = {
+    id: clean,
+    name: label,
+    createdAt: now,
+    lastUsedAt: now,
+    url: "",
+    origin: "veyra",
+    code: code ? String(code).slice(0, 32) : ""
+  };
+  writeSession(dir, record);
+  return { ok: true, created: true, session: describe(root, clean) };
+}
+
 function touchSession(userData, id, patch = {}) {
   const dir = folderFor(sessionsRoot(userData), id);
   if (!dir || !fs.existsSync(dir)) return null;
@@ -165,6 +208,7 @@ module.exports = {
   partitionFor,
   listSessions,
   createSession,
+  ensureSession,
   touchSession,
   removeSession,
   downloadsFor,

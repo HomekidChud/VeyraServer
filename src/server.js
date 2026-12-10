@@ -809,6 +809,70 @@ app.get('/api/relay/status', async (req, res) => {
   });
 });
 
+// Work Veyra hands to the computer.
+//
+// The relay stopped being only a way around a blocked page. A file the visitor
+// downloads in Veyra lands in a folder on their own machine, and an app they
+// ask to open opens there and reports back — the browser, the disk and the
+// programs all live on the computer, and Veyra drives them through the relay
+// instead of keeping a second copy of everything in the cloud.
+app.post('/api/relay/task', express.json({ limit: '16kb' }), async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code || req.body?.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  const kind = String(req.body?.kind || '').toLowerCase();
+  try {
+    if (kind === 'download') {
+      const url = String(req.body?.url || '');
+      if (!url) return respondError(res, 400, 'A download needs an address.', 'DOWNLOAD_URL_REQUIRED');
+      await assertPublicUrl(url);
+      // The name is a name, not a path: anything that could climb out of the
+      // folder is stripped before it is sent, so a download can never overwrite
+      // a file the relay was not asked to touch.
+      const raw = String(req.body?.name || '').split(/[\\/]/).pop() || '';
+      const name = raw.replace(/[^\w.\- ()]/g, '').replace(/^\.+/, '').slice(0, 120);
+      const result = await deviceEgress.act(verdict.code, { kind: 'download', url, name, sessionId: verdict.sid || '' });
+      return res.json({ ok: true, ...result });
+    }
+    if (kind === 'open') {
+      const target = String(req.body?.path || '');
+      if (!target) return respondError(res, 400, 'Say which file to open.', 'OPEN_PATH_REQUIRED');
+      const result = await deviceEgress.act(verdict.code, { kind: 'open', path: target, sessionId: verdict.sid || '' });
+      return res.json({ ok: true, ...result });
+    }
+    return respondError(res, 400, 'That is not something the relay can run.', 'RELAY_TASK_UNKNOWN');
+  } catch (error) {
+    return respondError(res, error.status || 502, error.message || 'The relay could not finish that.', error.code || 'RELAY_TASK_FAILED');
+  }
+});
+
+// Which Veyra session this pairing code is holding.
+//
+// A pairing code belongs to a person's Veyra session, not to a machine: the
+// relay app asks this once it is paired and makes that session's own folder on
+// the computer — its downloads, its browser profile, its history. Nothing is
+// shared between two people using the same relay, and nobody has to invent a
+// folder name. Only the holder of the pairing secret gets an answer.
+app.get('/api/relay/session', async (req, res) => {
+  const verdict = await relayAccessFor(req.query.code, req);
+  if (!verdict.ok) return refuseRelay(res, verdict);
+  noteRelayLiveness(verdict);
+  res.setHeader('cache-control', 'no-store');
+  const sessions = deviceEgress.sessionsForCode(verdict.code).map(sid => {
+    const rec = sessionManager.peek(sid);
+    return {
+      id: sid,
+      createdAt: Number(rec?.createdAt) || 0,
+      lastUsed: Number(rec?.lastUsed) || 0,
+      requests: Number(rec?.requests) || 0,
+      live: !!rec
+    };
+  }).filter(item => item.live);
+  sessions.sort((a, b) => b.lastUsed - a.lastUsed);
+  res.json({ ok: true, code: verdict.code, sessions, now: Date.now() });
+});
+
 // A machine saying whether its browser can actually render. The relay learns
 // this the hard way — the first page that needs a browser — and until now that
 // knowledge lived only on the machine. With two computers paired to one code it

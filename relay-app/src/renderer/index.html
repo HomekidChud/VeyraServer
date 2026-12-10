@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; media-src 'self' file:; font-src 'self'" />
-  <title>Veyra</title>
+  <title>Veyra relay</title>
+  <meta name="description" content="Veyra relay turns this computer into the machine that fetches, opens and browses for Veyra." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -39,16 +40,8 @@
   </svg>
 
   <div class="appShell">
-    <div class="aurora" aria-hidden="true">
-      <span class="blob blobA"></span>
-      <span class="blob blobB"></span>
-      <span class="blob blobC"></span>
-      <span class="grid"></span>
-      <span class="grain"></span>
-      <span class="vignette"></span>
-    </div>
 
-    <header class="titlebar">
+    <header class="appBar">
       <div class="tbBrand">
         <span class="mark"><span>V</span></span>
         <span class="tbName">Veyra</span>
@@ -57,15 +50,15 @@
       </div>
       <div class="tbDrag"></div>
       <div class="tbStatus">
-        <span class="chip" id="tbState"><span class="chipDot"></span><span id="tbStateText">Stopped</span></span>
-        <button class="chip chipButton" id="stealthToggle" title="Background mode — hide the window, the taskbar button and the tray icon">
-          <svg><use href="#i-eye-off"/></svg><span id="stealthLabel">Visible</span>
+        <span class="chip" id="tbState"><span id="tbStateText">Stopped</span></span>
+        <button class="chip chipButton" id="stealthToggle" title="Background mode: hide the window, the taskbar button and the tray icon">
+          <svg aria-hidden="true"><use href="#i-eye-off"/></svg><span id="stealthLabel">Visible</span>
         </button>
       </div>
       <div class="tbActions">
-        <button class="winBtn" id="winMin" aria-label="Minimise"><svg><use href="#i-minus"/></svg></button>
-        <button class="winBtn" id="winMax" aria-label="Maximise"><svg><use href="#i-square"/></svg></button>
-        <button class="winBtn winClose" id="winClose" aria-label="Hide to background"><svg><use href="#i-x"/></svg></button>
+        <button class="winBtn" id="winMin" aria-label="Minimise"><svg aria-hidden="true"><use href="#i-minus"/></svg></button>
+        <button class="winBtn" id="winMax" aria-label="Maximise"><svg aria-hidden="true"><use href="#i-square"/></svg></button>
+        <button class="winBtn winClose" id="winClose" aria-label="Hide to background"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
     </header>
 
@@ -73,41 +66,40 @@
       <aside class="rail">
         <nav class="nav">
           <button class="navItem isOn" data-view="overview">
-            <svg><use href="#i-pulse"/></svg><span>Overview</span><em>1</em>
+            <svg aria-hidden="true"><use href="#i-pulse"/></svg><span>Relay</span><em>1</em>
           </button>
           <button class="navItem" data-view="browser">
-            <svg><use href="#i-globe"/></svg><span>Browser</span><em>2</em>
+            <svg aria-hidden="true"><use href="#i-globe"/></svg><span>Browser</span><em>2</em>
           </button>
           <button class="navItem" data-view="downloads">
-            <svg><use href="#i-download"/></svg><span>Downloads</span><em>3</em><b class="navCount" id="navDlCount" hidden>0</b>
+            <svg aria-hidden="true"><use href="#i-download"/></svg><span>Downloads</span><em>3</em><b class="navCount" id="navDlCount" hidden>0</b>
           </button>
           <button class="navItem" data-view="apps">
-            <svg><use href="#i-grid"/></svg><span>Apps</span><em>4</em>
+            <svg aria-hidden="true"><use href="#i-grid"/></svg><span>Apps</span><em>4</em>
           </button>
           <button class="navItem" data-view="vpn">
-            <svg><use href="#i-globe"/></svg><span>VPN exits</span><em>5</em><b class="navCount" id="navVpnCount" hidden>0</b>
+            <svg aria-hidden="true"><use href="#i-globe"/></svg><span>VPN exits</span><em>5</em><b class="navCount" id="navVpnCount" hidden>0</b>
           </button>
           <button class="navItem" data-view="log">
-            <svg><use href="#i-terminal"/></svg><span>Log</span><em>6</em>
+            <svg aria-hidden="true"><use href="#i-terminal"/></svg><span>Log</span><em>6</em>
           </button>
           <button class="navItem" data-view="settings">
-            <svg><use href="#i-sliders"/></svg><span>Settings</span><em>7</em>
+            <svg aria-hidden="true"><use href="#i-sliders"/></svg><span>Settings</span><em>7</em>
           </button>
         </nav>
 
         <div class="railSpacer"></div>
 
-        <button class="railCard" id="railQuiet">
-          <span class="railCardIcon"><svg><use href="#i-lock"/></svg></span>
-          <span class="railCardText">
+        <button class="railQuiet" id="railQuiet">
+          <svg aria-hidden="true"><use href="#i-lock"/></svg>
+          <span class="railQuietText">
             <strong id="railQuietTitle">Background mode</strong>
-            <small id="railQuietHint">Ctrl + Alt + V returns</small>
+            <small id="railQuietHint">No taskbar button</small>
           </span>
-          <span class="switch" id="railQuietSwitch"><span></span></span>
+          <span class="switch" id="railQuietSwitch"><i></i></span>
         </button>
 
         <div class="railFoot">
-          <span class="dot" id="brandDot"></span>
           <span id="railFoot">Not paired</span>
           <span class="railVersion" id="railVersion"></span>
         </div>
@@ -118,73 +110,36 @@
         <section class="view isOn" data-view="overview">
           <header class="head">
             <div>
-              <p class="eyebrow">This computer</p>
               <h1>Relay</h1>
               <p class="sub" id="headline">Stopped.</p>
             </div>
             <div class="headActions">
-              <button class="btn ghost" id="copyLink"><svg><use href="#i-copy"/></svg>Pairing link</button>
-              <button class="btn primary" id="toggleBtn"><svg><use href="#i-play"/></svg><span>Start</span></button>
+              <button class="btn ghost" id="copyLink"><svg aria-hidden="true"><use href="#i-copy"/></svg>Pairing link</button>
+              <button class="btn primary" id="toggleBtn"><svg aria-hidden="true"><use href="#i-play"/></svg><span>Start</span></button>
             </div>
           </header>
 
-          <div class="heroCard" id="heroCard">
-            <div class="heroGlow"></div>
-            <div class="gauge" id="gauge">
-              <svg viewBox="0 0 220 220">
-                <defs>
-                  <linearGradient id="gaugeGradient" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stop-color="#8f7bff"/>
-                    <stop offset="55%" stop-color="#5b8cff"/>
-                    <stop offset="100%" stop-color="#37e0d8"/>
-                  </linearGradient>
-                  <filter id="gaugeBlur"><feGaussianBlur stdDeviation="6"/></filter>
-                </defs>
-                <circle class="gaugeTrack" cx="110" cy="110" r="88"/>
-                <circle class="gaugeGlow" cx="110" cy="110" r="88"/>
-                <circle class="gaugeArc" id="gaugeArc" cx="110" cy="110" r="88"/>
-                <circle class="gaugeInner" cx="110" cy="110" r="72"/>
-              </svg>
-              <div class="gaugeText">
-                <span class="gaugeLabel" id="gaugeLabel">Relay</span>
-                <strong id="sTunnel">—</strong>
-                <span class="gaugeMeta" id="gaugeMeta">not running</span>
-              </div>
+          <div class="readingPanel" id="heroCard">
+            <div class="readingLead">
+              <p class="readingLabel">Pages carried</p>
+              <p class="reading" id="sJobs">0</p>
+              <p class="readingNote" id="stateNote">not running</p>
             </div>
-
-            <div class="heroSide">
-              <div class="heroRow">
-                <span class="heroKey">Carrying</span>
-                <span class="heroVal" id="sJobs">0</span>
-                <span class="heroUnit">pages</span>
-              </div>
-              <div class="heroRow">
-                <span class="heroKey">Rendered</span>
-                <span class="heroVal" id="sRenders">0</span>
-                <span class="heroUnit">in a browser</span>
-              </div>
-              <div class="heroRow">
-                <span class="heroKey">Throughput</span>
-                <span class="heroVal" id="sBytes">0 B</span>
-              </div>
-              <div class="heroRow">
-                <span class="heroKey">Reconnects</span>
-                <span class="heroVal" id="sDrops">0</span>
-                <span class="heroUnit">· <span id="sRecoveries">0</span> checks solved</span>
-              </div>
-              <div class="heroFoot">
-                <span class="pulseDot" id="heroDot"></span>
-                <span id="lastJob">No job yet.</span>
-              </div>
-            </div>
+            <dl class="readingList">
+              <div><dt>State</dt><dd id="sTunnel">Stopped</dd></div>
+              <div><dt>Rendered in a browser</dt><dd id="sRenders">0</dd></div>
+              <div><dt>Through this computer</dt><dd id="sBytes">0 B</dd></div>
+              <div><dt>Reconnects</dt><dd id="sDrops">0</dd></div>
+              <div><dt>Security checks solved</dt><dd id="sRecoveries">0</dd></div>
+            </dl>
           </div>
+          <p class="footNote" id="lastJob">No job yet.</p>
 
           <div class="card pairCard" id="pairCard" hidden>
             <div class="cardHead">
               <h2>Pair this computer</h2>
-              <span class="tag">one line</span>
             </div>
-            <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it below — code, secret and server are read for you.</p>
+            <p class="muted">In Veyra: Settings → Veyra VPN → Veyra Relay → Copy command. Paste it below: code, secret and server are read for you.</p>
             <div class="codeField">
               <textarea id="pasteBox" rows="3" spellcheck="false" placeholder="node veyra-relay.js --code … --secret … --server https://…"></textarea>
             </div>
@@ -198,7 +153,7 @@
             <div class="card">
               <div class="cardHead">
                 <h2>Live</h2>
-                <button class="btn tiny ghost" id="refreshMachines"><svg><use href="#i-refresh"/></svg>Refresh</button>
+                <button class="btn tiny ghost" id="refreshMachines"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
               </div>
               <p class="muted" id="machinesEmpty">No machine has reported in yet. The computer holding the connection appears here within a minute.</p>
               <div id="machineList" class="machineList"></div>
@@ -207,19 +162,19 @@
             <div class="card">
               <div class="cardHead">
                 <h2>This computer</h2>
-                <span class="tag" id="hostTag">—</span>
+                <span class="tag" id="hostTag">this PC</span>
               </div>
-              <p class="muted" id="waiting" hidden>No session is using this relay yet — it stays paired and picks the next one up on its own.</p>
-              <p class="muted warnText" id="noBrowser" hidden>A browser could not be found on this computer. Pages behind a security check need Chrome, Edge or Chromium — pick one in Settings.</p>
+              <p class="muted" id="waiting" hidden>No session is using this relay yet. It stays paired and picks the next one up on its own.</p>
+              <p class="muted warnText" id="noBrowser" hidden>A browser could not be found on this computer. Pages behind a security check need Chrome, Edge or Chromium. Pick one in Settings.</p>
               <div class="miniList">
-                <div class="miniRow"><span>Browser</span><strong id="browserMini">—</strong></div>
-                <div class="miniRow"><span>Starts with Windows</span><strong id="startMini">—</strong></div>
-                <div class="miniRow"><span>Background mode</span><strong id="stealthMini">—</strong></div>
+                <div class="miniRow"><span>Browser</span><strong id="browserMini">…</strong></div>
+                <div class="miniRow"><span>Starts with Windows</span><strong id="startMini">…</strong></div>
+                <div class="miniRow"><span>Background mode</span><strong id="stealthMini">…</strong></div>
               </div>
               <div class="row">
-                <button class="btn" id="restartBtn"><svg><use href="#i-refresh"/></svg>Restart</button>
-                <button class="btn ghost" id="openWeb"><svg><use href="#i-arrow-up-right"/></svg>Open Veyra</button>
-                <button class="btn ghost" id="openDl"><svg><use href="#i-folder"/></svg>Folder</button>
+                <button class="btn" id="restartBtn"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Restart</button>
+                <button class="btn ghost" id="openWeb"><svg aria-hidden="true"><use href="#i-arrow-up-right"/></svg>Open Veyra</button>
+                <button class="btn ghost" id="openDl"><svg aria-hidden="true"><use href="#i-folder"/></svg>Folder</button>
               </div>
             </div>
           </div>
@@ -229,13 +184,12 @@
         <section class="view browserView" data-view="browser">
           <header class="head">
             <div>
-              <p class="eyebrow">Runs on this computer</p>
               <h1>Browser</h1>
-              <p class="sub">A real Chromium inside the relay. Pages load on this PC — its connection, its CPU, its memory — instead of being drawn on a server somewhere.</p>
+              <p class="sub">A real Chromium inside the relay. Pages load on this PC: its connection, its CPU, its memory, instead of being drawn on a server somewhere.</p>
             </div>
             <div class="headActions">
-              <button class="btn ghost" id="capRescan"><svg><use href="#i-refresh"/></svg>Recheck PC</button>
-              <button class="btn primary" id="sessionNew"><svg><use href="#i-plus"/></svg>New session</button>
+              <button class="btn ghost" id="capRescan"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Recheck PC</button>
+              <button class="btn primary" id="sessionNew"><svg aria-hidden="true"><use href="#i-plus"/></svg>New session</button>
             </div>
           </header>
 
@@ -246,10 +200,10 @@
             </div>
             <p class="capBlurb" id="capBlurb">Cores, memory, disk and graphics are measured before the browser is allowed to open.</p>
             <div class="capStats">
-              <div class="capStat"><span>CPU</span><b id="capCores">—</b><i id="capCoresBar"></i></div>
-              <div class="capStat"><span>Memory</span><b id="capRam">—</b><i id="capRamBar"></i></div>
-              <div class="capStat"><span>Disk</span><b id="capDisk">—</b><i id="capDiskBar"></i></div>
-              <div class="capStat"><span>Graphics</span><b id="capGpu">—</b><i id="capGpuBar"></i></div>
+              <div class="capStat"><span>CPU</span><b id="capCores">…</b><i id="capCoresBar"></i></div>
+              <div class="capStat"><span>Memory</span><b id="capRam">…</b><i id="capRamBar"></i></div>
+              <div class="capStat"><span>Disk</span><b id="capDisk">…</b><i id="capDiskBar"></i></div>
+              <div class="capStat"><span>Graphics</span><b id="capGpu">…</b><i id="capGpuBar"></i></div>
             </div>
             <ul class="capWhy" id="capWhy"></ul>
             <div class="capFoot">
@@ -268,7 +222,6 @@
 
           <div class="sessionGrid" id="sessionGrid"></div>
           <div class="empty" id="sessionEmpty" hidden>
-            <span class="emptyIcon"><svg><use href="#i-grid"/></svg></span>
             <strong>No session folders yet</strong>
             <span>Make one for each person who uses this relay. Nothing is shared between them.</span>
           </div>
@@ -276,19 +229,19 @@
           <div class="stage" id="stage" hidden>
             <div class="stageChrome">
               <div class="stageNav">
-                <button class="stageBtn" id="brBack" aria-label="Back"><svg><use href="#i-back"/></svg></button>
-                <button class="stageBtn" id="brForward" aria-label="Forward"><svg><use href="#i-chevron"/></svg></button>
-                <button class="stageBtn" id="brReload" aria-label="Reload"><svg><use href="#i-refresh"/></svg></button>
+                <button class="stageBtn" id="brBack" aria-label="Back"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+                <button class="stageBtn" id="brForward" aria-label="Forward"><svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                <button class="stageBtn" id="brReload" aria-label="Reload"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
               </div>
               <label class="stageUrl">
-                <span class="stageLock" id="brScheme"><svg><use href="#i-lock"/></svg></span>
+                <span class="stageLock" id="brScheme"><svg aria-hidden="true"><use href="#i-lock"/></svg></span>
                 <input id="brUrl" spellcheck="false" placeholder="Type an address, or a search" />
-                <button class="stageGo" id="brGo" aria-label="Open address"><svg><use href="#i-chevron"/></svg></button>
+                <button class="stageGo" id="brGo" aria-label="Open address"><svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
               </label>
               <div class="stageRight">
-                <span class="stageWho" id="brWho"><svg><use href="#i-globe"/></svg><b id="brWhoName">Session</b></span>
-                <button class="stageBtn" id="brFolder" aria-label="Open this session's folder"><svg><use href="#i-folder"/></svg></button>
-                <button class="stageBtn" id="brClose" aria-label="Close this session"><svg><use href="#i-x"/></svg></button>
+                <span class="stageWho" id="brWho"><svg aria-hidden="true"><use href="#i-globe"/></svg><b id="brWhoName">Session</b></span>
+                <button class="stageBtn" id="brFolder" aria-label="Open this session's folder"><svg aria-hidden="true"><use href="#i-folder"/></svg></button>
+                <button class="stageBtn" id="brClose" aria-label="Close this session"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
               </div>
             </div>
             <div class="stageBar" id="brProgress"><i></i></div>
@@ -302,8 +255,8 @@
             <div class="stageFoot">
               <span id="brStatus">Ready</span>
               <span class="stageFootSpacer"></span>
-              <span class="stageChip"><svg><use href="#i-monitor"/></svg><b id="brTierChip">Fast</b> on this machine</span>
-              <span class="stageChip"><svg><use href="#i-lock"/></svg>own profile</span>
+              <span class="stageChip"><svg aria-hidden="true"><use href="#i-monitor"/></svg><b id="brTierChip">Fast</b> on this machine</span>
+              <span class="stageChip"><svg aria-hidden="true"><use href="#i-lock"/></svg>own profile</span>
             </div>
           </div>
         </section>
@@ -312,21 +265,20 @@
         <section class="view" data-view="downloads">
           <header class="head">
             <div>
-              <p class="eyebrow">This computer's connection</p>
               <h1>Downloads</h1>
               <p class="sub">Fetch a file Veyra cannot reach, resume it after a drop, and open it when it lands.</p>
             </div>
             <div class="headActions">
-              <button class="btn ghost" id="openDlFolder"><svg><use href="#i-folder"/></svg>Veyra folder</button>
+              <button class="btn ghost" id="openDlFolder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Veyra folder</button>
             </div>
           </header>
 
           <div class="fetchCard" id="dropZone">
             <div class="fetchRow">
-              <span class="fetchIcon"><svg><use href="#i-download"/></svg></span>
-              <input class="input grow" id="fetchUrl" spellcheck="false" placeholder="Paste a link — https://example.com/game.zip" />
-              <button class="btn ghost" id="pasteClipboard" title="Paste from clipboard"><svg><use href="#i-copy"/></svg></button>
-              <button class="btn primary" id="fetchBtn"><svg><use href="#i-zap"/></svg>Fetch</button>
+              <span class="fetchIcon"><svg aria-hidden="true"><use href="#i-download"/></svg></span>
+              <input class="input grow" id="fetchUrl" spellcheck="false" placeholder="Paste a link, for example https://example.com/game.zip" />
+              <button class="btn ghost" id="pasteClipboard" title="Paste from clipboard"><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+              <button class="btn primary" id="fetchBtn"><svg aria-hidden="true"><use href="#i-zap"/></svg>Fetch</button>
             </div>
             <div class="fetchMeta">
               <span class="hint" id="fetchHint">Drop a link anywhere on this card. Files land in <code>Downloads\Veyra</code>.</span>
@@ -335,7 +287,7 @@
                 <button class="pill" data-filter="active">Active</button>
                 <button class="pill" data-filter="done">Done</button>
                 <button class="pill" data-filter="failed">Failed</button>
-                <button class="pill quiet" id="clearFinished"><svg><use href="#i-trash"/></svg>Clear finished</button>
+                <button class="pill quiet" id="clearFinished"><svg aria-hidden="true"><use href="#i-trash"/></svg>Clear finished</button>
               </div>
             </div>
           </div>
@@ -346,7 +298,6 @@
             </div>
             <div id="dlBody" class="listBody"></div>
             <div class="empty" id="dlEmpty">
-              <span class="emptyIcon"><svg><use href="#i-download"/></svg></span>
               <strong>Nothing downloaded yet</strong>
               <span>Save a file from a page opened in Veyra, or paste a link above.</span>
             </div>
@@ -357,18 +308,17 @@
         <section class="view" data-view="apps">
           <header class="head">
             <div>
-              <p class="eyebrow">Emulator &amp; handoff</p>
               <h1>Apps</h1>
-              <p class="sub">Open what this computer downloaded — in its own window — or send it to Veyra on another machine.</p>
+              <p class="sub">Open what this computer downloaded in its own window, or send it to Veyra on another machine.</p>
             </div>
             <div class="headActions">
-              <button class="btn ghost" id="openAppsFolder"><svg><use href="#i-folder"/></svg>Apps folder</button>
+              <button class="btn ghost" id="openAppsFolder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Apps folder</button>
             </div>
           </header>
 
           <div class="appBar">
             <label class="searchField">
-              <svg><use href="#i-search"/></svg>
+              <svg aria-hidden="true"><use href="#i-search"/></svg>
               <input id="appSearch" spellcheck="false" placeholder="Filter by name…" />
             </label>
             <div class="filters" id="appFilters">
@@ -378,12 +328,11 @@
               <button class="pill" data-filter="app">Apps</button>
               <button class="pill" data-filter="installer">Installers</button>
             </div>
-            <button class="btn ghost" id="refreshApps"><svg><use href="#i-refresh"/></svg></button>
+            <button class="btn ghost" id="refreshApps"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
           </div>
 
           <div class="appGrid" id="appGrid"></div>
           <div class="empty" id="appEmpty">
-            <span class="emptyIcon"><svg><use href="#i-grid"/></svg></span>
             <strong>No files here yet</strong>
             <span>Anything you download lands here. A folder with an index.html opens as an app window.</span>
           </div>
@@ -393,17 +342,16 @@
         <section class="view" data-view="vpn">
           <header class="head">
             <div>
-              <p class="eyebrow">Veyra VPN</p>
               <h1>VPN exits</h1>
               <p class="sub">Every exit this server offers. Nothing connects until you say yes.</p>
             </div>
             <div class="headActions">
-              <button class="btn ghost" id="vpnRefresh"><svg><use href="#i-refresh"/></svg>Scan exits</button>
+              <button class="btn ghost" id="vpnRefresh"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Scan exits</button>
             </div>
           </header>
 
           <div class="vpnBanner" id="vpnBanner">
-            <span class="vpnBannerIcon"><svg><use href="#i-shield"/></svg></span>
+            <span class="vpnBannerIcon"><svg aria-hidden="true"><use href="#i-shield"/></svg></span>
             <div>
               <strong id="vpnStatus">Not scanned yet</strong>
               <p class="muted" id="vpnNote">Veyra asks this computer which exits exist, then asks you before it points a session at one.</p>
@@ -412,7 +360,6 @@
 
           <div class="vpnList" id="vpnList"></div>
           <div class="empty" id="vpnEmpty" hidden>
-            <span class="emptyIcon"><svg><use href="#i-globe"/></svg></span>
             <strong id="vpnEmptyTitle">No exits found</strong>
             <span id="vpnEmptyText">Scan again, or add an exit in Veyra → Settings → Veyra VPN on the server.</span>
           </div>
@@ -422,21 +369,20 @@
         <section class="view" data-view="log">
           <header class="head">
             <div>
-              <p class="eyebrow">Everything, as it happens</p>
               <h1>Log</h1>
-              <p class="sub">The relay's own words, kept in <code>relay-app.log</code>.</p>
+              <p class="sub">The relay’s own words, kept in <code>relay-app.log</code>.</p>
             </div>
             <div class="headActions">
               <label class="searchField compact">
-                <svg><use href="#i-search"/></svg>
+                <svg aria-hidden="true"><use href="#i-search"/></svg>
                 <input id="logSearch" spellcheck="false" placeholder="Filter lines…" />
               </label>
-              <button class="btn ghost" id="copyLog"><svg><use href="#i-copy"/></svg>Copy</button>
+              <button class="btn ghost" id="copyLog"><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button>
             </div>
           </header>
           <div class="logCard">
             <div class="logBar">
-              <span class="dot good"></span><span id="logCount">0 lines</span>
+              <span id="logCount">0 lines</span>
               <span class="spacer"></span>
               <label class="check tiny"><input type="checkbox" id="logFollow" checked /> Follow</label>
             </div>
@@ -448,7 +394,6 @@
         <section class="view" data-view="settings">
           <header class="head">
             <div>
-              <p class="eyebrow">Once, then forget</p>
               <h1>Settings</h1>
               <p class="sub">The relay is meant to be started once. These are the things worth starting once.</p>
             </div>
@@ -460,7 +405,7 @@
                 <h2>Background mode</h2>
                 <span class="tag stealth" id="stealthStateTag">Off</span>
               </div>
-              <p class="muted">Run the relay with no window, no taskbar button, no Alt-Tab entry — and, if you want, no tray icon. It is still running; it is simply not an application you can see.</p>
+              <p class="muted">Run the relay with no window, no taskbar button, no Alt-Tab entry, and if you want, no tray icon. It is still running; it is simply not an application you can see.</p>
 
               <label class="switchRow">
                 <span><strong>Hide in the background</strong><small>The window never opens on start. This switch is the whole app.</small></span>
@@ -497,7 +442,7 @@
                 <span class="hint">files at a time</span>
               </div>
               <div class="row">
-                <button class="btn ghost" id="openDlSettings"><svg><use href="#i-folder"/></svg>Open folder</button>
+                <button class="btn ghost" id="openDlSettings"><svg aria-hidden="true"><use href="#i-folder"/></svg>Open folder</button>
               </div>
             </div>
 
@@ -510,7 +455,7 @@
                 <button class="btn" id="testBrowser">Test browser</button>
               </div>
               <p class="hint" id="browserHint"></p>
-              <label class="check"><input type="checkbox" id="setBrowser" /> Show the relay's browser window while it works</label>
+              <label class="check"><input type="checkbox" id="setBrowser" /> Show the relay’s browser window while it works</label>
             </div>
 
             <div class="card">
@@ -526,7 +471,7 @@
               <div class="cardHead"><h2>Unpair</h2></div>
               <p class="muted">Forget the code this computer uses. The relay stops until a new command is pasted, and nothing is sent anywhere after that.</p>
               <div class="row">
-                <button class="btn danger" id="unpair">Forget this computer's code</button>
+                <button class="btn danger" id="unpair">Forget this computer’s code</button>
                 <button class="btn ghost" id="quitApp">Quit Veyra</button>
               </div>
             </div>
@@ -541,8 +486,8 @@
     <div class="paletteBackdrop" data-close-palette></div>
     <div class="palette" role="dialog" aria-modal="true" aria-label="Commands">
       <div class="paletteInput">
-        <svg><use href="#i-command"/></svg>
-        <input id="paletteInput" spellcheck="false" placeholder="Type a command — start, stealth, vpn, folder…" />
+        <svg aria-hidden="true"><use href="#i-command"/></svg>
+        <input id="paletteInput" spellcheck="false" placeholder="Type a command: start, stealth, vpn, folder…" />
         <kbd>Esc</kbd>
       </div>
       <div class="paletteList" id="paletteList"></div>
@@ -553,7 +498,7 @@
   <div class="modalWrap" id="modalWrap" hidden>
     <div class="modalBackdrop" data-close-modal></div>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-      <div class="modalGlyph" id="modalGlyph"><svg><use href="#i-shield"/></svg></div>
+      <div class="modalGlyph" id="modalGlyph"><svg aria-hidden="true"><use href="#i-shield"/></svg></div>
       <h2 id="modalTitle">Are you sure?</h2>
       <p id="modalBody" class="muted"></p>
       <input id="modalInput" class="input modalInput" hidden spellcheck="false" />

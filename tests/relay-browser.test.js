@@ -235,7 +235,7 @@ assert.match(renderer, /suspendSurface\(true\)/, "a dialog hides the browser vie
 for (const cls of [".capCard", ".capStat", ".sessionCard", ".stage", ".stageChrome", ".stageUrl", ".stageViewport"]) {
   assert.ok(styles.includes(cls), `${cls} is styled`);
 }
-assert.match(styles, /\.browserView\.isBrowsing > \.head/, "an open session takes the whole tab");
+assert.match(styles, /\.view\[data-view="browser"\]\.isBrowsing/, "an open session takes the whole tab");
 
 // A second ipcMain.handle on the same channel throws at startup and silently
 // kills every handler registered after it, so the app boots with half a bridge.

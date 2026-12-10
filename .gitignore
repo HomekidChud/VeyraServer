@@ -4,3 +4,6 @@ data/
 .env
 .env.*
 !.env.example
+
+# Hallmark render-tier screenshots: produced locally, not shipped.
+relay-app/src/renderer/.hallmark/
