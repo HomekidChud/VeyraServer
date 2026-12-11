@@ -1131,8 +1131,12 @@ class DeviceEgress {
    * to open: these have no status line and no body, so they cannot go through
    * the record path. They still take the same queue and the same tunnel, which
    * is the point — the relay stays the only thing that talks to the computer.
+   *
+   * Named `task`, not `act`: `act` above presses a page, and a second method of
+   * the same name on one class silently replaced it, so every press re-fetched
+   * the page instead of pressing it.
    */
-  act(code, job) {
+  task(code, job) {
     const key = normalizeRelayCode(code);
     const state = this.agents.get(key);
     const offline = () => Object.assign(new Error("The relay on this computer is not answering right now."), { code: "DEVICE_RELAY_OFFLINE", status: 503 });

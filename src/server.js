@@ -832,13 +832,23 @@ app.post('/api/relay/task', express.json({ limit: '16kb' }), async (req, res) =>
       // a file the relay was not asked to touch.
       const raw = String(req.body?.name || '').split(/[\\/]/).pop() || '';
       const name = raw.replace(/[^\w.\- ()]/g, '').replace(/^\.+/, '').slice(0, 120);
-      const result = await deviceEgress.act(verdict.code, { kind: 'download', url, name, sessionId: verdict.sid || '' });
+      const result = await deviceEgress.task(verdict.code, { kind: 'download', url, name, sessionId: verdict.sid || '' });
       return res.json({ ok: true, ...result });
     }
     if (kind === 'open') {
       const target = String(req.body?.path || '');
       if (!target) return respondError(res, 400, 'Say which file to open.', 'OPEN_PATH_REQUIRED');
-      const result = await deviceEgress.act(verdict.code, { kind: 'open', path: target, sessionId: verdict.sid || '' });
+      const result = await deviceEgress.task(verdict.code, { kind: 'open', path: target, sessionId: verdict.sid || '' });
+      return res.json({ ok: true, ...result });
+    }
+    // The return leg: a file that already landed on the computer is uploaded to
+    // the handoff store, and Veyra answers with the link it can open. The bytes
+    // never pass through this response, so a large file is a slow upload rather
+    // than a 30 MB JSON body.
+    if (kind === 'share') {
+      const target = String(req.body?.path || '');
+      if (!target) return respondError(res, 400, 'Say which file to send back.', 'SHARE_PATH_REQUIRED');
+      const result = await deviceEgress.task(verdict.code, { kind: 'share', path: target, sessionId: verdict.sid || '', timeoutMs: 600000 });
       return res.json({ ok: true, ...result });
     }
     return respondError(res, 400, 'That is not something the relay can run.', 'RELAY_TASK_UNKNOWN');
@@ -7600,8 +7610,13 @@ app.delete('/api/vpn/custom/:profileId', async (req, res, next) => {
 
 function sessionInfo(sid, rec) {
   const expiresAt = sessionManager.expiresAt(rec);
+  // A session the visitor's relay is carrying has no expiry and no countdown:
+  // its work runs on their own computer, so the plan's minutes are untouched.
+  // `unlimited` says so explicitly, because a missing countdown otherwise looks
+  // like a status the app has not received yet.
   return { sessionId: sid, active: true, createdAt: new Date(rec.createdAt).toISOString(), lastUsed: new Date(rec.lastUsed).toISOString(),
-    timeLimitMs: (rec.timeLimitMs ?? sessionManager.timeLimitMs) || null, expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null, remainingMs: sessionManager.remainingMs(rec),
+    timeLimitMs: sessionManager.relayHeld(rec) ? null : ((rec.timeLimitMs ?? sessionManager.timeLimitMs) || null),
+    expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null, remainingMs: sessionManager.remainingMs(rec), unlimited: expiresAt == null, relayHeld: sessionManager.relayHeld(rec),
     idleExpiresInMs: Math.max(0, sessionManager.idleTtlMs - (Date.now() - rec.lastUsed)), cookies: rec.cookies.size, requests: rec.requests,
     serverTime: new Date().toISOString(), guest: !rec.userId, incognito: !!rec.incognito, vpn: vpnManager.sessionInfo?.(sid) || null };
 }

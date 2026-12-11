@@ -121,8 +121,12 @@ class SessionManager {
     rec.requests = 0;
     return rec;
   }
-  expiresAt(rec) { const limit = rec?.timeLimitMs ?? this.timeLimitMs; return limit ? rec.createdAt + limit + (rec.renewedMs || 0) : null; }
-  remainingMs(rec) { const limit = rec?.timeLimitMs ?? this.timeLimitMs; return limit ? Math.max(0, rec.createdAt + limit + (rec.renewedMs || 0) - this.now()) : null; }
+  // A session the visitor's own relay is carrying has no time limit: the work
+  // runs on their machine, on their electricity, so the plan's minutes are not
+  // being spent. The hold lapses a couple of minutes after the relay stops, and
+  // the ordinary limit comes back with it.
+  expiresAt(rec) { if (this.relayHeld(rec)) return null; const limit = rec?.timeLimitMs ?? this.timeLimitMs; return limit ? rec.createdAt + limit + (rec.renewedMs || 0) : null; }
+  remainingMs(rec) { if (this.relayHeld(rec)) return null; const limit = rec?.timeLimitMs ?? this.timeLimitMs; return limit ? Math.max(0, rec.createdAt + limit + (rec.renewedMs || 0) - this.now()) : null; }
   
   
   
@@ -151,7 +155,8 @@ class SessionManager {
     if (this.isPaused(sid)) return false; 
     const rec = this.sessions.get(sid);
     const limit = rec?.timeLimitMs ?? this.timeLimitMs;
-    if (rec && limit && this.now() - rec.createdAt >= limit + (rec.renewedMs || 0)) { this.expire(sid, "limit"); return true; }
+    // A held relay is the exception to the limit, not just to the idle TTL.
+    if (rec && limit && !this.relayHeld(rec) && this.now() - rec.createdAt >= limit + (rec.renewedMs || 0)) { this.expire(sid, "limit"); return true; }
     if (rec && !this.relayHeld(rec) && (this.now() - rec.lastUsed > this.idleTtlMs || this.now() - rec.createdAt > this.hardTtlMs)) { this.expire(sid, "idle"); return true; }
     return false;
   }
@@ -338,7 +343,7 @@ class SessionManager {
     if (this.timeLimitMs || [...this.sessions.values()].some(rec => rec.timeLimitMs)) {
       for (const [sid, rec] of [...this.sessions]) {
         const limit = rec.timeLimitMs ?? this.timeLimitMs;
-        if (limit && t - rec.createdAt >= limit + (rec.renewedMs || 0)) { this.expire(sid, "limit"); n += 1; }
+        if (limit && !this.relayHeld(rec) && t - rec.createdAt >= limit + (rec.renewedMs || 0)) { this.expire(sid, "limit"); n += 1; }
       }
       for (const [sid, at] of this.tombstones) { if (t - at <= this.tombstoneTtlMs) break; this.tombstones.delete(sid); }
     }

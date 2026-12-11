@@ -64,17 +64,28 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
   const caps = relay.relayCaps().split(",");
   assert.ok(caps.includes("download"), "the relay advertises that it can hold a download");
   assert.ok(caps.includes("open"), "and that it can open one");
+  assert.ok(caps.includes("share"), "and that it can send one back to Veyra");
+
+  // ── the return leg is guarded like the other two ──────────────────────────
+  assert.equal((await relay.shareWithVeyra({ id: "s1", path: "/etc/passwd" })).errorCode, "DEVICE_SHARE_REFUSED",
+    "a file outside the download folder is never uploaded");
+  assert.equal((await relay.shareWithVeyra({ id: "s2", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "..", "..", "notes.txt") })).errorCode, "DEVICE_SHARE_REFUSED",
+    "a path that walks out with .. is refused too");
+  assert.equal((await relay.shareWithVeyra({ id: "s3", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "gone.zip") })).errorCode, "DEVICE_OPEN_MISSING",
+    "a file this computer no longer has says so");
+  assert.equal((await relay.shareWithVeyra({ id: "s4" })).errorCode, "DEVICE_SHARE_PATH_REQUIRED",
+    "a share with no path is refused");
 
   // ── the server side: one job, the right kind, the relay's own answer ──────
   const egress = new DeviceEgress({ timeoutMs: 2_000, staleMs: 30_000 });
   await assert.rejects(
-    egress.act(CODE, { kind: "download", url: "https://example.com/a.pdf" }),
+    egress.task(CODE, { kind: "download", url: "https://example.com/a.pdf" }),
     error => error.code === "DEVICE_RELAY_OFFLINE",
     "a task for a code with no relay fails clearly"
   );
 
   const poll = egress.poll(CODE, 1_000);
-  const work = egress.act(CODE, { kind: "download", url: "https://example.com/a.pdf", name: "a.pdf" });
+  const work = egress.task(CODE, { kind: "download", url: "https://example.com/a.pdf", name: "a.pdf" });
   const job = await poll;
   assert.ok(job && job.id, "the task reaches the relay as a job");
   assert.equal(job.kind, "download", "the job keeps its kind");
@@ -90,13 +101,30 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
 
   const refusedJob = await (async () => {
     const waiting = egress.poll(CODE, 1_000);
-    const open = egress.act(CODE, { kind: "open", path: "/home/user/Downloads/Veyra/a.pdf" });
+    const open = egress.task(CODE, { kind: "open", path: "/home/user/Downloads/Veyra/a.pdf" });
     const next = await waiting;
     egress.complete(CODE, next.id, { id: next.id, error: "That file is outside the folder this relay downloads into.", errorCode: "DEVICE_OPEN_REFUSED" });
     return { next, open };
   })();
   assert.equal(refusedJob.next.kind, "open", "an open travels the same path");
   await assert.rejects(refusedJob.open, error => error.code === "DEVICE_OPEN_REFUSED", "a refused open surfaces as an error, not a success");
+
+  // ── pressing a page is still pressing, not a task ─────────────────────────
+  // Both used to be called `act` on one class, and the task version silently
+  // replaced the press: the button re-fetched the page instead of pressing it.
+  // The relay says what it can do when it polls; a press needs the browser.
+  await egress.poll(CODE, 1_000, "render,act");
+  const pressed = (async () => {
+    const waiting = egress.poll(CODE, 1_000);
+    const press = egress.act(CODE, { url: "https://example.com/", actions: [{ selector: "#accept" }] });
+    const job = await waiting;
+    egress.complete(CODE, job.id, { id: job.id, status: 200, headers: {}, bodyB64: Buffer.from("<html>ok</html>").toString("base64"), acted: [{ selector: "#accept" }] });
+    return { job, record: await press };
+  })();
+  const press = await pressed;
+  assert.equal(press.job.kind, "act", "a press reaches the relay as a press");
+  assert.equal(press.record.status, 200, "and comes back as a page record");
+  assert.deepEqual(press.record.acted, [{ selector: "#accept" }], "with the element the browser actually pressed");
 
   // ── a folder for the session behind a pairing code ────────────────────────
   const userData = path.join(ROOT, "userData");
@@ -126,11 +154,17 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
 
   // ── the wiring: server endpoint, app adoption, download folder ────────────
   const server = fs.readFileSync(path.join(__dirname, "..", "src", "server.js"), "utf8");
+  const egressSource = fs.readFileSync(path.join(__dirname, "..", "src", "network", "device-egress.js"), "utf8");
   assert.match(server, /app\.get\('\/api\/relay\/session'/, "the server answers which session a code holds");
   assert.match(server, /app\.post\('\/api\/relay\/task'/, "and takes the work Veyra hands the computer");
   assert.match(server, /kind === 'download'/, "a download is one kind of that work");
   assert.match(server, /kind === 'open'/, "an open is the other");
-  assert.match(server, /deviceEgress\.act\(verdict\.code, \{ kind: 'download'/, "downloads go out through the relay queue");
+  assert.match(server, /deviceEgress\.task\(verdict\.code, \{ kind: 'download'/, "downloads go out through the relay queue");
+  assert.match(server, /deviceEgress\.task\(verdict\.code, \{ kind: 'share'/, "and so do files sent back");
+  // One `act` on the class, and it is the press: a task method of the same name
+  // used to replace it, so every press re-fetched the page instead.
+  assert.equal((egressSource.match(/\n  async act\(code, payload = \{\}\) \{/g) || []).length, 1, "pressing a page is defined exactly once");
+  assert.equal((egressSource.match(/\n  task\(code, job\) \{/g) || []).length, 1, "and running a task is a different method");
 
   const appMain = fs.readFileSync(path.join(__dirname, "..", "relay-app", "src", "main.js"), "utf8");
   assert.match(appMain, /adoptVeyraSession/, "the app asks which session its code holds");
