@@ -51,13 +51,37 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
   const lan = await relay.saveDownload({ id: "j2", url: "http://192.168.1.9/secret" });
   assert.equal(lan.errorCode, "DEVICE_TARGET_REFUSED", "a LAN address is refused too");
 
-  const outside = relay.openOnComputer({ id: "j3", path: "/etc/passwd" });
+  const outside = await relay.openOnComputer({ id: "j3", path: "/etc/passwd" });
   assert.equal(outside.errorCode, "DEVICE_OPEN_REFUSED", "a file outside the download folder is refused");
-  const escape = relay.openOnComputer({ id: "j4", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "..", "..", "elsewhere.sh") });
+  const escape = await relay.openOnComputer({ id: "j4", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "..", "..", "elsewhere.sh") });
   assert.equal(escape.errorCode, "DEVICE_OPEN_REFUSED", "a path that walks out with .. is refused");
-  const missing = relay.openOnComputer({ id: "j5", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "gone.exe") });
+  const missing = await relay.openOnComputer({ id: "j5", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "gone.exe") });
   assert.equal(missing.errorCode, "DEVICE_OPEN_MISSING", "a file this computer no longer has says so");
-  assert.equal(relay.openOnComputer({ id: "j6" }).errorCode, "DEVICE_OPEN_PATH_REQUIRED", "an open with no path is refused");
+  assert.equal((await relay.openOnComputer({ id: "j6" })).errorCode, "DEVICE_OPEN_PATH_REQUIRED", "an open with no path is refused");
+
+  // On a phone there is no `open` to call. The relay hands the file to the app
+  // that hosts it instead, and waits for that app to say what happened.
+  fs.mkdirSync(process.env.VEYRA_DOWNLOAD_DIR, { recursive: true });
+  fs.writeFileSync(path.join(process.env.VEYRA_DOWNLOAD_DIR, "annual-report.pdf"), "x");
+  const asked = [];
+  const host = require("node:http").createServer((request, response) => {
+    let body = "";
+    request.on("data", chunk => (body += chunk));
+    request.on("end", () => {
+      asked.push({ url: request.url, body });
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise(done => host.listen(0, "127.0.0.1", done));
+  process.env.VEYRA_ANDROID_OPEN = `http://127.0.0.1:${host.address().port}/api/open`;
+  const onPhone = await relay.openOnComputer({ id: "j7", path: path.join(process.env.VEYRA_DOWNLOAD_DIR, "annual-report.pdf") });
+  assert.equal(onPhone.ok, true, "the phone's app is asked to open it");
+  assert.equal(asked.length, 1, "exactly once");
+  assert.deepEqual(JSON.parse(asked[0].body), { name: "annual-report.pdf" },
+    "the app is given a name inside its own folder, never a path");
+  host.close();
+  delete process.env.VEYRA_ANDROID_OPEN;
 
   // A relay without a browser still holds files and opens them: the disk and
   // the programs are why these two exist, and neither needs Chromium.
