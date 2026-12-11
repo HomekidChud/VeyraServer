@@ -45,7 +45,10 @@ const UPDATE_CHANNEL = process.platform === "darwin" ? "macos" : process.platfor
 const UPDATE_TAG = UPDATE_CHANNEL === "windows" ? "relay-app-latest" : `relay-app-${UPDATE_CHANNEL}-latest`;
 const UPDATE_ASSET =
   process.platform === "darwin" ? `Veyra-${process.arch}.dmg` :
-  process.platform === "linux" ? `Veyra-${process.arch}.AppImage` :
+  // electron-builder names an AppImage after the architecture inside it, and
+  // for 64-bit Intel Linux that name is x86_64 rather than x64. The app asks
+  // for the file it was published as, not for the name Node calls this machine.
+  process.platform === "linux" ? `Veyra-${process.arch === "x64" ? "x86_64" : process.arch}.AppImage` :
   "Veyra-Setup.exe";
 const UPDATE_MANIFEST = "latest.json";
 const UPDATE_BASE = process.env.VEYRA_UPDATE_BASE || `https://github.com/${UPDATE_REPO}/releases/download/${UPDATE_TAG}`;

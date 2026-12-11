@@ -211,6 +211,7 @@ assert.match(main, /UPDATE_CHANNEL = process\.platform === "darwin" \? "macos"/,
 assert.match(main, /Veyra-\$\{process\.arch\}\.dmg/, "the Mac update is a disk image, not an installer for another system");
 assert.match(main, /"ditto"/, "macOS unpacks archives with the tool macOS ships");
 assert.match(main, /"unzip"/, "and Linux unpacks them with the tools Linux ships");
+assert.match(main, /process\.arch === "x64" \? "x86_64"/, "the Linux update asks for the name the AppImage was published under");
 assert.match(main, /autostart/, "Linux starts at login through an autostart entry, not a Windows registry");
 assert.match(workflow, /dist:mac/, "the workflow builds the Mac app");
 assert.match(workflow, /dist:linux/, "and the Linux one");

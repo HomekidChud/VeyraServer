@@ -223,6 +223,7 @@ jobs:
           test "$(ls dist/*.AppImage | wc -l)" -ge 2
           test "$(ls dist/*.deb | wc -l)" -ge 2
           test "$(ls dist/*-arm64.AppImage | wc -l)" -ge 1
+          test "$(ls dist/*-x86_64.AppImage | wc -l)" -ge 1
 
       - name: Write the update manifest
         run: |

@@ -111,5 +111,6 @@
       "description": "Veyra Relay on your computer: pairing, status, downloads and apps, in one window that lives in the tray.",
       "maintainer": "HomekidChud <334192910+HomekidChud@users.noreply.github.com>"
     }
-  }
+  },
+  "homepage": "https://github.com/HomekidChud/VeyraServer"
 }
