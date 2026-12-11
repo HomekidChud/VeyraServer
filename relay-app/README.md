@@ -1,4 +1,9 @@
-# Veyra for Windows
+# Veyra Relay on your computer
+
+Veyra runs on Windows, macOS, Linux and Android. This document describes the
+desktop app; the phone app is in `android/` and ships as an APK. Each desktop
+build is the same Electron program with the same relay script inside it, so a
+fix or a feature lands on every platform at once instead of drifting.
 
 The relay used to be a command you pasted into a console and watched by reading
 text. This is the same relay as a program: one window that says whether it is
@@ -26,8 +31,8 @@ the window is closed.
   computer's connection, after checking the cores, memory and disk it can spare.
   The grade is Super fast, Fast, Medium, Slow or Don't load, and every person who
   uses the relay gets a session folder of their own.
-- **Stays out of the way.** Closing the window hides it to the tray. It starts
-  with Windows if you leave that on, and a crash restarts it.
+- **Stays out of the way.** Closing the window hides it to the tray, or the menu
+  bar on macOS. It starts at login if you leave that on, and a crash restarts it.
 
 ## Background mode
 
@@ -35,10 +40,14 @@ Settings → Background mode hides the app as an application rather than just
 closing it: no window on start, no taskbar button, no Alt-Tab entry, and
 optionally no tray icon. It is still running and still carrying pages.
 
-What is left is the hotkey, **Ctrl + Alt + V** by default and editable in
-Settings. Pressing it brings the window back from anywhere; changing the
-per-window switches rebuilds the window so Windows drops stale taskbar and
-Alt-Tab entries instead of keeping a phantom one. Anything that would normally
+What is left is the hotkey, **Ctrl + Alt + V** by default (**Cmd + Option + V**
+on macOS) and editable in Settings. Pressing it brings the window back from
+anywhere; changing the per-window switches rebuilds the window so Windows drops
+stale taskbar and Alt-Tab entries instead of keeping a phantom one.
+
+The taskbar and Alt-Tab switches are Windows behaviour: other desktops do not
+have either concept, so there they are simply left alone. Hiding the tray icon,
+hiding when unfocused and the hotkey work the same everywhere. Anything that would normally
 announce itself — a tray balloon, a notification — is suppressed while
 background mode is on, so the app stays silent until it is asked for.
 
@@ -55,7 +64,8 @@ Downloads is a queue, not one request at a time: links are fetched with a
 configurable concurrency, resumable through HTTP Range when a transfer drops,
 written to a `.part` file and renamed when complete, and each row can be paused,
 resumed, cancelled, removed, opened, revealed, or handed to Veyra. Files land in
-`Downloads\Veyra`; anything the relay's own browser downloads lands there too.
+the `Veyra` folder inside your Downloads folder; anything the relay's own
+browser downloads lands there too.
 
 ## Apps: opening and sending
 
@@ -65,7 +75,7 @@ Anything downloaded can be opened in its own window, without leaving the app:
 - PDFs and text files are read rather than handed to an external program
 - a folder with an `index.html` in it opens as an app window, which is how a
   downloaded web game or tool runs locally
-- archives offer to unpack into `Downloads\Veyra\Apps` and open what is inside
+- archives offer to unpack into the `Veyra/Apps` folder and open what is inside
 - installers ask before running, every time
 
 Any file can also be sent back to Veyra: the app uploads it through the pairing
@@ -102,15 +112,15 @@ believe they are the only one.
 ## One folder per person
 
 Several people can use one relay, so every session is a folder and a browser
-profile of its own: `%APPDATA%\Veyra Relay\sessions\<id>\`, with `Downloads\` and
-`Notes\` inside it, and the Chromium profile held in a `persist:veyra-<id>`
+profile of its own, under the app's data folder in `sessions/<id>/`, with
+`Downloads/` and `Notes/` inside it, and the Chromium profile held in a `persist:veyra-<id>`
 partition. Cookies, logins, history, cache and downloads stay inside that folder.
 A session opened by one person is invisible to another, renaming a session keeps
 its folder, and removing a session deletes the folder after a plain Yes/No.
 
 Downloads made inside the browser are tagged with the session that made them, so
 the Downloads tab shows which folder a file belongs to, and the file itself is
-written into that session's `Downloads\` rather than a shared dump.
+written into that session's `Downloads/` rather than a shared dump.
 
 ## Veyra VPN exits
 
@@ -128,17 +138,25 @@ npm start
 ```
 
 `npm run dist` builds the Windows installer and a portable executable into
-`dist/`. The build carries `../relay/veyra-relay.js` inside the app, so the app
+`dist/`; `npm run dist:mac` builds disk images and zips for Intel and Apple
+Silicon; `npm run dist:linux` builds AppImages and `.deb` packages for x64 and
+arm64. Every build carries `../relay/veyra-relay.js` inside the app, so the app
 is never a version behind the console relay.
+
+Builds are unsigned unless the machine building them has a certificate. Windows
+SmartScreen and macOS Gatekeeper will say so the first time; signing is a
+build-machine concern, not a code path in the app.
 
 ## Where things live
 
-- Settings: `%APPDATA%\Veyra Relay\config.json` (code, secret, server, browser,
-  background mode)
-- Downloads: your Downloads folder, inside `Veyra\`
-- Browser sessions: `%APPDATA%\Veyra Relay\sessions\<id>\` — one folder and
+- Settings: `config.json` in the app's data folder — `%APPDATA%\Veyra Relay` on
+  Windows, `~/Library/Application Support/Veyra Relay` on macOS,
+  `~/.config/Veyra Relay` on Linux (code, secret, server, browser, background
+  mode)
+- Downloads: your Downloads folder, inside `Veyra/`
+- Browser sessions: `sessions/<id>/` in the same data folder — one folder and
   one Chromium profile per person
-- Log: `%APPDATA%\Veyra Relay\relay-app.log` — the same lines the Log tab shows
+- Log: `relay-app.log` in the same data folder — the same lines the Log tab shows
 
 The pairing credential in `config.json` is what lets this computer act for the
 session. It is stored locally and never sent anywhere except the Veyra server
@@ -146,9 +164,14 @@ you set in Settings.
 
 ## Download
 
-Every push that touches this app builds a new Windows executable and publishes
-it to the `relay-app-latest` release. The files keep one name — `Veyra-Setup.exe`
-and `Veyra.exe` — so the same link always gives the newest build:
+Every push that touches this app builds a new desktop program for all three
+platforms and publishes each under a release of its own. File names stay fixed,
+so the same link always gives the newest build:
 
-- https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra-Setup.exe
-- https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra.exe (portable)
+- Windows installer: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra-Setup.exe
+- Windows portable: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra.exe
+- macOS Intel: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-macos-latest/Veyra-x64.dmg
+- macOS Apple Silicon: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-macos-latest/Veyra-arm64.dmg
+- Linux AppImage (x64): https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-linux-latest/Veyra-x64.AppImage
+- Linux AppImage (arm64): https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-linux-latest/Veyra-arm64.AppImage
+- Android: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-android-latest/Veyra-Android.apk

@@ -6,7 +6,7 @@
  * The relay used to be a console program: one window of scrolling text, no way
  * to see whether it was working, no way to keep it running without leaving the
  * terminal open, and nothing to do with the files it fetched. This is the same
- * relay with a home. It starts with Windows, lives in the tray, can disappear
+ * relay with a home. It starts at login, lives in the tray, can disappear
  * from the desktop entirely, shows what it is doing, and hands back the things
  * it downloaded.
  *
@@ -36,8 +36,17 @@ const MAX_DOWNLOADS_KEPT = 120;
 // file name, so "the newest Veyra" is a fixed address instead of a page of
 // versioned downloads.
 const UPDATE_REPO = "HomekidChud/VeyraServer";
-const UPDATE_TAG = "relay-app-latest";
-const UPDATE_ASSET = "Veyra-Setup.exe";
+// Each desktop platform publishes under a channel of its own: the Windows
+// release keeps the name it has always had, and macOS and Linux get a tag and
+// an asset that describe the machine the build runs on. A Mac asking for a
+// .exe would download an installer it cannot run, so the channel is chosen
+// from the platform rather than assumed.
+const UPDATE_CHANNEL = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : "windows";
+const UPDATE_TAG = UPDATE_CHANNEL === "windows" ? "relay-app-latest" : `relay-app-${UPDATE_CHANNEL}-latest`;
+const UPDATE_ASSET =
+  process.platform === "darwin" ? `Veyra-${process.arch}.dmg` :
+  process.platform === "linux" ? `Veyra-${process.arch}.AppImage` :
+  "Veyra-Setup.exe";
 const UPDATE_MANIFEST = "latest.json";
 const UPDATE_BASE = process.env.VEYRA_UPDATE_BASE || `https://github.com/${UPDATE_REPO}/releases/download/${UPDATE_TAG}`;
 
@@ -876,6 +885,7 @@ const KIND_BY_EXTENSION = {
   ".pdf": "pdf",
   ".zip": "archive", ".7z": "archive", ".rar": "archive", ".tar": "archive", ".gz": "archive",
   ".exe": "installer", ".msi": "installer", ".bat": "installer", ".cmd": "installer", ".ps1": "installer",
+  ".dmg": "installer", ".pkg": "installer", ".deb": "installer", ".rpm": "installer", ".appimage": "installer",
   ".txt": "text", ".md": "text", ".json": "text", ".js": "text", ".css": "text", ".csv": "text", ".log": "text"
 };
 
@@ -1010,22 +1020,36 @@ async function launchApp(target) {
 
 function unpackArchive(target) {
   // Electron ships no unzip, and adding a dependency for one button is not worth
-  // it: PowerShell's Expand-Archive is on every Windows machine this app runs on.
+  // it: every desktop this app runs on already has a tool that unpacks archives.
+  // Windows has PowerShell's Expand-Archive, macOS has ditto, and Linux has
+  // unzip for .zip and tar for everything tar-shaped.
   const name = path.basename(target, path.extname(target));
   const destination = uniquePath(appsDir(), safeFileName(name));
+  let child = null;
+  const extension = path.extname(target).toLowerCase();
   if (process.platform === "win32") {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Expand-Archive -LiteralPath '${target.replace(/'/g, "''")}' -DestinationPath '${destination.replace(/'/g, "''")}' -Force`], { windowsHide: true, stdio: "ignore" });
-    child.on("exit", code => {
-      if (code === 0) {
-        log(`✓   unpacked ${path.basename(target)} into Veyra Apps`);
-        broadcast();
-      } else {
-        log(`!   could not unpack ${path.basename(target)}`);
-      }
-    });
-    return { ok: true, unpacking: true, path: destination };
+    child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Expand-Archive -LiteralPath '${target.replace(/'/g, "''")}' -DestinationPath '${destination.replace(/'/g, "''")}' -Force`], { windowsHide: true, stdio: "ignore" });
+  } else if (process.platform === "darwin") {
+    // ditto keeps the archive's own structure and handles the metadata a zip
+    // from a Mac carries, which the plain unzip would drop.
+    child = spawn("ditto", ["-x", "-k", target, destination], { stdio: "ignore" });
+  } else if (extension === ".zip" || extension === ".jar") {
+    child = spawn("unzip", ["-q", "-o", target, "-d", destination], { stdio: "ignore" });
+  } else {
+    fs.mkdirSync(destination, { recursive: true });
+    child = spawn("tar", ["-xf", target, "-C", destination], { stdio: "ignore" });
   }
-  return { ok: false, error: "Unpacking archives is only supported on Windows." };
+  if (!child) return { ok: false, error: "This archive cannot be unpacked here." };
+  child.on("error", () => log(`!   could not unpack ${path.basename(target)} — the unpacking tool is missing`));
+  child.on("exit", code => {
+    if (code === 0) {
+      log(`✓   unpacked ${path.basename(target)} into Veyra Apps`);
+      broadcast();
+    } else {
+      log(`!   could not unpack ${path.basename(target)}`);
+    }
+  });
+  return { ok: true, unpacking: true, path: destination };
 }
 
 function sendToVeyra(target) {
@@ -1285,9 +1309,18 @@ function installUpdate() {
   broadcast();
   log("↑   closing Veyra to install the new build");
   // The installer runs on its own: this process has to exit for it to replace
-  // the files it is running from.
+  // the files it is running from. A Windows build is an .exe that installs
+  // itself; a Mac build is a disk image the visitor drags Veyra out of; a Linux
+  // build is an AppImage that replaces the file it was launched from.
   try {
-    spawn(installer, [], { detached: true, stdio: "ignore", windowsHide: false }).unref();
+    if (process.platform === "win32") {
+      spawn(installer, [], { detached: true, stdio: "ignore", windowsHide: false }).unref();
+    } else if (process.platform === "darwin") {
+      shell.openPath(installer).catch(() => {});
+    } else {
+      fs.chmodSync(installer, 0o755);
+      spawn(installer, [], { detached: true, stdio: "ignore" }).unref();
+    }
   } catch (error) {
     state.update.installing = false;
     return { ok: false, error: `Could not start the installer: ${error.message}` };
@@ -2088,9 +2121,33 @@ function registerIpc() {
 }
 
 function applyLoginItem(config) {
+  const enabled = Boolean(config.startWithWindows);
+  // Linux has no login-item API in Electron, so the autostart entry is written
+  // the way every desktop on Linux expects to find one. Removing the file is
+  // how it is turned off; leaving a stale entry would start an app the visitor
+  // has already told not to start.
+  if (process.platform === "linux") {
+    try {
+      const dir = path.join(app.getPath("home"), ".config", "autostart");
+      const file = path.join(dir, "veyra-relay.desktop");
+      if (!enabled) { fs.rmSync(file, { force: true }); return; }
+      fs.mkdirSync(dir, { recursive: true });
+      const exec = process.env.APPIMAGE || process.execPath;
+      fs.writeFileSync(file, [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Veyra",
+        `Exec="${exec}" --hidden`,
+        "X-GNOME-Autostart-enabled=true",
+        "Terminal=false",
+        ""
+      ].join("\n"));
+    } catch {}
+    return;
+  }
   try {
     app.setLoginItemSettings({
-      openAtLogin: Boolean(config.startWithWindows),
+      openAtLogin: enabled,
       openAsHidden: true,
       args: ["--hidden"]
     });

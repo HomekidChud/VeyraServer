@@ -10,7 +10,9 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win --publish never",
-    "dist:portable": "electron-builder --win portable --publish never"
+    "dist:portable": "electron-builder --win portable --publish never",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:linux": "electron-builder --linux --publish never"
   },
   "devDependencies": {
     "electron": "^33.2.0",
@@ -59,6 +61,55 @@
     },
     "portable": {
       "artifactName": "Veyra.${ext}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.png",
+      "artifactName": "Veyra-${arch}.${ext}",
+      "identity": null
+    },
+    "dmg": {
+      "artifactName": "Veyra-${arch}.${ext}"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "category": "Utility",
+      "icon": "build/icon.png",
+      "artifactName": "Veyra-${arch}.${ext}",
+      "synopsis": "Veyra Relay",
+      "description": "Veyra Relay on your computer: pairing, status, downloads and apps, in one window that lives in the tray.",
+      "maintainer": "HomekidChud <334192910+HomekidChud@users.noreply.github.com>"
     }
   }
 }

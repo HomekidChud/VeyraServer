@@ -186,4 +186,35 @@ assert.match(androidWorkflow, /relay-app-android-latest/, "and publishes the APK
 assert.match(androidWorkflow, /apksigner"\s+verify/, "a signature is checked before it is published");
 assert.match(androidWorkflow, /Veyra-Android\.apk/, "with one file name, so a new build replaces the old download");
 
+// ── the same app on the other desktops ───────────────────────────────────
+// The relay is one program, not a Windows program and two ports of it. macOS
+// and Linux are built from this same package, so each has to name its own
+// targets, and the update channel has to match the machine asking for it: a
+// Mac that downloads a .exe has downloaded something it cannot run.
+const macTargets = pkg.build.mac.target.map(entry => entry.target);
+assert.ok(macTargets.includes("dmg"), "a Mac gets a disk image");
+assert.ok(macTargets.includes("zip"), "and a zip for the people who prefer one");
+for (const entry of pkg.build.mac.target) {
+  assert.deepEqual(entry.arch, ["x64", "arm64"], "Intel and Apple Silicon are both built");
+}
+assert.match(pkg.build.mac.artifactName, /Veyra-\$\{arch\}\.\$\{ext\}$/, "each Mac build keeps a name that says which Mac it is for");
+
+const linuxTargets = pkg.build.linux.target.map(entry => entry.target);
+assert.ok(linuxTargets.includes("AppImage"), "a Linux machine can run it without installing");
+assert.ok(linuxTargets.includes("deb"), "and Debian and Ubuntu get a package");
+for (const entry of pkg.build.linux.target) {
+  assert.deepEqual(entry.arch, ["x64", "arm64"], "both common Linux architectures are built");
+}
+
+assert.match(main, /relay-app-\$\{UPDATE_CHANNEL\}-latest/, "each platform checks the release named after it");
+assert.match(main, /UPDATE_CHANNEL = process\.platform === "darwin" \? "macos"/, "and the Mac channel is the Mac one");
+assert.match(main, /Veyra-\$\{process\.arch\}\.dmg/, "the Mac update is a disk image, not an installer for another system");
+assert.match(main, /"ditto"/, "macOS unpacks archives with the tool macOS ships");
+assert.match(main, /"unzip"/, "and Linux unpacks them with the tools Linux ships");
+assert.match(main, /autostart/, "Linux starts at login through an autostart entry, not a Windows registry");
+assert.match(workflow, /dist:mac/, "the workflow builds the Mac app");
+assert.match(workflow, /dist:linux/, "and the Linux one");
+assert.match(workflow, /relay-app-macos-latest/, "the Mac build is published under a name of its own");
+assert.match(workflow, /relay-app-linux-latest/, "and so is the Linux build");
+
 console.log("relay-app-structure: ok");
