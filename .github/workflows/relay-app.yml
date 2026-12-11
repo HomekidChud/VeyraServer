@@ -96,3 +96,167 @@ jobs:
             relay-app/dist/*.exe
             relay-app/dist/latest.json
           make_latest: false
+
+
+  # macOS is the same Electron app, packaged as a disk image and a zip for both
+  # kinds of Mac: Intel (x64) and Apple Silicon (arm64). The app itself already
+  # chooses Chrome, Edge or Chromium from /Applications, and the tray, login
+  # item and window behaviour come from Electron, so nothing here is a second
+  # implementation — only a second place to build it.
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: relay-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: relay-app/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      # The same rule as Windows: the patch is the run number, so an update can
+      # always be told apart from the build before it. Both architectures share
+      # this number because they are one release.
+      - name: Give this build its own version
+        run: |
+          set -euo pipefail
+          version=$(node -e 'const p=require("./package.json");const [a,b]=p.version.split(".");console.log(`${a}.${b}.${process.env.GITHUB_RUN_NUMBER}`)')
+          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.version=process.argv[1];fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")' "$version"
+          echo "VEYRA_APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "this build is $version"
+
+      - name: Build the app
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Check what came out
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          test "$(ls dist/*.dmg | wc -l)" -ge 2
+          test "$(ls dist/*-arm64.dmg | wc -l)" -ge 1
+          test "$(ls dist/*-x64.dmg | wc -l)" -ge 1
+
+      # The manifest is written by the job that built the files, so the version
+      # it names can never disagree with the build that produced them.
+      - name: Write the update manifest
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const manifest = {
+              version: pkg.version,
+              build: Number(process.env.GITHUB_RUN_NUMBER),
+              commit: process.env.GITHUB_SHA.slice(0, 7),
+              releasedAt: new Date().toISOString(),
+              notes: `Veyra ${pkg.version} for macOS, built from ${process.env.GITHUB_SHA.slice(0, 7)}.`
+            };
+            fs.writeFileSync("dist/latest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veyra-macos
+          path: |
+            relay-app/dist/*.dmg
+            relay-app/dist/*.zip
+          if-no-files-found: error
+
+      # One tag and fixed names, so the download link stays the same between
+      # builds the way the Windows one does.
+      - name: Publish the download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: relay-app-macos-latest
+          name: Veyra for macOS (latest build)
+          body: |
+            The relay as a Mac app: pair once, keep it in the menu bar, and pages and files that refuse Veyra come through this computer. Builds for Intel and Apple Silicon.
+          files: |
+            relay-app/dist/*.dmg
+            relay-app/dist/*.zip
+            relay-app/dist/latest.json
+          make_latest: false
+
+  # Linux gets an AppImage, which runs without installing, and a .deb for the
+  # machines that prefer a package. Both architectures are built because both
+  # are common: x64 desktops and arm64 laptops and boards.
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: relay-app/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Give this build its own version
+        run: |
+          set -euo pipefail
+          version=$(node -e 'const p=require("./package.json");const [a,b]=p.version.split(".");console.log(`${a}.${b}.${process.env.GITHUB_RUN_NUMBER}`)')
+          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.version=process.argv[1];fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")' "$version"
+          echo "VEYRA_APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "this build is $version"
+
+      - name: Build the app
+        run: npm run dist:linux
+
+      - name: Check what came out
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          test "$(ls dist/*.AppImage | wc -l)" -ge 2
+          test "$(ls dist/*.deb | wc -l)" -ge 2
+          test "$(ls dist/*-arm64.AppImage | wc -l)" -ge 1
+
+      - name: Write the update manifest
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const manifest = {
+              version: pkg.version,
+              build: Number(process.env.GITHUB_RUN_NUMBER),
+              commit: process.env.GITHUB_SHA.slice(0, 7),
+              releasedAt: new Date().toISOString(),
+              notes: `Veyra ${pkg.version} for Linux, built from ${process.env.GITHUB_SHA.slice(0, 7)}.`
+            };
+            fs.writeFileSync("dist/latest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veyra-linux
+          path: |
+            relay-app/dist/*.AppImage
+            relay-app/dist/*.deb
+          if-no-files-found: error
+
+      - name: Publish the download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: relay-app-linux-latest
+          name: Veyra for Linux (latest build)
+          body: |
+            The relay as a Linux app: an AppImage that runs without installing, and a .deb for Debian and Ubuntu. Builds for x64 and arm64.
+          files: |
+            relay-app/dist/*.AppImage
+            relay-app/dist/*.deb
+            relay-app/dist/latest.json
+          make_latest: false
