@@ -24,6 +24,7 @@ const styles = read("src/renderer/styles.css");
 const viewer = read("src/renderer/viewer.js");
 const viewerPage = read("src/renderer/viewer.html");
 const server = fs.readFileSync(path.join(__dirname, "..", "src", "server.js"), "utf8");
+const workflow = fs.readFileSync(path.join(__dirname, "..", ".github", "workflows", "relay-app.yml"), "utf8");
 
 // ── it builds a real Windows program ──────────────────────────────────────
 assert.match(pkg.build.win.icon, /icon\.ico$/, "the Windows build has an icon of its own");
@@ -38,6 +39,18 @@ assert.match(pkg.build.nsis.artifactName, /^Veyra-Setup\.\$\{ext\}$/,
 const extra = pkg.build.extraResources.find(entry => entry.to === "relay/veyra-relay.js");
 assert.ok(extra, "the relay script ships inside the app");
 assert.equal(extra.from, "../relay/veyra-relay.js", "and it is the repository's own relay");
+
+// The updater compares version numbers, so a build that ships without a new
+// number tells every copy of the app that it is already up to date. The build
+// stamps the run number as the patch version and records it in the manifest.
+assert.match(workflow, /\$version = "\$\(\$parts\[0\]\)\.\$\(\$parts\[1\]\)\.\$env:GITHUB_RUN_NUMBER"/,
+  "each build takes the run number as its patch version");
+assert.ok(workflow.indexOf("Give this build its own version") < workflow.indexOf("npm run dist"),
+  "the number is set before the app is packaged, so the program carries it");
+assert.match(workflow, /build      = \[int\]\$env:GITHUB_RUN_NUMBER/,
+  "the manifest names the build");
+assert.match(workflow, /commit     = \$env:GITHUB_SHA\.Substring\(0, 7\)/,
+  "and the commit it came from, so two builds are never confused");
 
 // ── it runs the relay the same way the console command did ────────────────
 assert.match(main, /ELECTRON_RUN_AS_NODE: "1"/,
