@@ -1,0 +1,84 @@
+plugins { id "com.android.application" }
+
+def versionCodeValue = (findProperty("veyra.versionCode") ?: "1").toInteger()
+def versionNameValue = findProperty("veyra.versionName") ?: "1.0.0"
+def abiList = (findProperty("veyra.abiList") ?: "arm64-v8a,armeabi-v7a,x86_64").split(",") as List
+
+android {
+  namespace "app.veyra.relay"
+  compileSdk 34
+
+  defaultConfig {
+    applicationId "app.veyra.relay"
+    minSdk 24
+    targetSdk 34
+    versionCode versionCodeValue
+    versionName versionNameValue
+    ndk { abiFilters(*abiList) }
+    externalNativeBuild {
+      cmake {
+        // Node is built against the shared C++ runtime, so this app links the
+        // same one rather than the static default.
+        arguments "-DANDROID_STL=c++_shared"
+        cppFlags "-std=c++17"
+      }
+    }
+  }
+
+  // The sideload key. It is in the repository on purpose: updates only install
+  // over an older copy when the signature matches, so the key cannot be
+  // regenerated per build. It signs nothing but this app's own downloads.
+  signingConfigs {
+    release {
+      storeFile file("../keystore/veyra-keystore.p12")
+      storeType "PKCS12"
+      storePassword "veyra-relay"
+      keyAlias "veyra"
+      keyPassword "veyra-relay"
+    }
+  }
+
+  buildTypes {
+    debug { applicationIdSuffix "" }
+    release {
+      minifyEnabled false
+      signingConfig signingConfigs.release
+    }
+  }
+
+  sourceSets {
+    main {
+      // libnode.so and the app's own JNI bridge are packaged side by side here.
+      jniLibs.srcDirs = ["src/main/jniLibs"]
+      assets.srcDirs = ["src/main/assets"]
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path "src/main/cpp/CMakeLists.txt"
+      version "3.22.1"
+    }
+  }
+
+  packagingOptions {
+    jniLibs { useLegacyPackaging true }
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+
+  // The window shows its own version, and the service decides whether the
+  // packaged relay script needs installing again, so the constants are needed.
+  buildFeatures {
+    buildConfig true
+  }
+}
+
+dependencies {
+  // FileProvider is the only reason this app depends on anything at all: it is
+  // what lets another app open a file this one downloaded.
+  implementation "androidx.core:core:1.13.1"
+}

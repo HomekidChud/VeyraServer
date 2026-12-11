@@ -1,0 +1,120 @@
+name: Veyra for Android
+
+# The phone app is the same relay, embedded. Node runs inside the app as a
+# library, the relay script ships in the APK, and the window is served from a
+# loopback address inside the app, so there is no second implementation to keep
+# in step. This workflow builds that APK and publishes it beside the desktop
+# build, under the same version.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "relay-app/android/**"
+      - "relay/veyra-relay.js"
+      - "scripts/prepare-android.mjs"
+      - ".github/workflows/relay-android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: relay-android
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Take the version the desktop build published
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/desktop
+          gh release download relay-app-latest --pattern latest.json --dir /tmp/desktop --clobber || true
+          if [ -f /tmp/desktop/latest.json ]; then
+            node -e '
+              const fs = require("fs");
+              const read = JSON.parse(fs.readFileSync("/tmp/desktop/latest.json", "utf8"));
+              // Both builds start from the same push. If the desktop one has not
+              // finished yet, the published manifest still describes the previous
+              // commit, so this goes one build further rather than shipping a
+              // phone app that is a version behind the script inside it.
+              const here = (process.env.GITHUB_SHA || "").slice(0, 7);
+              const same = read.commit === here;
+              const build = Number(read.build || 0) + (same ? 0 : 1);
+              const [major, minor] = String(read.version || "1.0.0").split(".");
+              const name = same ? read.version : `${major}.${minor}.${build}`;
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `name=${name}\nbuild=${build}\n`);
+            '
+          else
+            echo "no desktop build published yet, using this run's number"
+          fi
+
+      - name: Put Node and the relay script in place
+        env:
+          VEYRA_APP_VERSION: ${{ steps.version.outputs.name }}
+          VEYRA_BUILD: ${{ steps.version.outputs.build || github.run_number }}
+        run: node scripts/prepare-android.mjs
+
+      - name: Install the build tools the app compiles against
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1" > /dev/null
+
+      - name: Build the APK
+        working-directory: relay-app/android
+        run: gradle --no-daemon assembleRelease
+
+      - name: Check what came out
+        working-directory: relay-app/android
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          test -f "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 24 "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$apk" | head -3
+          libs=$(unzip -l "$apk" | grep -c "libnode.so" || true)
+          echo "libnode.so in $libs architectures"
+          test "$libs" -ge 3
+          unzip -l "$apk" | grep -q "assets/nodejs/relay.js"
+          unzip -l "$apk" | grep -q "assets/ui/index.html"
+
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VEYRA_VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          cp relay-app/android/app/build/outputs/apk/release/app-release.apk /tmp/Veyra-Android.apk
+          export VEYRA_APK_BYTES=$(stat -c %s /tmp/Veyra-Android.apk)
+          node scripts/android-manifest.mjs /tmp/latest.json
+          gh release view relay-app-android-latest > /dev/null 2>&1 \
+            || gh release create relay-app-android-latest \
+                 --title "Veyra for Android" \
+                 --notes "The relay as an app: pair it once and this phone carries downloads, opens files and holds sessions for Veyra." \
+                 --latest=false
+          gh release upload relay-app-android-latest /tmp/Veyra-Android.apk /tmp/latest.json --clobber
+          gh release edit relay-app-android-latest \
+            --notes "Veyra for Android $(node -p "require('/tmp/latest.json').version"). Install it, pair it, leave it running."
