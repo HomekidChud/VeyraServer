@@ -199,6 +199,16 @@ for (const entry of pkg.build.mac.target) {
 }
 assert.match(pkg.build.mac.artifactName, /Veyra-\$\{arch\}\.\$\{ext\}$/, "each Mac build keeps a name that says which Mac it is for");
 
+// Apple Silicon will not run a bundle with no signature at all: macOS reports
+// the download as damaged. A build without a certificate signs ad hoc, and a
+// build with one keeps the real signature, so every Mac download can start.
+const afterPack = read("build/after-pack.js");
+assert.equal(pkg.build.afterPack, "./build/after-pack.js", "the Mac build runs a signing hook");
+assert.match(afterPack, /"--force", "--deep", "--sign", "-"/, "the hook signs ad hoc when nothing else has");
+assert.match(afterPack, /"--verify", "--deep", "--strict"/, "and checks the result instead of assuming it worked");
+assert.match(workflow, /Check the signature/, "the build verifies the signature it ships");
+assert.match(workflow, /codesign --verify --deep --strict/, "with the tool that decides whether macOS will run it");
+
 const linuxTargets = pkg.build.linux.target.map(entry => entry.target);
 assert.ok(linuxTargets.includes("AppImage"), "a Linux machine can run it without installing");
 assert.ok(linuxTargets.includes("deb"), "and Debian and Ubuntu get a package");

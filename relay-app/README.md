@@ -58,6 +58,18 @@ background mode is on, so the app stays silent until it is asked for.
 | Hide the tray icon | the tray icon and its menu, leaving only the hotkey |
 | Hide when unfocused | the window hides itself when focus is lost |
 
+## If macOS says Veyra is damaged
+
+A build without a Developer ID certificate is signed ad hoc, which macOS allows
+to run but does not vouch for. If the download is still refused, right-click the
+app and choose **Open** once, or clear the download flag:
+
+```
+xattr -dr com.apple.quarantine /Applications/Veyra.app
+```
+
+A notarized build does not need either step.
+
 ## Downloads
 
 Downloads is a queue, not one request at a time: links are fetched with a
@@ -143,9 +155,19 @@ Silicon; `npm run dist:linux` builds AppImages and `.deb` packages for x64 and
 arm64. Every build carries `../relay/veyra-relay.js` inside the app, so the app
 is never a version behind the console relay.
 
-Builds are unsigned unless the machine building them has a certificate. Windows
-SmartScreen and macOS Gatekeeper will say so the first time; signing is a
-build-machine concern, not a code path in the app.
+macOS builds are signed ad hoc when the build machine has no Developer ID
+certificate. Apple Silicon will not run a bundle with no signature at all, so
+without one the app looks damaged; the ad-hoc signature lets it start, but
+Gatekeeper still asks the visitor to confirm the first launch of a download. If
+the build machine has a certificate (`CSC_LINK` or `CSC_NAME`), electron-builder
+signs with it instead and the ad-hoc step leaves that signature alone.
+
+For a download that Gatekeeper will open without a prompt, the build needs a
+Developer ID Application certificate and notarization. Neither ships in the
+repository: they are secrets on the build machine.
+
+Windows SmartScreen has the same first-run question, and signing it is the same
+kind of build-machine concern.
 
 ## Where things live
 
@@ -161,6 +183,18 @@ build-machine concern, not a code path in the app.
 The pairing credential in `config.json` is what lets this computer act for the
 session. It is stored locally and never sent anywhere except the Veyra server
 you set in Settings.
+
+## If macOS says Veyra is damaged
+
+A build without a Developer ID certificate is signed ad hoc, which macOS allows
+to run but does not vouch for. If the download is still refused, right-click the
+app and choose **Open** once, or clear the download flag:
+
+```
+xattr -dr com.apple.quarantine /Applications/Veyra.app
+```
+
+A notarized build does not need either step.
 
 ## Download
 
