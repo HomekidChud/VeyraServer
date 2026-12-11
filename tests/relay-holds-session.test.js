@@ -3,8 +3,9 @@
 // A session with a relay attached must not end on its own. It used to end on
 // the idle/hard TTL (with a tunnel-only relay that never polls, nothing ever
 // refreshed the hold), which visitors read as "the relay disconnected when my
-// session ended". A paid plan's time limit is still a commercial limit and is
-// left alone; the relay pairing outlives it either way.
+// session ended". The plan's time limit goes with it: the work is running on
+// the visitor's own computer, so the minutes are not being spent — the session
+// is unlimited while the relay is held, and the limit returns when it stops.
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { WebSocket } = require("ws");
@@ -32,6 +33,10 @@ const { RelayTunnel } = require("../src/network/relay-tunnel");
   now += 90_000;
 
   assert.equal(manager.checkLimit("plain-session"), true, "a session without a relay still hits its limit");
+  assert.equal(manager.checkLimit("relayed-session"), false, "a relayed session is past its plan minutes and still runs");
+  assert.equal(manager.has("relayed-session"), true, "and is still there");
+  assert.equal(manager.remainingMs(manager.peek("relayed-session")), null, "with nothing left to count down");
+  assert.equal(manager.expiresAt(manager.peek("relayed-session")), null, "and no expiry to report");
 
   // Idle TTL, not the plan limit: a relayed session is never idle-expired.
   const idleManager = new SessionManager({ timeLimitMs: 0, idleTtlMs: 60_000, hardTtlMs: 60_000, relayHoldMs: 120_000, now: () => now, sweepMs: 0 });

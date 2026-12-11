@@ -421,6 +421,9 @@ async function readCapped(response, cap) {
 // the only path between the two.
 const DOWNLOAD_ROOT = process.env.VEYRA_DOWNLOAD_DIR || path.join(os.homedir(), "Downloads", "Veyra");
 const MAX_DOWNLOAD_BYTES = Math.max(64, Number(process.env.VEYRA_DOWNLOAD_MAX_MB) || 4096) * 1024 * 1024;
+// The handoff store takes 512 MB, and that is the ceiling here too: sending a
+// file back is an upload, not a second download.
+const MAX_SHARE_BYTES = Math.min(512, Math.max(1, Number(process.env.VEYRA_SHARE_MAX_MB) || 512)) * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 
 function downloadRoot() {
@@ -539,6 +542,51 @@ function openOnComputer(job) {
   }
 }
 
+// Sending a file back is the return leg of a download: the bytes are already on
+// this computer, so the relay uploads them to Veyra's handoff store and answers
+// with the link Veyra can open. Nothing is fetched twice, and the file does not
+// travel through the answer channel, so a large one is not refused for its size.
+async function shareWithVeyra(job) {
+  const raw = String(job.path || "");
+  if (!raw) return { id: job.id, error: "No file was named.", errorCode: "DEVICE_SHARE_PATH_REQUIRED" };
+  let resolved;
+  try { resolved = path.resolve(raw); } catch { return { id: job.id, error: "That path cannot be read.", errorCode: "DEVICE_SHARE_REFUSED" }; }
+  // Same rule as opening: only what this relay put in its own folder can be
+  // uploaded, so a job cannot post the visitor's documents to Veyra.
+  const root = path.resolve(downloadRoot()) + path.sep;
+  if (!(resolved + path.sep).startsWith(root)) {
+    return { id: job.id, error: "That file is outside the folder this relay downloads into.", errorCode: "DEVICE_SHARE_REFUSED" };
+  }
+  let stat;
+  try { stat = fs.statSync(resolved); } catch { return { id: job.id, error: "That file is no longer on this computer.", errorCode: "DEVICE_OPEN_MISSING" }; }
+  if (!stat.isFile()) return { id: job.id, error: "Only a single file can be sent back.", errorCode: "DEVICE_SHARE_REFUSED" };
+  if (stat.size > MAX_SHARE_BYTES) {
+    return { id: job.id, error: `That file is ${(stat.size / 1048576).toFixed(1)} MB, past the ${Math.round(MAX_SHARE_BYTES / 1048576)} MB handoff limit.`, errorCode: "DEVICE_SHARE_TOO_LARGE" };
+  }
+  const name = path.basename(resolved);
+  try {
+    const response = await fetch(`${server}/api/relay/share?code=${encodeURIComponent(code)}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-length": String(stat.size),
+        "x-veyra-relay-secret": secret,
+        "x-veyra-relay-file": JSON.stringify({ name, size: stat.size })
+      },
+      // Streamed from disk: a 300 MB file is not read into memory to be sent.
+      body: fs.createReadStream(resolved),
+      duplex: "half",
+      signal: AbortSignal.timeout(600000)
+    });
+    const answer = await response.json().catch(() => null);
+    if (!response.ok || !answer || answer.ok === false) throw new Error(answer?.error || `the server answered ${response.status}`);
+    say(`↑   sent ${name} back to Veyra (${(stat.size / 1048576).toFixed(1)} MB)`);
+    return { id: job.id, ok: true, kind: "share", path: resolved, name, size: stat.size, url: answer.url };
+  } catch (error) {
+    return { id: job.id, error: `That file could not be sent back: ${error.message}`, errorCode: "DEVICE_SHARE_FAILED" };
+  }
+}
+
 function tooLarge(job, bytes) {
   const size = (Number(bytes || 0) / (1024 * 1024)).toFixed(1);
   const limit = (MAX_BODY_BYTES / (1024 * 1024)).toFixed(0);
@@ -553,6 +601,7 @@ function tooLarge(job, bytes) {
 async function runJob(job) {
   if (job && job.kind === "download") return saveDownload(job);
   if (job && job.kind === "open") return openOnComputer(job);
+  if (job && job.kind === "share") return shareWithVeyra(job);
   if (job && job.kind === "stream-open") return openEventStream(job);
   if (job && job.kind === "stream-close") return closeEventStream(job);
   if (job && job.kind === "ws-open") return openSiteSocket(job);
@@ -1522,7 +1571,7 @@ function relayCaps() {
   // Downloads and opens need no browser: they are the disk and the programs
   // this computer already has, so a machine without Chrome can still hold a
   // file Veyra downloaded or start the app it needs.
-  const caps = ["download", "open"];
+  const caps = ["download", "open", "share"];
   if (BROWSER_MODE && !browserDisabled && (browserState || findBrowser())) caps.push("render", "act");
   return caps.join(",");
 }
@@ -2587,7 +2636,7 @@ async function main() {
 
 // Required by the tests: the relay is a script, but its browser solver has to
 // be exercisable without a pairing code.
-module.exports = { solveInBrowser, renderPage, actPage, saveDownload, openOnComputer, cleanFileName, uniquePath, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, wantsDocumentRequest, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
+module.exports = { solveInBrowser, renderPage, actPage, saveDownload, openOnComputer, shareWithVeyra, cleanFileName, uniquePath, closeActingTabs, relayCaps, loadInBrowser, findBrowser, looksChallenged, looksChallengedTitle, looksBlockedAnswer, presentTab, waitOutChallenge, wantsDocumentRequest, cookieHeaderFor, mergeCookieHeaders, rememberCookies, runJob, MiniSocket, sessionGone, RelayRefused, liftAssetInBrowser, fetchLiftedWithCookies, withHostLift, liftableHeaders, isBigResult, MAX_BODY_BYTES, readLiftedBody, LIFT_READ_CHUNK, ASSET_FETCH_SCRIPT, LIFT_READ_EXPR };
 
 // `curl … | node -` evaluates this file from stdin, where `require.main` is
 // undefined, so the guard below was false and the relay exited with no output

@@ -74,12 +74,17 @@ const { createRelayFirstPolicy } = require("../src/network/relay-first-hosts");
   now += 3 * 60_000;
   assert.equal(sessions.checkLimit("sess-2"), true, "once the relay stops, the session expires normally");
 
-  // A plan limit is a commercial limit, not a session idle limit: it is not held.
+  // A relay-held session is not spending the plan's minutes: the work runs on
+  // the visitor's own computer, so the limit is suspended while that relay
+  // polls and applies again once it stops.
   const limited = sessions.create("sess-3", { timeLimitMs: 60_000 });
   assert.ok(limited, "limited session created");
   sessions.markRelay("sess-3");
   now += 61_000;
-  assert.equal(sessions.checkLimit("sess-3"), true, "a paid-plan limit still ends the browsing session");
+  assert.equal(sessions.remainingMs(limited), null, "a relay-held session has no countdown");
+  assert.equal(sessions.checkLimit("sess-3"), false, "so the plan's limit does not end it");
+  now += 3 * 60_000;
+  assert.equal(sessions.checkLimit("sess-3"), true, "once the relay stops, the limit applies again");
 
   // ---- relay-first hosts --------------------------------------------------
   const policy = createRelayFirstPolicy();
