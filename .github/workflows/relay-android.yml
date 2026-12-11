@@ -12,6 +12,16 @@ on:
       - "relay-app/android/**"
       - "relay/veyra-relay.js"
       - "scripts/prepare-android.mjs"
+      - "scripts/android-manifest.mjs"
+      - ".github/workflows/relay-android.yml"
+  # A change to the phone app is checked before it lands, not after: the build
+  # either produces a signed APK or it does not.
+  pull_request:
+    paths:
+      - "relay-app/android/**"
+      - "relay/veyra-relay.js"
+      - "scripts/prepare-android.mjs"
+      - "scripts/android-manifest.mjs"
       - ".github/workflows/relay-android.yml"
   workflow_dispatch:
 
@@ -102,6 +112,7 @@ jobs:
           unzip -l "$apk" | grep -q "assets/ui/index.html"
 
       - name: Publish it
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VEYRA_VERSION: ${{ steps.version.outputs.name }}
