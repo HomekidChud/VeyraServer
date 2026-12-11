@@ -58,18 +58,6 @@ background mode is on, so the app stays silent until it is asked for.
 | Hide the tray icon | the tray icon and its menu, leaving only the hotkey |
 | Hide when unfocused | the window hides itself when focus is lost |
 
-## If macOS says Veyra is damaged
-
-A build without a Developer ID certificate is signed ad hoc, which macOS allows
-to run but does not vouch for. If the download is still refused, right-click the
-app and choose **Open** once, or clear the download flag:
-
-```
-xattr -dr com.apple.quarantine /Applications/Veyra.app
-```
-
-A notarized build does not need either step.
-
 ## Downloads
 
 Downloads is a queue, not one request at a time: links are fetched with a
@@ -186,15 +174,17 @@ you set in Settings.
 
 ## If macOS says Veyra is damaged
 
-A build without a Developer ID certificate is signed ad hoc, which macOS allows
-to run but does not vouch for. If the download is still refused, right-click the
-app and choose **Open** once, or clear the download flag:
+A build without a Developer ID certificate is signed ad hoc: macOS will run it,
+but it does not vouch for who made it. If the download is still refused, open
+**System Settings > Privacy & Security** and choose **Open Anyway** for Veyra;
+on macOS 14 and earlier you can also right-click the app and choose **Open**
+once. Clearing the download flag works too:
 
 ```
 xattr -dr com.apple.quarantine /Applications/Veyra.app
 ```
 
-A notarized build does not need either step.
+A notarized build needs none of these steps.
 
 ## Download
 
