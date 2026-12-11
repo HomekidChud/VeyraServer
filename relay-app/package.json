@@ -81,8 +81,7 @@
       ],
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
-      "artifactName": "Veyra-${arch}.${ext}",
-      "identity": null
+      "artifactName": "Veyra-${arch}.${ext}"
     },
     "dmg": {
       "artifactName": "Veyra-${arch}.${ext}"
@@ -110,7 +109,8 @@
       "synopsis": "Veyra Relay",
       "description": "Veyra Relay on your computer: pairing, status, downloads and apps, in one window that lives in the tray.",
       "maintainer": "HomekidChud <334192910+HomekidChud@users.noreply.github.com>"
-    }
+    },
+    "afterPack": "./build/after-pack.js"
   },
   "homepage": "https://github.com/HomekidChud/VeyraServer"
 }
