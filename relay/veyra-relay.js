@@ -517,7 +517,7 @@ async function saveDownload(job) {
 // Opening a file is opening a file on someone's computer, so the path has to be
 // one this relay put there. Anything outside the download folder is refused:
 // a job that could name any path could name an untrusted program.
-function openOnComputer(job) {
+async function openOnComputer(job) {
   const raw = String(job.path || "");
   if (!raw) return { id: job.id, error: "No file was named.", errorCode: "DEVICE_OPEN_PATH_REQUIRED" };
   let resolved;
@@ -527,6 +527,26 @@ function openOnComputer(job) {
     return { id: job.id, error: "That file is outside the folder this relay downloads into.", errorCode: "DEVICE_OPEN_REFUSED" };
   }
   if (!fs.existsSync(resolved)) return { id: job.id, error: "That file is no longer on this computer.", errorCode: "DEVICE_OPEN_MISSING" };
+  // On a phone there is no `open` or `xdg-open` to call, and no process may be
+  // started from app storage. The app that hosts this relay answers a small
+  // request instead and asks Android to hand the file to whatever opens it.
+  const host = process.env.VEYRA_ANDROID_OPEN || "";
+  if (host) {
+    try {
+      const answer = await fetch(host, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: path.basename(resolved) })
+      }).then(response => response.json());
+      if (!answer || !answer.ok) {
+        return { id: job.id, error: answer?.error || "This phone could not open that file.", errorCode: "DEVICE_OPEN_FAILED" };
+      }
+      say(`✓   opened ${path.basename(resolved)} on this phone`);
+      return { id: job.id, ok: true, kind: "open", path: resolved, name: path.basename(resolved) };
+    } catch (error) {
+      return { id: job.id, error: `This phone could not open that file: ${error.message}`, errorCode: "DEVICE_OPEN_FAILED" };
+    }
+  }
   const [command, args] = process.platform === "win32"
     ? ["cmd", ["/c", "start", "", resolved]]
     : process.platform === "darwin"
@@ -2643,7 +2663,11 @@ module.exports = { solveInBrowser, renderPage, actPage, saveDownload, openOnComp
 // and status 0 — it looked like the command simply did nothing. Node reports
 // those runs as argv[1] === "-".
 const fromStdin = process.argv[1] === "-";
-const isEntry = require.main === module || (fromStdin && !module.parent);
+// The phone app cannot start a process, so it loads this file into the same Node
+// instance that hosts it. That run has a parent module, which is why it names
+// itself: without this the relay would load and quietly do nothing.
+const embedded = process.env.VEYRA_RELAY_EMBED === "1";
+const isEntry = require.main === module || (fromStdin && !module.parent) || embedded;
 
 if (WORKER_MODE && isEntry) {
   // One bad job must not take the relay down mid-page. The supervisor restarts a

@@ -139,4 +139,51 @@ assert.match(styles, /--color-ink:/, "the palette lives in one place");
 assert.match(styles, /prefers-reduced-motion/, "animation is optional");
 assert.match(styles, /@media \(max-width/, "and the layout narrows with the window");
 
+// ── the same relay, on a phone ────────────────────────────────────────────
+// Android will not start a program from app storage, so the phone app cannot be
+// a wrapper around a binary. Node is a library the app loads, the relay script
+// is copied into the APK, and the window is a page served from inside the app.
+const androidDir = path.join(appDir, "android");
+const android = file => fs.readFileSync(path.join(androidDir, file), "utf8");
+const manifest = android("app/src/main/AndroidManifest.xml");
+const bootstrap = android("app/src/main/assets/nodejs/index.js");
+const bridge = android("app/src/main/java/app/veyra/relay/BridgeServer.java");
+const service = android("app/src/main/java/app/veyra/relay/RelayService.java");
+const nativeBridge = android("app/src/main/cpp/veyra_node.cpp");
+const gradle = android("app/build.gradle");
+const properties = android("gradle.properties");
+const prepare = fs.readFileSync(path.join(__dirname, "..", "scripts", "prepare-android.mjs"), "utf8");
+const androidWorkflow = fs.readFileSync(path.join(__dirname, "..", ".github", "workflows", "relay-android.yml"), "utf8");
+const relayScript = fs.readFileSync(path.join(__dirname, "..", "relay", "veyra-relay.js"), "utf8");
+
+assert.match(properties, /veyra\.abiList=arm64-v8a,armeabi-v7a,x86_64/, "every phone architecture is built");
+assert.match(prepare, /nodejs-mobile-v\$\{nodeVersion\}-android\.zip/, "Node comes from a fixed release, not a floating one");
+assert.match(prepare, /18\.20\.4/, "and at a version the relay's own code needs");
+assert.match(prepare, /app", "src", "main", "assets", "nodejs", "relay\.js"/, "the relay script is the one the desktop app ships");
+
+assert.match(nativeBridge, /node::Start/, "Node is started through its own entry point");
+assert.match(nativeBridge, /Java_app_veyra_relay_NodeRuntime_startNode/, "and reached from one Java call");
+assert.match(service, /startForeground/, "the relay is a foreground service, so Android does not kill it in a pocket");
+assert.match(manifest, /foregroundServiceType="dataSync"/, "declared for the work it does");
+assert.match(bootstrap, /VEYRA_RELAY_WORKER/, "it runs as the worker rather than supervising a child process");
+assert.match(bootstrap, /VEYRA_RELAY_EMBED/, "and is told it is the entry point, since it is loaded not run");
+assert.match(bootstrap, /VEYRA_RELAY_BROWSER: "0"/, "a phone has no desktop browser to drive, and says so");
+assert.match(bootstrap, /VEYRA_ANDROID_OPEN/, "opening a file goes through the app");
+
+assert.match(relayScript, /VEYRA_ANDROID_OPEN/, "the relay knows about the phone's opener");
+assert.match(relayScript, /VEYRA_RELAY_EMBED === "1"/, "and runs when the app loads it");
+assert.match(bridge, /127\.0\.0\.1/, "the window is served on loopback only");
+assert.match(bridge, /api\/open/, "opening a download is one of its requests");
+assert.match(bridge, /api\/share/, "sending it to another app is another");
+assert.match(manifest, /androidx\.core\.content\.FileProvider/, "another app may read a file this one downloaded");
+assert.match(manifest, /networkSecurityConfig/, "cleartext is allowed only where it never leaves the phone");
+assert.match(gradle, /keystore\/veyra-keystore\.p12/, "the app is signed with a key that stays the same, so updates install over it");
+assert.ok(fs.existsSync(path.join(androidDir, "keystore", "veyra-keystore.p12")), "and that key is in the repository");
+
+assert.match(androidWorkflow, /assembleRelease/, "the phone build is a release build");
+assert.match(androidWorkflow, /relay-app-latest/, "it takes the version the desktop build published");
+assert.match(androidWorkflow, /relay-app-android-latest/, "and publishes the APK under its own name");
+assert.match(androidWorkflow, /apksigner"\s+verify/, "a signature is checked before it is published");
+assert.match(androidWorkflow, /Veyra-Android\.apk/, "with one file name, so a new build replaces the old download");
+
 console.log("relay-app-structure: ok");

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">Veyra</string>
+  <string name="channel_name">Relay</string>
+  <string name="channel_description">Keeps the relay running while the phone is out of your hand.</string>
+</resources>

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Veyra relay</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="shell">
+  <header class="bar">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M6 7 L16 25 L26 7" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <div class="bar-text">
+      <h1>Veyra relay</h1>
+      <p id="where">this phone</p>
+    </div>
+    <span class="chip" id="version">1.0.0</span>
+  </header>
+
+  <section class="panel" aria-labelledby="state-title">
+    <h2 id="state-title">Connection</h2>
+    <p class="state" id="state">
+      <span class="dot" aria-hidden="true"></span>
+      <span id="state-text">Checking</span>
+    </p>
+    <dl class="facts">
+      <div><dt>Code</dt><dd id="code">not paired</dd></div>
+      <div><dt>Server</dt><dd id="server">veyraserver</dd></div>
+    </dl>
+    <p class="hint" id="hint">Paste the pairing code from Veyra to let this phone carry its work.</p>
+    <div class="acts">
+      <button id="toggle" class="primary" type="button">Start</button>
+      <button id="pair" type="button">Pair</button>
+    </div>
+    <form id="pair-form" class="pair" hidden>
+      <label for="code-input">Pairing code</label>
+      <input id="code-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="VY-XXXX-XXXX" />
+      <label for="secret-input">Secret</label>
+      <input id="secret-input" name="secret" type="password" autocomplete="off" spellcheck="false" placeholder="from the same line" />
+      <button class="primary" type="submit">Save and start</button>
+    </form>
+  </section>
+
+  <section class="panel" aria-labelledby="files-title">
+    <h2 id="files-title">Files on this phone</h2>
+    <p class="hint" id="files-hint">Anything Veyra downloads lands here, and opens with whatever app on this phone handles it.</p>
+    <ul class="files" id="files"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="log-title">
+    <h2 id="log-title">Log</h2>
+    <pre class="log" id="log"></pre>
+  </section>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -7,3 +7,16 @@ data/
 
 # Hallmark render-tier screenshots: produced locally, not shipped.
 relay-app/src/renderer/.hallmark/
+
+# The Android build's downloads: Node itself, its headers, and the relay script
+# copied in beside them are produced by scripts/prepare-android.mjs on every
+# build, so they are never committed.
+relay-app/android/.cache/
+relay-app/android/.gradle/
+relay-app/android/build/
+relay-app/android/app/build/
+relay-app/android/local.properties
+relay-app/android/app/src/main/jniLibs/
+relay-app/android/app/src/main/cpp/libnode/
+relay-app/android/app/src/main/assets/nodejs/relay.js
+relay-app/android/app/.cxx/
