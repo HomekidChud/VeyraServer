@@ -172,6 +172,6 @@ so the same link always gives the newest build:
 - Windows portable: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-latest/Veyra.exe
 - macOS Intel: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-macos-latest/Veyra-x64.dmg
 - macOS Apple Silicon: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-macos-latest/Veyra-arm64.dmg
-- Linux AppImage (x64): https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-linux-latest/Veyra-x64.AppImage
+- Linux AppImage (x64): https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-linux-latest/Veyra-x86_64.AppImage
 - Linux AppImage (arm64): https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-linux-latest/Veyra-arm64.AppImage
 - Android: https://github.com/HomekidChud/VeyraServer/releases/download/relay-app-android-latest/Veyra-Android.apk
