@@ -33,6 +33,22 @@ jobs:
       - name: Install
         run: npm ci
 
+      # Every build gets a number of its own. The updater compares numbers, so
+      # two builds sharing a version are indistinguishable: the second one can
+      # ship real changes and every copy in the world still says "you are on the
+      # newest build". Major and minor stay hand-picked; the patch is the run
+      # number, which only ever goes up.
+      - name: Give this build its own version
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $parts = $pkg.version.Split(".")
+          $version = "$($parts[0]).$($parts[1]).$env:GITHUB_RUN_NUMBER"
+          $pkg.version = $version
+          $pkg | ConvertTo-Json -Depth 30 | Set-Content -Path package.json -Encoding utf8
+          "VEYRA_APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "this build is $version"
+
       - name: Build the app
         run: npm run dist
         env:
@@ -54,8 +70,10 @@ jobs:
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $manifest = [ordered]@{
             version    = $pkg.version
+            build      = [int]$env:GITHUB_RUN_NUMBER
+            commit     = $env:GITHUB_SHA.Substring(0, 7)
             releasedAt = (Get-Date).ToUniversalTime().ToString("o")
-            notes      = "The newest Veyra build."
+            notes      = "Veyra $($pkg.version), built from $($env:GITHUB_SHA.Substring(0, 7))."
           } | ConvertTo-Json
           Set-Content -Path dist/latest.json -Value $manifest -Encoding utf8
 
