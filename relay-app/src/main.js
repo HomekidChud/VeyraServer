@@ -1356,8 +1356,14 @@ async function loadMachines() {
 
 // ── window and tray ────────────────────────────────────────────────────────
 function iconPath(name) {
+  // In a checkout the icons sit next to src/. In an installed app they are
+  // copied into Contents/Resources/build (resources/build next to the
+  // executable elsewhere) because an asar cannot be read by the tray. Without
+  // that copy the tray falls back to an empty image, which is an invisible
+  // icon in the corner of the screen.
   const candidates = [
     path.join(__dirname, "..", "build", name),
+    path.join(process.resourcesPath || "", "build", name),
     path.join(process.resourcesPath || "", "app.asar.unpacked", "build", name)
   ];
   return candidates.find(candidate => fs.existsSync(candidate)) || "";
@@ -1922,9 +1928,51 @@ function updateTray() {
   ]));
 }
 
+// ── the menu bar on a Mac ──────────────────────────────────────────────────
+// An app with no menu bar is not a Mac app. Cmd+C, Cmd+V, Cmd+Z and Cmd+Q are
+// menu items, not keys the window handles itself, so without this a text field
+// in the window is somewhere you cannot paste into and Cmd+Q does nothing.
+function createApplicationMenu() {
+  if (process.platform !== "darwin") return;
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    {
+      label: APP_NAME,
+      submenu: [
+        { role: "about", label: `About ${APP_NAME}` },
+        { type: "separator" },
+        { role: "hide", label: `Hide ${APP_NAME}` },
+        { role: "hideOthers", label: "Hide Others" },
+        { role: "unhide", label: "Show All" },
+        { type: "separator" },
+        { role: "quit", label: `Quit ${APP_NAME}` }
+      ]
+    },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" }
+  ]));
+  app.setAboutPanelOptions({
+    applicationName: APP_NAME,
+    applicationVersion: app.getVersion(),
+    version: app.getVersion(),
+    copyright: "Veyra",
+    credits: "The relay on this computer: pairing, downloads, apps and session folders.",
+    iconPath: iconPath("icon.png") || undefined
+  });
+}
+
 function createTray() {
-  const trayIcon = iconPath("tray.png") || iconPath("icon.png");
-  tray = new Tray(trayIcon ? nativeImage.createFromPath(trayIcon) : nativeImage.createEmpty());
+  // The menu bar is not a place for a coloured square. macOS wants a template
+  // image — a shape carried in its alpha channel — and paints it black or white
+  // to suit the menu bar behind it; a colour icon there looks like a sticker.
+  const template = process.platform === "darwin";
+  const file = template ? iconPath("trayTemplate.png") : iconPath("tray.png");
+  let image = nativeImage.createFromPath(file || iconPath("icon.png") || "");
+  if (template && !image.isEmpty()) {
+    image = image.resize({ width: 18, height: 18 });
+    image.setTemplateImage(true);
+  }
+  tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image);
   tray.on("click", () => showWindow());
   updateTray();
 }
@@ -2149,11 +2197,15 @@ function applyLoginItem(config) {
     return;
   }
   try {
-    app.setLoginItemSettings({
-      openAtLogin: enabled,
-      openAsHidden: true,
-      args: ["--hidden"]
-    });
+    // macOS records the login item and starts the app with no arguments, so
+    // the app has to decide for itself to come up quiet (config.startHidden).
+    // Windows can be told both things.
+    const settings = { openAtLogin: enabled };
+    if (process.platform === "win32") {
+      settings.openAsHidden = true;
+      settings.args = ["--hidden"];
+    }
+    app.setLoginItemSettings(settings);
   } catch {}
 }
 
@@ -2179,6 +2231,13 @@ if (!app.requestSingleInstanceLock()) {
     // verdict already in hand instead of a spinner.
     refreshCapacity().catch(() => {});
     mainWindow.__toolWindow = Boolean(config.stealth?.enabled && config.stealth?.hideFromAltTab && process.platform === "win32");
+    createApplicationMenu();
+    // In an installed copy the .icns is already the Dock icon; run from a
+    // checkout, the Dock would show Electron's own mark instead.
+    if (process.platform === "darwin" && app.dock) {
+      const mark = iconPath("icon.png");
+      if (mark) { try { app.dock.setIcon(mark); } catch {} }
+    }
     createTray();
     applyStealth();
     mainWindow.once("ready-to-show", () => {
