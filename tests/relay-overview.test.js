@@ -92,7 +92,7 @@ const OTHER = "ffffffffffffffffffffffffffffffff";
   assert.match(source, /app\.get\('\/api\/relay\/overview'/, "the overview has an endpoint");
   assert.match(source, /app\.get\('\/api\/relay\/overview'[\s\S]{0,200}relayAccessFor\(req\.query\.code, req\)/, "the overview is authenticated exactly like the relay");
   assert.match(source, /if \(typeof req\.body\?\.relayOnly === "boolean"\) prefs\.relayOnly = req\.body\.relayOnly;/, "a session can pin every request to its relay");
-  assert.match(source, /\["relay", "proxy", "browser", "auto"\]\.includes\(req\.body\.pageEngine\)/, "the page engine choice is stored with the session");
+  assert.match(source, /\["relay", "relay-chromium", "relay-both", "proxy", "browser", "auto"\]\.includes\(req\.body\.pageEngine\)/, "the page engine choice is stored with the session");
 
   console.log("Veyra relay overview checks passed");
 })().catch(error => { console.error(error); process.exit(1); });
