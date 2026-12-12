@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
 <title>Veyra relay</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
@@ -19,40 +20,75 @@
     <span class="chip" id="version">1.0.0</span>
   </header>
 
-  <section class="panel" aria-labelledby="state-title">
-    <h2 id="state-title">Connection</h2>
-    <p class="state" id="state">
-      <span class="dot" aria-hidden="true"></span>
-      <span id="state-text">Checking</span>
-    </p>
-    <dl class="facts">
-      <div><dt>Code</dt><dd id="code">not paired</dd></div>
-      <div><dt>Server</dt><dd id="server">veyraserver</dd></div>
-    </dl>
-    <p class="hint" id="hint">Paste the pairing code from Veyra to let this phone carry its work.</p>
-    <div class="acts">
-      <button id="toggle" class="primary" type="button">Start</button>
-      <button id="pair" type="button">Pair</button>
-    </div>
-    <form id="pair-form" class="pair" hidden>
-      <label for="code-input">Pairing code</label>
-      <input id="code-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="VY-XXXX-XXXX" />
-      <label for="secret-input">Secret</label>
-      <input id="secret-input" name="secret" type="password" autocomplete="off" spellcheck="false" placeholder="from the same line" />
-      <button class="primary" type="submit">Save and start</button>
-    </form>
-  </section>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Sections">
+    <span class="rail" id="rail" aria-hidden="true"></span>
+    <button class="tab" id="tab-relay" role="tab" type="button"
+            aria-controls="view-relay" aria-selected="true" tabindex="0">Relay</button>
+    <button class="tab" id="tab-files" role="tab" type="button"
+            aria-controls="view-files" aria-selected="false" tabindex="-1">
+      Files<span class="count" id="file-count" hidden>0</span>
+    </button>
+    <button class="tab" id="tab-log" role="tab" type="button"
+            aria-controls="view-log" aria-selected="false" tabindex="-1">Log</button>
+  </nav>
 
-  <section class="panel" aria-labelledby="files-title">
-    <h2 id="files-title">Files on this phone</h2>
-    <p class="hint" id="files-hint">Anything Veyra downloads lands here, and opens with whatever app on this phone handles it.</p>
-    <ul class="files" id="files"></ul>
-  </section>
+  <main id="views">
+    <section class="view" id="view-relay" role="tabpanel" aria-labelledby="tab-relay" tabindex="0">
+      <div class="panel">
+        <h2>Connection</h2>
+        <p class="state" id="state">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="state-text">Checking</span>
+        </p>
+        <dl class="facts">
+          <div><dt>Code</dt><dd id="code">not paired</dd></div>
+          <div><dt>Server</dt><dd id="server">veyraserver</dd></div>
+        </dl>
+        <p class="hint" id="hint">Paste the pairing code from Veyra to let this phone carry its work.</p>
+        <div class="acts">
+          <button id="toggle" class="primary" type="button">Start</button>
+          <button id="pair" type="button">Pair</button>
+        </div>
+        <form id="pair-form" class="pair" hidden>
+          <label for="code-input">Pairing code</label>
+          <input id="code-input" name="code" autocomplete="off" autocapitalize="characters"
+                 spellcheck="false" placeholder="VY-XXXX-XXXX" />
+          <label for="secret-input">Secret</label>
+          <input id="secret-input" name="secret" type="password" autocomplete="off"
+                 spellcheck="false" placeholder="from the same line" />
+          <button class="primary" type="submit">Save and start</button>
+        </form>
+      </div>
 
-  <section class="panel" aria-labelledby="log-title">
-    <h2 id="log-title">Log</h2>
-    <pre class="log" id="log"></pre>
-  </section>
+      <div class="panel">
+        <h2>What this phone does</h2>
+        <ul class="jobs">
+          <li><span class="job">Downloads</span><span class="job-why">Files Veyra fetches are saved here, on this phone.</span></li>
+          <li><span class="job">Opens</span><span class="job-why">A file opens with whatever app on the phone handles it.</span></li>
+          <li><span class="job">Sessions</span><span class="job-why">While this phone holds a session, it has no time limit.</span></li>
+          <li class="off"><span class="job">Pages</span><span class="job-why">Rendering a page needs a desktop browser, so the computer does that.</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="view" id="view-files" role="tabpanel" aria-labelledby="tab-files" tabindex="0" hidden>
+      <div class="panel">
+        <h2>Files on this phone</h2>
+        <p class="hint" id="files-hint">Anything Veyra downloads lands here, and opens with whatever app on this phone handles it.</p>
+        <ul class="files" id="files"></ul>
+      </div>
+    </section>
+
+    <section class="view" id="view-log" role="tabpanel" aria-labelledby="tab-log" tabindex="0" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Log</h2>
+          <button id="clear-log" class="small" type="button">Clear</button>
+        </div>
+        <pre class="log" id="log"></pre>
+      </div>
+    </section>
+  </main>
 </div>
 <script src="app.js"></script>
 </body>

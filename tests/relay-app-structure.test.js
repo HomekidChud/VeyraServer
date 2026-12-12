@@ -228,4 +228,54 @@ assert.match(workflow, /dist:linux/, "and the Linux one");
 assert.match(workflow, /relay-app-macos-latest/, "the Mac build is published under a name of its own");
 assert.match(workflow, /relay-app-linux-latest/, "and so is the Linux build");
 
+// ── one window, three tabs ────────────────────────────────────────────────
+// The phone screen was a single scroll with the log pinned under everything
+// else, which on a phone means the log is what you see last and the pairing
+// form is one of the things you scroll past. It is three sections behind a tab
+// strip now, and it has to stay a real tab strip: named tabs, one panel at a
+// time, and the state the accessibility tree reads kept honest.
+const phonePage = android("app/src/main/assets/ui/index.html");
+const phoneScript = android("app/src/main/assets/ui/app.js");
+const phoneStyles = android("app/src/main/assets/ui/styles.css");
+
+assert.match(phonePage, /role="tablist"/, "the phone screen has a tab strip");
+for (const name of ["relay", "files", "log"]) {
+  assert.match(phonePage, new RegExp(`id="tab-${name}"[^>]*role="tab"`), `the ${name} tab is a tab`);
+  assert.match(phonePage, new RegExp(`aria-controls="view-${name}"`), `the ${name} tab says which panel it opens`);
+  assert.match(phonePage, new RegExp(`id="view-${name}"[^>]*role="tabpanel"`), `and ${name} is a panel`);
+}
+assert.equal((phonePage.match(/role="tab"/g) || []).length, 3, "there are exactly three tabs");
+assert.equal((phonePage.match(/role="tabpanel"/g) || []).length, 3, "and three panels");
+assert.match(phonePage, /aria-selected="true"[^>]*>Relay/, "Relay is the one that opens first");
+assert.match(phoneScript, /function showTab/, "one function decides which panel is showing");
+assert.match(phoneScript, /tab\.setAttribute\("aria-selected"/, "and keeps the tab strip's state honest");
+assert.match(phoneScript, /translateX\(\$\{/, "the underline slides rather than being redrawn");
+assert.match(phoneStyles, /\.rail \{[^}]*transform/s, "with a transform, not a width");
+assert.match(phoneScript, /localStorage\.setItem\("veyra-relay-tab"/, "the strip remembers which tab was open");
+assert.match(phoneStyles, /\[hidden\] \{ display: none !important; \}/, "hiding a panel actually hides it");
+assert.match(phoneScript, /api\/status/, "the panels are fed by the same status request as before");
+assert.match(phoneScript, /api\/clear-log/, "the log tab can empty the log");
+
+// ── a Mac app once it is installed, not just a Mac build ──────────────────
+// The bundle was being produced, but the app inside it was still a Windows app
+// wearing a Unix path: no menu bar, a colour icon in a monochrome menu bar, and
+// icons the installed copy could not reach at all.
+assert.match(main, /Menu\.setApplicationMenu/, "a Mac app has a menu bar");
+assert.match(main, /role: "editMenu"/, "with Edit, so Cmd+C and Cmd+V have somewhere to go");
+assert.match(main, /role: "quit"/, "and Quit where a Mac user looks for it");
+assert.match(main, /setAboutPanelOptions/, "and an About panel that names the build");
+
+const shippedIcons = pkg.build.extraResources.find(entry => entry.to === "build");
+assert.ok(shippedIcons && shippedIcons.from === "build",
+  "the icons are copied beside the app, because the tray cannot read them from inside the asar");
+assert.ok(shippedIcons.filter.includes("trayTemplate.png"), "including the one the menu bar needs");
+assert.match(main, /path\.join\(process\.resourcesPath \|\| "", "build", name\)/,
+  "and the app looks for them where they were put");
+assert.ok(fs.existsSync(path.join(appDir, "build", "trayTemplate.png")), "the menu bar image exists");
+assert.ok(fs.existsSync(path.join(appDir, "build", "trayTemplate@2x.png")), "at both pixel densities");
+assert.match(main, /setTemplateImage\(true\)/, "and is marked as a template, so macOS paints it black or white");
+assert.match(main, /resize\(\{ width: 18, height: 18 \}\)/, "at the size a menu bar icon is");
+assert.match(main, /if \(process\.platform === "win32"\) \{\s*settings\.openAsHidden/,
+  "the login item stops handing Windows-only arguments to a Mac");
+
 console.log("relay-app-structure: ok");
