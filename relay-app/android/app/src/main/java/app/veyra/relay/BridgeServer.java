@@ -40,18 +40,34 @@ final class BridgeServer {
 
   void start() {
     if (thread != null) return;
+    // Bind before returning, so the page the activity loads next finds a
+    // listening socket instead of a refused connection.
+    try {
+      socket = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
+    } catch (IOException error) {
+      // Already bound by an earlier instance of this app: that one is serving.
+      socket = null;
+      return;
+    }
+    final ServerSocket server = socket;
     thread = new Thread(() -> {
       try {
-        socket = new ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"));
-        while (!socket.isClosed()) {
-          Socket client = socket.accept();
-          try {
-            handle(client);
-          } catch (Exception ignored) {
-            // A request that goes wrong must not take the server with it.
-          } finally {
-            client.close();
-          }
+        while (!server.isClosed()) {
+          final Socket client = server.accept();
+          // One thread per connection: the WebView opens several at once and
+          // keeps them alive, so a single serial loop stalls the whole page.
+          Thread worker = new Thread(() -> {
+            try {
+              client.setSoTimeout(10000);
+              handle(client);
+            } catch (Exception ignored) {
+              // A request that goes wrong must not take the server with it.
+            } finally {
+              try { client.close(); } catch (IOException ignored) {}
+            }
+          }, "veyra-bridge-request");
+          worker.setDaemon(true);
+          worker.start();
         }
       } catch (IOException ignored) {
       }
@@ -70,13 +86,37 @@ final class BridgeServer {
   }
 
   private void handle(Socket client) throws Exception {
-    // Every request here is small, so it is read whole: a byte count taken from
-    // a decoded reader would cut a multi-byte character in half.
-    byte[] raw = readBounded(client.getInputStream(), 256 * 1024);
-    String text = new String(raw, StandardCharsets.UTF_8);
-    int split = text.indexOf("\r\n\r\n");
-    String head = split < 0 ? text : text.substring(0, split);
-    String payload = split < 0 ? "" : text.substring(split + 4);
+    // Read the head, then exactly Content-Length bytes of body. Reading until
+    // the client closes would hang forever: the WebView holds the connection
+    // open waiting for the answer.
+    InputStream in = client.getInputStream();
+    java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+    byte[] block = new byte[8192];
+    int headEnd = -1;
+    while (headEnd < 0 && buffer.size() < 64 * 1024) {
+      int read = in.read(block);
+      if (read < 0) break;
+      buffer.write(block, 0, read);
+      headEnd = indexOf(buffer.toByteArray(), "\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    }
+    if (headEnd < 0) return;
+    byte[] all = buffer.toByteArray();
+    String head = new String(all, 0, headEnd, StandardCharsets.UTF_8);
+    int length = 0;
+    for (String line : head.split("\r\n")) {
+      if (line.toLowerCase().startsWith("content-length:")) {
+        try { length = Integer.parseInt(line.substring(15).trim()); } catch (NumberFormatException ignored) {}
+      }
+    }
+    length = Math.min(length, 256 * 1024);
+    java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+    body.write(all, headEnd + 4, all.length - headEnd - 4);
+    while (body.size() < length) {
+      int read = in.read(block);
+      if (read < 0) break;
+      body.write(block, 0, read);
+    }
+    String payload = new String(body.toByteArray(), StandardCharsets.UTF_8);
     String[] lines = head.split("\r\n");
     if (lines.length == 0) return;
     String[] parts = lines[0].split(" ");
@@ -242,6 +282,15 @@ final class BridgeServer {
     return "application/octet-stream";
   }
 
+  private static int indexOf(byte[] data, byte[] needle) {
+    outer:
+    for (int i = 0; i + needle.length <= data.length; i += 1) {
+      for (int j = 0; j < needle.length; j += 1) if (data[i + j] != needle[j]) continue outer;
+      return i;
+    }
+    return -1;
+  }
+
   private static byte[] readBounded(InputStream in, int limit) throws IOException {
     java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
     byte[] block = new byte[8192];
@@ -259,7 +308,7 @@ final class BridgeServer {
   }
 
   private static void send(OutputStream out, int code, String type, byte[] body) throws IOException {
-    String head = "HTTP/1.1 " + code + " OK\r\nContent-Type: " + type
+    String head = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Not Found") + "\r\nContent-Type: " + type
         + "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     out.write(head.getBytes(StandardCharsets.UTF_8));
     out.write(body);
