@@ -1293,6 +1293,10 @@ async function downloadUpdate() {
     log(`✓   downloaded Veyra ${state.update.version} (${(received / 1048576).toFixed(1)} MB)`);
     broadcast();
     notify(`Veyra ${state.update.version} is ready`, "Open Veyra and choose Restart to update.");
+    // In background mode nobody is going to open the window and press Restart,
+    // so on Windows the update installs itself, silently, and Veyra comes back
+    // up hidden.
+    scheduleHiddenInstall();
     return { ok: true, path: target };
   } catch (error) {
     state.update.error = `Could not download the update: ${error.message}`;
@@ -1305,7 +1309,34 @@ async function downloadUpdate() {
   }
 }
 
-function installUpdate() {
+// Background mode on Windows: no installer window, no "Restart" button, no
+// notification. The update is installed when nothing is being carried or
+// downloaded, and the new copy starts hidden because the setting that makes it
+// hidden lives in the config file, which the installer leaves alone.
+function hiddenUpdateWanted() {
+  if (process.platform !== "win32") return false;
+  return Boolean(readConfig().stealth?.enabled);
+}
+
+function relayBusy() {
+  return state.downloads.some(item => item.state === "downloading" || item.state === "queued");
+}
+
+let hiddenInstallTimer = null;
+function scheduleHiddenInstall() {
+  if (!hiddenUpdateWanted() || !state.update.ready || state.update.installing) return;
+  clearTimeout(hiddenInstallTimer);
+  // Try again in five minutes rather than interrupting a download in progress.
+  if (relayBusy()) {
+    hiddenInstallTimer = setTimeout(scheduleHiddenInstall, 5 * 60_000);
+    hiddenInstallTimer.unref?.();
+    return;
+  }
+  log("↑   background mode: installing the new build silently");
+  installUpdate({ silent: true });
+}
+
+function installUpdate({ silent = false } = {}) {
   const installer = state.update.path;
   if (!installer || !fs.existsSync(installer)) return { ok: false, error: "The update has not been downloaded yet." };
   state.update.installing = true;
@@ -1317,7 +1348,13 @@ function installUpdate() {
   // build is an AppImage that replaces the file it was launched from.
   try {
     if (process.platform === "win32") {
-      spawn(installer, [], { detached: true, stdio: "ignore", windowsHide: false }).unref();
+      // /S installs without a window, --updated tells the installer this is an
+      // upgrade, and --force-run starts the app again afterwards even though
+      // the wizard never showed its Finish page. Without the last one a silent
+      // update would quietly end the relay.
+      const hidden = silent || hiddenUpdateWanted();
+      const args = hidden ? ["/S", "--updated", "--force-run"] : [];
+      spawn(installer, args, { detached: true, stdio: "ignore", windowsHide: hidden }).unref();
     } else if (process.platform === "darwin") {
       shell.openPath(installer).catch(() => {});
     } else {
@@ -2257,7 +2294,13 @@ if (!app.requestSingleInstanceLock()) {
     }
     loadMachines();
     setTimeout(() => checkForUpdate({ quiet: true }), 4000);
-    setInterval(() => checkForUpdate({ quiet: true }), 6 * 60 * 60_000).unref?.();
+    // Background mode checks every hour, because nobody is watching the window
+    // to notice a new build; otherwise every six hours is plenty.
+    const updateTick = setInterval(() => {
+      const hourly = Boolean(readConfig().stealth?.enabled);
+      if (hourly || Date.now() - (state.update.checkedAt || 0) >= 6 * 60 * 60_000 - 60_000) checkForUpdate({ quiet: true });
+    }, 60 * 60_000);
+    updateTick.unref?.();
     setInterval(() => loadMachines(), 60_000).unref?.();
   });
 

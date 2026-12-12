@@ -57,3 +57,11 @@ that on every push that touches the app and publishes `Veyra-Android.apk` to the
 `keystore/veyra-keystore.p12` is committed on purpose. Android only installs an
 update over an existing app when the signature matches, so the key has to be the
 same for every build; it signs nothing else.
+
+## Page engines on a phone
+
+The Relay Proxy engine works on a phone: pages and files come through the
+phone's connection. Relay Chromium and Relay Chromium + Relay Proxy need a
+browser on the relay's computer, which a phone relay does not have, so it does
+not announce the `render` capability and Veyra keeps fetching pages through it
+as plain bytes.

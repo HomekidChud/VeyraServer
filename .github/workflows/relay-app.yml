@@ -9,6 +9,7 @@ on:
     paths:
       - "relay-app/**"
       - "relay/veyra-relay.js"
+      - "scripts/install-mac.sh"
       - ".github/workflows/relay-app.yml"
   workflow_dispatch:
 
@@ -198,6 +199,7 @@ jobs:
             relay-app/dist/*.dmg
             relay-app/dist/*.zip
             relay-app/dist/latest.json
+            scripts/install-mac.sh
           make_latest: false
 
   # Linux gets an AppImage, which runs without installing, and a .deb for the
