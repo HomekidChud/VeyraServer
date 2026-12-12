@@ -110,6 +110,23 @@ function relayOnlyFor(sid, rec = null) {
   const code = relayCodeFor(sid, record);
   return !!code && deviceEgress.connected(code);
 }
+// Page engines that run on the visitor's own computer. "relay" is the Relay
+// Proxy: every request is fetched there and a page is only rendered in the
+// computer's browser when a site challenges it. "relay-chromium" renders every
+// page in that computer's Chromium, with no fallback. "relay-both" renders in
+// Chromium and, if the browser cannot render a page, falls back to the Relay
+// Proxy so the page still loads.
+const RELAY_PAGE_ENGINES = ["relay", "relay-chromium", "relay-both"];
+function relayPageEngineFor(sid, rec = null) {
+  const record = rec || (sid ? sessionManager.peek(sid) : null);
+  const engine = String(record?.prefs?.pageEngine || "");
+  return RELAY_PAGE_ENGINES.includes(engine) ? engine : "";
+}
+function relayRendersEveryPage(sid) {
+  const engine = relayPageEngineFor(sid);
+  return (engine === "relay-chromium" || engine === "relay-both") && relayOnlyFor(sid)
+    && deviceEgress.renderCapable(relayCodeFor(sid));
+}
 function relayRequiredButOffline(sid, rec = null) {
   if (!sid || RELAY_MODE !== "required") return false;
   const record = rec || sessionManager.peek(sid);
@@ -3426,6 +3443,10 @@ async function fetchCached(url, opts = {}) {
       // exit, one retry through that same relay is always the right next step.
       const retryable = only && method !== "POST" && method !== "PUT" && method !== "PATCH" && method !== "DELETE";
       if (!retryable) throw error;
+      // Relay Chromium + Relay Proxy: a render that failed is not tried a
+      // second time in the same browser. The view handler falls back to the
+      // plain relayed fetch, which is the whole point of that engine.
+      if (renderInBrowser && relayPageEngineFor(sid, rec) === "relay-both") throw error;
       result = await (upstreamFetchBuffer || fetchBuffer)(url, {
         ...opts, signal, cached: null, ...deviceOpts
       });
@@ -7961,7 +7982,7 @@ app.post('/api/session/:sid/prefs', (req, res) => {
   // the paired relay (nothing escalates to Chromium), `false` is the legacy
   // opt-out, and absence means "use the relay whenever it is connected".
   if (typeof req.body?.relayOnly === "boolean") prefs.relayOnly = req.body.relayOnly;
-  if (typeof req.body?.pageEngine === "string" && ["relay", "proxy", "browser", "auto"].includes(req.body.pageEngine)) prefs.pageEngine = req.body.pageEngine;
+  if (typeof req.body?.pageEngine === "string" && ["relay", "relay-chromium", "relay-both", "proxy", "browser", "auto"].includes(req.body.pageEngine)) prefs.pageEngine = req.body.pageEngine;
   rec.prefs = prefs;
   res.json({ ok: true, prefs: rec.prefs, blocked: rec.blocked || 0 });
 });
@@ -10332,7 +10353,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   const googleSearchView = isGoogleSearchUrl(canonical) && !!sid
     && relayOnlyFor(sid) && deviceEgress.renderCapable(relayCodeFor(sid));
   const renderView = mode === "view" && method === "GET" && !download && !mediaRequest
-    && (String(query.render || "") === "1" || googleSearchView || deviceEgress.renderHostMarked(sid, hostOf(canonical)));
+    && (String(query.render || "") === "1" || googleSearchView || relayRendersEveryPage(sid) || deviceEgress.renderHostMarked(sid, hostOf(canonical)));
   if (renderView && sid && String(query.render || "") === "1") deviceEgress.markRenderHost(sid, hostOf(canonical));
   // A state-changing request (login, form submit, like, delete) invalidates
   // every cached rendered page for this session.
@@ -10527,7 +10548,14 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     const bodyTimeoutMs = mediaRequest ? CFG.mediaBodyTimeoutMs : (chatGPTView ? Math.min(CFG.bodyTimeoutMs, 8000) : CFG.bodyTimeoutMs);
     let result = await browserScheduler.request(null, () => {
       if (record.abort.signal.aborted || sessionManager.checkLimit(sid)) throw Object.assign(new Error("Session deleted."), { code: "SESSION_EXPIRED" });
-      return fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc || renderView, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download, secFetchDest: String(req.get("Sec-Fetch-Dest") || ""), ...(renderView ? { render: true, settleMs: 2000 } : {}) });
+      const fetchView = extra => fetchCached(canonical, { method, headers, body, referrer, preserveQuery, sessionId: sid, requestId: req.veyraRequestId, userAgent: effectiveUserAgent || undefined, limit: requestLimit, retries, limitForContentType, noCache: download || method !== "GET" || mediaRequest || hasAuthorization || isNextRsc || renderView, timeout: mediaRequest ? CFG.mediaRequestTimeoutMs : (chatGPTView ? Math.min(CFG.requestTimeoutMs, 8000) : CFG.requestTimeoutMs), bodyTimeoutMs, streamOversize: mode === "resource", passthroughBinary: mode === "resource" && !download && CFG.proxyPassthroughBinary, passthroughEventStream: mode === "resource" && !download, secFetchDest: String(req.get("Sec-Fetch-Dest") || ""), ...(renderView ? { render: true, settleMs: 2000 } : {}), ...extra });
+      // Relay Chromium + Relay Proxy: if the computer's browser cannot render
+      // this page, the same relay fetches it as plain bytes instead of failing.
+      if (!renderView || relayPageEngineFor(sid) !== "relay-both") return fetchView({});
+      return fetchView({}).catch(error => {
+        if (record.abort.signal.aborted || error?.code === "SESSION_EXPIRED") throw error;
+        return fetchView({ render: undefined, settleMs: undefined });
+      });
     }, { priority: browserPriority + (mediaRequest ? 30 : 0), host: hostOf(canonical), signal: record.abort.signal });
   // Some HLS CDNs reject synthetic page headers with a non-standard 471 and
   // an empty body. Retry only an un-ranged playlist once without referrer and
