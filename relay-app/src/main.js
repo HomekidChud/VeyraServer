@@ -58,7 +58,11 @@ let tray = null;
 let quitting = false;
 let relay = null;          // the child process, when running
 let relayStartedAt = 0;
+let relayStarting = false;
 let lastExit = null;
+let renderBridge = null;   // the loopback server that lends this app's Chromium
+let renderWindow = null;
+let renderQueue = Promise.resolve();
 
 // ── settings ────────────────────────────────────────────────────────────────
 // Everything the app needs to come back the same after a restart lives in one
@@ -229,6 +233,211 @@ function detectBrowser(config) {
   return found;
 }
 
+// ── Veyra Chromium for Relay Chromium ──────────────────────────────────────
+// The relay child is plain Node, so it cannot open the Chromium that is already
+// inside this Electron app. Relay Chromium used to fall back to a browser that
+// happened to be installed separately, and on a machine without Chrome or Edge
+// it could not render at all. This loopback bridge lends the app's own Chromium
+// to the child: no second browser, no downloaded Chromium, and no page ever
+// rendered from Veyra's address.
+const RENDER_PARTITION = "persist:veyra-relay-render";
+
+function sendBridgeJson(res, status, body) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "content-length": Buffer.byteLength(text)
+  });
+  res.end(text);
+}
+
+function readBridgeBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+    req.on("data", chunk => {
+      size += chunk.length;
+      if (size > 64 * 1024) {
+        reject(new Error("The render request is too large."));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on("end", () => {
+      try { resolve(JSON.parse(body || "{}")); }
+      catch { reject(new Error("The render request is not JSON.")); }
+    });
+    req.on("error", reject);
+  });
+}
+
+function bridgeTokenMatches(value, expected) {
+  const left = Buffer.from(String(value || ""));
+  const right = Buffer.from(String(expected || ""));
+  return left.length === right.length && left.length > 0 && crypto.timingSafeEqual(left, right);
+}
+
+function renderWindowForBridge() {
+  if (renderWindow && !renderWindow.isDestroyed()) return renderWindow;
+  renderWindow = new BrowserWindow({
+    show: false,
+    width: 1365,
+    height: 900,
+    backgroundColor: "#ffffff",
+    webPreferences: {
+      partition: RENDER_PARTITION,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false
+    }
+  });
+  const contents = renderWindow.webContents;
+  contents.setUserAgent(DESKTOP_UA);
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-attach-webview", event => event.preventDefault());
+  renderWindow.on("closed", () => {
+    if (renderWindow && renderWindow.isDestroyed()) renderWindow = null;
+  });
+  return renderWindow;
+}
+
+function renderInWindow(window, url, { settleMs = 0, timeoutMs = 45000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const contents = window.webContents;
+    let done = false;
+    let timer = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      contents.removeListener("did-finish-load", loaded);
+      contents.removeListener("did-fail-load", failed);
+      window.removeListener("closed", closed);
+    };
+    const finish = (error, value) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const closed = () => finish(new Error("Veyra Chromium closed before the page finished."));
+    const failed = (_event, code, description, _validated, isMainFrame) => {
+      if (isMainFrame === false) return;
+      finish(new Error(description || `Veyra Chromium could not load the page (${code}).`));
+    };
+    const loaded = async () => {
+      try {
+        const wait = Math.max(0, Math.min(Number(settleMs) || 0, 8000));
+        if (wait) await new Promise(resolveWait => setTimeout(resolveWait, wait));
+        if (window.isDestroyed()) throw new Error("Veyra Chromium closed before the page finished.");
+        const pageUrl = contents.getURL() || url;
+        // Save the page Chromium built instead of evaluating code in it. The
+        // app window has no way to run script inside a browsing session, and
+        // lending Chromium for rendering must not add one.
+        const snapshot = path.join(
+          app.getPath("temp"),
+          `veyra-render-${process.pid}-${crypto.randomBytes(6).toString("hex")}.html`
+        );
+        let html = "";
+        try {
+          await contents.savePage(snapshot, "HTMLOnly");
+          html = await fs.promises.readFile(snapshot, "utf8");
+        } finally {
+          try { await fs.promises.unlink(snapshot); } catch {}
+        }
+        const cookies = await session.fromPartition(RENDER_PARTITION).cookies.get({ url: pageUrl });
+        finish(null, {
+          html: String(html || ""),
+          url: pageUrl,
+          cookies: cookies.map(cookie => ({
+            name: cookie.name,
+            value: cookie.value,
+            path: cookie.path || "/"
+          }))
+        });
+      } catch (error) { finish(error); }
+    };
+    contents.once("did-finish-load", loaded);
+    contents.once("did-fail-load", failed);
+    window.once("closed", closed);
+    timer = setTimeout(
+      () => finish(new Error("Veyra Chromium did not finish the page in time.")),
+      Math.max(5000, Math.min(Number(timeoutMs) || 45000, 60000))
+    );
+    try { contents.loadURL(url).catch(error => finish(error)); }
+    catch (error) { finish(error); }
+  });
+}
+
+function renderInVeyraChromium(rawUrl, options = {}) {
+  let target;
+  try {
+    target = new URL(String(rawUrl || ""));
+    if (!/^https?:$/.test(target.protocol) || target.username || target.password) target = null;
+  } catch { target = null; }
+  if (!target) return Promise.reject(new Error("That address is not a public web address."));
+  // One window, one page at a time: pages share this Chromium's cookies and
+  // profile, and two loads at once would fight over the same tab.
+  const task = () => renderInWindow(renderWindowForBridge(), target.href, options);
+  const result = renderQueue.then(task, task);
+  renderQueue = result.then(() => {}, () => {});
+  return result;
+}
+
+function startRenderBridge() {
+  if (renderBridge) return Promise.resolve(renderBridge);
+  const token = crypto.randomBytes(24).toString("base64url");
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(async (req, res) => {
+      if (req.method !== "POST" || req.url !== "/render") {
+        return sendBridgeJson(res, 404, { ok: false, error: "Not found." });
+      }
+      if (!bridgeTokenMatches(req.headers["x-veyra-render-token"], token)) {
+        return sendBridgeJson(res, 403, { ok: false, error: "This render request is not from Veyra Relay." });
+      }
+      try {
+        const body = await readBridgeBody(req);
+        const page = await renderInVeyraChromium(body.url, {
+          settleMs: body.settleMs,
+          timeoutMs: body.timeoutMs
+        });
+        sendBridgeJson(res, 200, { ok: true, ...page });
+      } catch (error) {
+        sendBridgeJson(res, 500, { ok: false, error: String(error?.message || error) });
+      }
+    });
+    const fail = error => {
+      try { server.close(); } catch {}
+      reject(error);
+    };
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", fail);
+      server.on("error", error => log(`!   Veyra Chromium bridge: ${error.message}`));
+      renderBridge = { server, token, url: `http://127.0.0.1:${server.address().port}/render` };
+      log("✓   Veyra Chromium ready for Relay Chromium");
+      resolve(renderBridge);
+    });
+  });
+}
+
+function stopRenderBridge() {
+  const bridge = renderBridge;
+  renderBridge = null;
+  if (bridge) {
+    try { bridge.server.close(); } catch {}
+    try { bridge.server.closeAllConnections?.(); } catch {}
+  }
+  if (renderWindow && !renderWindow.isDestroyed()) {
+    try { renderWindow.destroy(); } catch {}
+  }
+  renderWindow = null;
+  renderQueue = Promise.resolve();
+}
+
 // ── the relay child process ────────────────────────────────────────────────
 // The script is copied out of the app into user data on every version change:
 // the relay replaces its own file when Veyra publishes a new one, and it cannot
@@ -345,8 +554,8 @@ function watchVeyraSession() {
   setTimeout(() => adoptVeyraSession(), 1500);
 }
 
-function startRelay() {
-  if (relay) return { ok: true, already: true };
+async function startRelay() {
+  if (relay || relayStarting) return { ok: true, already: true };
   const config = readConfig();
   if (!config.code || !config.secret) {
     return { ok: false, error: "Paste the command from Veyra first — it carries the code and secret this computer pairs with." };
@@ -355,60 +564,74 @@ function startRelay() {
   if (!fs.existsSync(script)) {
     return { ok: false, error: "The relay script is missing from this install. Reinstall Veyra." };
   }
-  // ELECTRON_RUN_AS_NODE turns the app's own binary into the Node runtime that
-  // runs the relay, so a machine with Veyra installed needs no second install.
-  const browser = detectBrowser(config);
-  relay = spawn(process.execPath, [script, ...relayArgs(config)], {
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: "1",
-      // Where a download Veyra asks this computer to hold is written. It sits
-      // in the ordinary Downloads folder, not inside the app, so a file is
-      // where the person would look for it after closing Veyra.
-      VEYRA_DOWNLOAD_DIR: path.join(app.getPath("downloads"), "Veyra"),
-      ...(browser ? { VEYRA_RELAY_CHROME: browser } : {})
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true
-  });
-  relayStartedAt = Date.now();
-  state.running = true;
-  state.startedAt = relayStartedAt;
-  state.waitingForSession = false;
-  broadcast();
-
-  const onData = buffer => {
-    for (const line of String(buffer).split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      log(line);
-      parseLine(line);
-    }
-  };
-  relay.stdout.on("data", onData);
-  relay.stderr.on("data", onData);
-  relay.on("exit", (code, signal) => {
-    const ran = Date.now() - relayStartedAt;
-    relay = null;
-    state.running = false;
-    state.tunnel = "closed";
-    lastExit = { code, signal, ran, at: Date.now() };
-    log(`!   the relay stopped${code != null ? ` (exit ${code})` : ""} after ${Math.round(ran / 1000)}s`);
+  relayStarting = true;
+  try {
+    // ELECTRON_RUN_AS_NODE turns the app's own binary into the Node runtime that
+    // runs the relay, so a machine with Veyra installed needs no second install.
+    const browser = detectBrowser(config);
+    const bridge = await startRenderBridge().catch(error => {
+      log(`!   Veyra Chromium could not start: ${error.message}`);
+      return null;
+    });
+    relay = spawn(process.execPath, [script, ...relayArgs(config)], {
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        // Where a download Veyra asks this computer to hold is written. It sits
+        // in the ordinary Downloads folder, not inside the app, so a file is
+        // where the person would look for it after closing Veyra.
+        VEYRA_DOWNLOAD_DIR: path.join(app.getPath("downloads"), "Veyra"),
+        ...(browser ? { VEYRA_RELAY_CHROME: browser } : {}),
+        ...(bridge ? {
+          VEYRA_RELAY_RENDER_URL: bridge.url,
+          VEYRA_RELAY_RENDER_TOKEN: bridge.token
+        } : {})
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    relayStartedAt = Date.now();
+    state.running = true;
+    state.startedAt = relayStartedAt;
+    state.waitingForSession = false;
     broadcast();
-    // A relay is meant to keep running. Unless the visitor stopped it, bring it
-    // back — a crash at three in the morning should not mean a dead relay until
-    // someone notices.
-    if (!quitting && readConfig().startWithWindows && ran > 5000) {
-      setTimeout(() => { if (!relay && !quitting) startRelay(); }, 4000);
-    }
-  });
-  notify("Veyra Relay is running", "Pages that refuse Veyra now come through this computer.");
-  watchVeyraSession();
-  return { ok: true };
+
+    const onData = buffer => {
+      for (const line of String(buffer).split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        log(line);
+        parseLine(line);
+      }
+    };
+    relay.stdout.on("data", onData);
+    relay.stderr.on("data", onData);
+    relay.on("exit", (code, signal) => {
+      const ran = Date.now() - relayStartedAt;
+      relay = null;
+      state.running = false;
+      state.tunnel = "closed";
+      lastExit = { code, signal, ran, at: Date.now() };
+      log(`!   the relay stopped${code != null ? ` (exit ${code})` : ""} after ${Math.round(ran / 1000)}s`);
+      broadcast();
+      // A relay is meant to keep running. Unless the visitor stopped it, bring it
+      // back — a crash at three in the morning should not mean a dead relay until
+      // someone notices.
+      if (!quitting && readConfig().startWithWindows && ran > 5000) {
+        setTimeout(() => { if (!relay && !quitting) startRelay(); }, 4000);
+      }
+    });
+    notify("Veyra Relay is running", "Pages that refuse Veyra now come through this computer.");
+    watchVeyraSession();
+    return { ok: true };
+  } finally {
+    relayStarting = false;
+  }
 }
 
 function stopRelay() {
   clearInterval(adoptTimer);
   adoptTimer = null;
+  stopRenderBridge();
   if (!relay) return { ok: true };
   const child = relay;
   relay = null;
@@ -441,10 +664,32 @@ function notify(title, body) {
 // when two computers share one relay code, it answers for the good one. This
 // launches the chosen browser for real and says what happened, so "it does not
 // work" becomes a sentence the visitor can act on.
-function testBrowser() {
+async function testBrowser() {
+  // When the relay is running, Relay Chromium uses this app's own Chromium.
+  // Testing for a separately installed Chrome would then report a browser
+  // missing while rendering is in fact available.
+  if (renderBridge) {
+    const started = Date.now();
+    try {
+      const page = await renderInVeyraChromium("https://example.com/", { settleMs: 500, timeoutMs: 25000 });
+      const passed = /Example Domain/i.test(page.html);
+      const answer = passed
+        ? { ok: true, ms: Date.now() - started, browser: "Veyra Chromium" }
+        : { ok: false, error: "Veyra Chromium started but could not load a page.", browser: "Veyra Chromium" };
+      log(passed
+        ? `✓   Veyra Chromium test passed in ${(answer.ms / 1000).toFixed(1)}s`
+        : "!   Veyra Chromium test failed — it did not load a page");
+      reportBrowserTest(answer);
+      return answer;
+    } catch (error) {
+      const answer = { ok: false, error: String(error?.message || error), browser: "Veyra Chromium" };
+      reportBrowserTest(answer);
+      return answer;
+    }
+  }
   const config = readConfig();
   const binary = detectBrowser(config);
-  if (!binary) return Promise.resolve({ ok: false, error: "No Chrome, Edge or Chromium was found on this computer." });
+  if (!binary) return { ok: false, error: "No Chrome, Edge or Chromium was found on this computer." };
   return new Promise(resolve => {
     const started = Date.now();
     let output = "";

@@ -97,6 +97,26 @@ Object.assign(process.env, {
     assert.equal(versionedStatus, 200, "the versioned pairing route the app calls resolves");
     assert.equal(versioned.paired, true);
 
+    // Pairing a different relay must replace the session's old one, not leave
+    // Settings handing back the previous code. An incognito session gives a
+    // live, non-permanent code for an admin account, so this also proves the
+    // account-identity upgrade does not overwrite a deliberate pairing.
+    const [otherStatus, other] = await request("/api/session", { ...auth, json: { incognito: true } });
+    assert.equal(otherStatus, 201);
+    assert.notEqual(other.relay.code, own.relay.code, "the second relay has its own code");
+    const [replaceStatus] = await request(`/api/v2/session/${target.sessionId}/relay/pair`, {
+      ...auth, json: { code: other.relay.code },
+      "X-Veyra-Relay-Secret": other.relay.secret,
+      "X-Veyra-Session-Secret": target.sessionSecret
+    });
+    assert.equal(replaceStatus, 200, "a session can pair a different live relay");
+    const [replacedCode, replaced] = await request(`/api/v2/session/${target.sessionId}/relay`, {
+      ...auth, "X-Veyra-Session-Secret": target.sessionSecret
+    });
+    assert.equal(replacedCode, 200);
+    assert.equal(replaced.code, other.relay.code, "Settings reads back the relay that was actually paired");
+    assert.notEqual(replaced.code, own.relay.code, "the previous relay is not resurrected");
+
     const [statusCode, status] = await request(`/api/relay/status?code=${encodeURIComponent(own.relay.code)}&secret=${encodeURIComponent(own.relay.secret)}`);
     assert.equal(statusCode, 200, "the paired relay answers for the code");
     assert.equal(status.relay, true);

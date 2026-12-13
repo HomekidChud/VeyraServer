@@ -1164,9 +1164,23 @@ app.post('/api/session/:sid/relay/pair', async (req, res) => {
   const verdict = await relayAccessFor(req.body?.code, req);
   if (!verdict.ok) return refuseRelay(res, verdict);
   // Pairing is the visitor choosing a relay again, so an earlier Disconnect no
-  // longer keeps this session away from it.
+  // longer keeps this session away from it. The session record is what Settings
+  // reads back, so it must change with the live tunnel: updating only the
+  // device-egress binding left the old code on screen and let later lookups
+  // resurrect it after the visitor had connected a different relay.
   const bound = sessionManager.peek(sid);
-  if (bound) bound.relayOff = false;
+  const pairingSecret = String(req.get('x-veyra-relay-secret') || req.query?.secret || '');
+  if (bound) {
+    bound.relayCode = verdict.code;
+    bound.relaySecret = pairingSecret;
+    bound.relayPermanent = !!verdict.permanent;
+    // An explicit pairing is not the legacy "upgrade this session to the
+    // account identity" case handled below. Without this flag a signed-in
+    // session that deliberately paired another relay would have its choice
+    // overwritten on the next Settings read.
+    bound.relayExplicit = true;
+    bound.relayOff = false;
+  }
   deviceEgress.pairSession(sid, verdict.code);
   // The relay is now this session's exit, so any hosted Chromium tab it was
   // already driving is closed: a page rendered in Veyra's browser would defeat
@@ -1197,6 +1211,7 @@ app.post('/api/session/:sid/relay/unpair', async (req, res) => {
   rec.relayCode = '';
   rec.relaySecret = '';
   rec.relayPermanent = false;
+  rec.relayExplicit = false;
   // Remember that this was a decision, not a lost relay: without the flag the
   // next Settings visit would silently attach the account identity again and
   // the visitor's Disconnect would never hold.
@@ -7928,8 +7943,8 @@ app.get('/api/session/:sid/relay', async (req, res) => {
   if (!rec) return respondError(res, 404, "Session not found.", "SESSION_NOT_FOUND");
   // A signed-in visitor's relay is permanent: attach the account identity on
   // first look, so sessions created before this existed are upgraded in place.
-  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff) await relayIdentities.ready;
-  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff) {
+  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff && !rec.relayExplicit) await relayIdentities.ready;
+  if (rec.userId && !rec.incognito && !rec.relayPermanent && !rec.relayOff && !rec.relayExplicit) {
     const identity = relayIdentities.forUser(rec.userId, { role: rec.role || 'user' });
     if (identity) {
       rec.relayCode = identity.code;
@@ -7968,7 +7983,7 @@ app.post('/api/relay/revoke', (req, res) => {
   if (!identity) return respondError(res, 404, "That relay identity is not active.", "RELAY_NOT_FOUND");
   relayIdentities.revoke(code);
   for (const [id, rec] of sessionManager.sessions) {
-    if (rec.relayCode === code) { rec.relayPermanent = false; rec.relayCode = ''; rec.relaySecret = ''; deviceEgress.unpairSession?.(id); }
+    if (rec.relayCode === code) { rec.relayPermanent = false; rec.relayExplicit = false; rec.relayCode = ''; rec.relaySecret = ''; deviceEgress.unpairSession?.(id); }
   }
   res.json({ ok: true, revoked: true });
 });
