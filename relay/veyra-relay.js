@@ -805,6 +805,62 @@ function findBrowser() {
   return "";
 }
 
+// The desktop app already contains Chromium. It lends that browser to this
+// child over a loopback-only bridge, so Relay Chromium works on a machine with
+// no separately installed Chrome, Edge or Chromium. The bridge is not used for
+// plain fetching: it exists so a render is a real browser render from this
+// computer.
+function renderBridgeTarget() {
+  if (!BROWSER_MODE) return null;
+  const rawUrl = String(process.env.VEYRA_RELAY_RENDER_URL || "").trim();
+  const token = String(process.env.VEYRA_RELAY_RENDER_TOKEN || "").trim();
+  if (!rawUrl || !token) return null;
+  try {
+    const target = new URL(rawUrl);
+    if (target.protocol !== "http:") return null;
+    const host = target.hostname.replace(/^\[|\]$/g, "");
+    if (!["127.0.0.1", "localhost", "::1"].includes(host)) return null;
+    return { url: target.href, token };
+  } catch { return null; }
+}
+
+async function loadInRenderBridge(url, { settleMs = 0, timeoutMs = 0 } = {}) {
+  const bridge = renderBridgeTarget();
+  if (!bridge) return null;
+  const controller = new AbortController();
+  const budget = Math.max(10000, Math.min(Number(timeoutMs) || 45000, 60000) + 5000);
+  const timer = setTimeout(() => controller.abort(), budget);
+  try {
+    const response = await fetch(bridge.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-veyra-render-token": bridge.token },
+      body: JSON.stringify({ url, settleMs, timeoutMs }),
+      signal: controller.signal
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload?.ok || typeof payload.html !== "string") {
+      say(`!   Veyra Chromium could not render that page${payload?.error ? `: ${payload.error}` : ""}`);
+      return null;
+    }
+    return {
+      html: payload.html,
+      url: String(payload.url || url),
+      cookies: Array.isArray(payload.cookies)
+        ? payload.cookies.filter(cookie => cookie && cookie.name != null).map(cookie => ({
+            name: String(cookie.name),
+            value: String(cookie.value ?? ""),
+            path: String(cookie.path || "/")
+          }))
+        : []
+    };
+  } catch (error) {
+    say(`!   Veyra Chromium could not render that page: ${controller.signal.aborted ? "timed out" : String(error && error.message || error)}`);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // A minimal RFC 6455 client: enough to speak DevTools, no extensions, no
 // fragmentation on the way out, and it reassembles what Chrome sends.
 class MiniSocket {
@@ -1592,7 +1648,14 @@ function relayCaps() {
   // this computer already has, so a machine without Chrome can still hold a
   // file Veyra downloaded or start the app it needs.
   const caps = ["download", "open", "share"];
-  if (BROWSER_MODE && !browserDisabled && (browserState || findBrowser())) caps.push("render", "act");
+  if (BROWSER_MODE) {
+    // The app's embedded Chromium is enough for rendering. Acting still needs
+    // the separately driven desktop browser that holds the tab being pressed.
+    const embedded = renderBridgeTarget();
+    const external = !browserDisabled && (browserState || findBrowser());
+    if (external) caps.push("render", "act");
+    else if (embedded) caps.push("render");
+  }
   return caps.join(",");
 }
 
@@ -1623,7 +1686,9 @@ async function renderPage(job) {
   const started = Date.now();
   const settleMs = Math.max(0, Math.min(Number(job.settleMs) || 1500, 8000));
   const timeoutMs = Math.max(BROWSER_TIMEOUT_MS, (Number(job.timeoutMs) || 0) - 15000);
-  const loaded = await inHostQueue(target.hostname, () => loadInBrowser(job.url, { settleMs, timeoutMs }));
+  const loaded = renderBridgeTarget()
+    ? await loadInRenderBridge(job.url, { settleMs, timeoutMs })
+    : await inHostQueue(target.hostname, () => loadInBrowser(job.url, { settleMs, timeoutMs }));
   if (!loaded) {
     say(`!   ${target.hostname} could not be rendered in this computer's browser`);
     return { id: job.id, error: "This computer's browser could not render that page.", errorCode: "DEVICE_RELAY_RENDER_FAILED" };
@@ -2608,9 +2673,15 @@ async function main() {
   say(`server ${server} · ${TUNNEL_ENABLED ? "one tunnel connection" : `${POLLERS} connections`} · runs until you stop it (Ctrl+C)`);
   say(`script ${process.env.VEYRA_RELAY_SOURCE || "local"} · updates and restarts itself when Veyra changes it — you never need to restart this`);
   if (BROWSER_MODE) {
+    const embedded = renderBridgeTarget();
     const found = findBrowser();
-    say(found ? `challenge solver — ${found}` : "challenge solver none found — challenge pages will be shown unsolved");
-    if (found) say(`       ${BROWSER_VISIBLE ? "a window" : "headless"}, opened when a site challenges this relay or needs a real browser`);
+    if (embedded) {
+      say("Relay Chromium — using the Chromium built into Veyra");
+      if (found) say(`       challenge solver — ${found}`);
+    } else {
+      say(found ? `challenge solver — ${found}` : "challenge solver none found — challenge pages will be shown unsolved");
+      if (found) say(`       ${BROWSER_VISIBLE ? "a window" : "headless"}, opened when a site challenges this relay or needs a real browser`);
+    }
   } else {
     say("browser off — challenge pages will be shown unsolved (--browser to solve them here)");
   }

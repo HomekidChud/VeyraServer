@@ -17,6 +17,7 @@ const read = file => fs.readFileSync(path.join(appDir, file), "utf8");
 
 const pkg = JSON.parse(read("package.json"));
 const main = read("src/main.js");
+const relayProgram = fs.readFileSync(path.join(__dirname, "..", "relay", "veyra-relay.js"), "utf8");
 const preload = read("src/preload.js");
 const page = read("src/renderer/index.html");
 const renderer = read("src/renderer/app.js");
@@ -71,6 +72,17 @@ assert.ok(!/ipcRenderer\.send\b/.test(preload.replace(/contextBridge[\s\S]*$/, "
 assert.match(main, /ipcMain\.handle\("browser:test"/, "the app can launch its browser and report the result");
 assert.match(main, /--dump-dom/, "the test loads a page and checks what came back");
 assert.match(page, /id="testBrowser"/, "Settings has the button");
+
+// Relay Chromium must not depend on a browser being installed separately: the
+// app already contains Chromium, and lends it to the relay child over loopback.
+assert.match(main, /function startRenderBridge\(/, "the app can lend its Chromium to the relay");
+assert.match(main, /server\.listen\(0, "127\.0\.0\.1"/, "the render bridge listens on loopback only");
+assert.match(main, /x-veyra-render-token/, "only the relay child can ask for a render");
+assert.match(main, /VEYRA_RELAY_RENDER_URL: bridge\.url/, "the child is told where the bridge is");
+assert.match(main, /VEYRA_RELAY_RENDER_TOKEN: bridge\.token/, "and carries the secret to use it");
+assert.match(relayProgram, /function renderBridgeTarget\(/, "the relay recognizes the app's embedded Chromium");
+assert.match(relayProgram, /if \(target\.protocol !== "http:"\) return null;/, "it refuses a non-loopback bridge");
+assert.match(relayProgram, /loadInRenderBridge\(job\.url/, "render jobs use that Chromium when it is available");
 
 // ── downloads belong to this computer ─────────────────────────────────────
 assert.match(main, /ipcMain\.handle\("downloads:fetch"/, "a link can be fetched on demand");
