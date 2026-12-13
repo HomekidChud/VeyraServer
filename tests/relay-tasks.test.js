@@ -185,6 +185,8 @@ const CODE = "b7c1d2e3f405162738495a6b7c8d9e0f";
   assert.match(server, /kind === 'open'/, "an open is the other");
   assert.match(server, /deviceEgress\.task\(verdict\.code, \{ kind: 'download'/, "downloads go out through the relay queue");
   assert.match(server, /deviceEgress\.task\(verdict\.code, \{ kind: 'share'/, "and so do files sent back");
+  assert.match(server, /type:'veyra:download',url:u,name:/, "a page's file link starts a tracked download instead of a silent frame download");
+  assert.match(server, /if\(!a\|\|!a\.hasAttribute\('download'\)\)return;/, "only a link marked as a download is taken");
   // One `act` on the class, and it is the press: a task method of the same name
   // used to replace it, so every press re-fetched the page instead.
   assert.equal((egressSource.match(/\n  async act\(code, payload = \{\}\) \{/g) || []).length, 1, "pressing a page is defined exactly once");

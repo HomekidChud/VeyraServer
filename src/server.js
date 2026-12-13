@@ -5283,6 +5283,23 @@ ${pageActionsRuntime()}
     topPost({type:'veyra:open',url:u,target:tgt,sessionId:SESSION_ID});
   }
   document.addEventListener('click',relayTargetLink);
+  // A file link is a download, not a navigation. The page used to leave it to
+  // the browser inside the frame, where the file landed with no record in
+  // Veyra's Downloads list, so a visitor could not find what they had saved.
+  // Hand the address and the page's own file name to the app, which fetches it
+  // through the session and lists it.
+  document.addEventListener('click',function(ev){
+    try{
+      if(!appEmbedded||!rootProxiedFrame()||ev.defaultPrevented||!ev.isTrusted)return;
+      if(ev.button!==0||ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey)return;
+      const a=anchorFromEvent(ev);if(!a||!a.hasAttribute('download'))return;
+      const raw=String(a.getAttribute('href')||'').trim();
+      if(!raw||raw.charAt(0)==='#'||/^(?:javascript|mailto|tel|data|blob):/i.test(raw))return;
+      const u=canonicalizeMaybeProxy(raw);if(!u)return;
+      ev.preventDefault();
+      topPost({type:'veyra:download',url:u,name:String(a.getAttribute('download')||'').slice(0,180),sessionId:SESSION_ID});
+    }catch(e){}
+  });
   // App-embedded root frame: a same-frame link click used to navigate the iframe
   // natively through a redirect hop, and the app's escape probe could mistake the
   // slow-booting new page for an escape and reload the OLD url (Roblox game tiles
