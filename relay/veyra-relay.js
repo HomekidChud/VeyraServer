@@ -861,6 +861,31 @@ async function loadInRenderBridge(url, { settleMs = 0, timeoutMs = 0 } = {}) {
   }
 }
 
+function pageTitle(html) {
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(String(html || "").slice(0, 200000));
+  return match ? match[1].replace(/\s+/g, " ").trim() : "";
+}
+
+// A phone has no desktop browser to drive, but the app around this relay holds
+// a Chromium of its own — Android's System WebView — and lends it over the
+// same loopback render bridge a desktop app uses for its embedded browser.
+// Challenges are solved there: the page is opened, the check is given time to
+// finish, and the document is only accepted when its title is no longer a
+// challenge. A check that stays up is reported as unsolved rather than handed
+// back as if it were the site.
+async function solveInRenderBridge(url) {
+  for (const settleMs of [7000, 12000]) {
+    const loaded = await loadInRenderBridge(url, { settleMs, timeoutMs: 45000 });
+    if (!loaded) continue;
+    const title = pageTitle(loaded.html);
+    if (looksChallengedTitle(title)) continue;
+    if (looksBlockedAnswer(loaded.html, title)) continue;
+    say(`\u2713   solved a browser check at ${safeHostname(url)} in this phone's Chromium \u2014 ${(loaded.html.length / 1024).toFixed(1)} kB, ${loaded.cookies.length} cookie(s)`);
+    return loaded;
+  }
+  return null;
+}
+
 // A minimal RFC 6455 client: enough to speak DevTools, no extensions, no
 // fragmentation on the way out, and it reassembles what Chrome sends.
 class MiniSocket {
@@ -868,7 +893,13 @@ class MiniSocket {
     this.socket = socket;
     this.buffer = Buffer.alloc(0);
     this.handlers = [];
-    this.partial = "";
+    // A message is reassembled as bytes and decoded once it is whole. Decoding
+    // each frame on its own splits any character whose bytes straddle a frame
+    // boundary, so a fragmented message from a site arrived with replacement
+    // characters in it. `null` means no message is in progress; a Buffer of
+    // zero length is a real, empty message.
+    this.partial = null;
+    this.partialBinary = null;
     this.closed = false;
     socket.on("data", chunk => { this.buffer = Buffer.concat([this.buffer, chunk]); this.drain(); });
     socket.on("close", () => this.end());
@@ -880,6 +911,14 @@ class MiniSocket {
     for (const handler of this.handlers) if (handler.close) handler.close();
   }
   on(handler) { this.handlers.push(handler); }
+  // The whole message is decoded in one go so a multi-byte character split
+  // across two frames stays one character.
+  emitText() {
+    const bytes = this.partial;
+    this.partial = null;
+    const message = Buffer.isBuffer(bytes) ? bytes.toString("utf8") : String(bytes ?? "");
+    for (const handler of this.handlers) if (handler.message) handler.message(message);
+  }
   /**
    * Options turn this from a DevTools client into a general WebSocket client:
    * `protocols` negotiates a subprotocol, `binary` keeps binary frames intact
@@ -930,12 +969,15 @@ class MiniSocket {
         // The accept hash proves the far end actually holds the key we sent,
         // which a captive portal or a transparent proxy would not.
         const expected = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+        // RFC 6455 requires this echo, and it is the only proof that the far
+        // end holds the key this client sent. Accepting a handshake without it
+        // would let a proxy or a captive portal stand in for the site.
         const accept = /sec-websocket-accept:\s*(\S+)/i.exec(head);
-        if (accept && accept[1].trim() !== expected) return fail(new Error(`${what} answered the handshake incorrectly`));
+        if (!accept || accept[1].trim() !== expected) return fail(new Error(`${what} answered the handshake incorrectly`));
         const chosen = /sec-websocket-protocol:\s*([^\r\n]+)/i.exec(head);
         const ws = Object.create(MiniSocket.prototype);
         ws.protocol = chosen ? chosen[1].trim() : "";
-        ws.socket = socket; ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = ""; ws.partialBinary = null; ws.closed = false;
+        ws.socket = socket; ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = null; ws.partialBinary = null; ws.closed = false;
         socket.on("data", rest => { if (!ws.closed) { ws.buffer = Buffer.concat([ws.buffer, rest]); ws.drain(); } });
         socket.on("close", () => ws.end());
         socket.on("error", () => ws.end());
@@ -1000,21 +1042,40 @@ class MiniSocket {
         this.close(code, reason);
         return;
       }
-      if (opcode === 2) { // binary, possibly in fragments
-        this.partialBinary = this.partialBinary ? Buffer.concat([this.partialBinary, payload]) : Buffer.from(payload);
+      // The first frame of a message says what kind it is; every frame after it
+      // is a continuation with no type of its own. Which message a continuation
+      // belongs to is therefore remembered here, not guessed from the payload —
+      // guessing is what turned a fragmented binary message into a text message
+      // of mojibake and dropped the bytes the page was waiting for.
+      if (opcode === 2) { // binary message starts
+        this.partialBinary = Buffer.from(payload);
+        this.partial = null;
         if (!fin) continue;
         const binary = this.partialBinary;
         this.partialBinary = null;
         for (const handler of this.handlers) if (handler.binary) handler.binary(binary);
         continue;
       }
-      if (opcode !== 0 && opcode !== 1) continue;
-      if (opcode === 0 && !this.partial) continue;
-      this.partial += payload.toString("utf8");
+      if (opcode === 1) { // text message starts
+        this.partial = Buffer.from(payload);
+        this.partialBinary = null;
+        if (!fin) continue;
+        this.emitText();
+        continue;
+      }
+      if (opcode !== 0) continue; // unknown opcode, nothing to reassemble
+      if (this.partialBinary !== null) {
+        this.partialBinary = Buffer.concat([this.partialBinary, payload]);
+        if (!fin) continue;
+        const binary = this.partialBinary;
+        this.partialBinary = null;
+        for (const handler of this.handlers) if (handler.binary) handler.binary(binary);
+        continue;
+      }
+      if (this.partial === null) continue; // continuation with no message behind it
+      this.partial = Buffer.concat([this.partial, payload]);
       if (!fin) continue;
-      const message = this.partial;
-      this.partial = "";
-      for (const handler of this.handlers) if (handler.message) handler.message(message);
+      this.emitText();
     }
   }
 }
@@ -1248,6 +1309,10 @@ function solveChallenge(url) {
   const existing = solving.get(key);
   if (existing) return existing;
   const work = (async () => {
+    // A relay that only has the embedded Chromium cannot fall back to driving a
+    // desktop browser: there is none to drive, and trying would stall the page
+    // while a process that will never start is looked for.
+    if (renderBridgeTarget() && !findBrowser()) return await solveInRenderBridge(url);
     let solved = await solveInBrowser(url);
     if (solved) return solved;
     const host = safeHostname(url);

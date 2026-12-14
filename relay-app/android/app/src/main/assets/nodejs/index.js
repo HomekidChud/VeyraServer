@@ -17,17 +17,29 @@ function readConfig() {
 
 const config = readConfig();
 
+// Relay Chromium on a phone is Android's own System WebView, lent to the relay
+// by the app over a loopback bridge. When the app has written that bridge into
+// the config, the relay is told where it is and is allowed a browser; with no
+// bridge (an older build, or a phone whose WebView will not start) it keeps
+// reporting exactly what it can do without one.
+const render = config.render && config.render.url && config.render.token ? config.render : null;
+
 const env = {
   VEYRA_RELAY_CODE: config.code || "",
   VEYRA_RELAY_SECRET: config.secret || "",
   VEYRA_RELAY_SERVER: config.server || "https://veyraserver-xscy.onrender.com",
   VEYRA_DOWNLOAD_DIR: config.downloads || path.join(__dirname, "..", "Downloads"),
-  // A phone has no desktop browser to drive and no way to start a process, so
-  // the relay reports only what it can actually do: take a download, open a
-  // file, hand a file to another app.
-  VEYRA_RELAY_BROWSER: "0",
+  // A phone cannot start a desktop browser as a child process. `auto` lets the
+  // relay use the embedded bridge below when it exists, and find nothing when
+  // it does not, rather than claiming a browser it cannot run.
+  VEYRA_RELAY_BROWSER: render ? "auto" : "0",
   VEYRA_ANDROID_OPEN: "http://127.0.0.1:4788/api/open"
 };
+
+if (render) {
+  env.VEYRA_RELAY_RENDER_URL = render.url;
+  env.VEYRA_RELAY_RENDER_TOKEN = render.token;
+}
 
 for (const [key, value] of Object.entries(env)) {
   process.env[key] = value;
