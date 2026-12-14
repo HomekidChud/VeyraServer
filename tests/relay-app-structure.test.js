@@ -161,6 +161,7 @@ const manifest = android("app/src/main/AndroidManifest.xml");
 const bootstrap = android("app/src/main/assets/nodejs/index.js");
 const bridge = android("app/src/main/java/app/veyra/relay/BridgeServer.java");
 const service = android("app/src/main/java/app/veyra/relay/RelayService.java");
+const renderBridge = android("app/src/main/java/app/veyra/relay/RenderBridge.java");
 const nativeBridge = android("app/src/main/cpp/veyra_node.cpp");
 const gradle = android("app/build.gradle");
 const properties = android("gradle.properties");
@@ -179,7 +180,9 @@ assert.match(service, /startForeground/, "the relay is a foreground service, so 
 assert.match(manifest, /foregroundServiceType="dataSync"/, "declared for the work it does");
 assert.match(bootstrap, /VEYRA_RELAY_WORKER/, "it runs as the worker rather than supervising a child process");
 assert.match(bootstrap, /VEYRA_RELAY_EMBED/, "and is told it is the entry point, since it is loaded not run");
-assert.match(bootstrap, /VEYRA_RELAY_BROWSER: "0"/, "a phone has no desktop browser to drive, and says so");
+assert.match(bootstrap, /VEYRA_RELAY_BROWSER: render \? "auto" : "0"/, "a phone claims a browser only when the app lent it one");
+assert.match(bootstrap, /VEYRA_RELAY_RENDER_URL/, "the app tells the relay where its Chromium answers");
+assert.match(bootstrap, /VEYRA_RELAY_RENDER_TOKEN/, "and the secret that proves a render came from the relay");
 assert.match(bootstrap, /VEYRA_ANDROID_OPEN/, "opening a file goes through the app");
 
 assert.match(relayScript, /VEYRA_ANDROID_OPEN/, "the relay knows about the phone's opener");
@@ -187,6 +190,14 @@ assert.match(relayScript, /VEYRA_RELAY_EMBED === "1"/, "and runs when the app lo
 assert.match(bridge, /127\.0\.0\.1/, "the window is served on loopback only");
 assert.match(bridge, /api\/open/, "opening a download is one of its requests");
 assert.match(bridge, /api\/share/, "sending it to another app is another");
+assert.match(bridge, /"\/render"/, "rendering a page is served by the app too");
+assert.match(bridge, /x-veyra-render-token/, "and only with the token this process generated");
+assert.match(renderBridge, /new WebView\(/, "Relay Chromium on a phone is Android's own System WebView");
+assert.match(renderBridge, /CookieManager/, "the cookies that cleared a check travel back with the page");
+assert.match(renderBridge, /SecureRandom/, "the render token is generated, never fixed");
+assert.match(renderBridge, /getUrl\(\)\.getScheme\(\)/, "a rendered page cannot navigate this WebView off the web");
+assert.match(service, /RenderBridge\.TOKEN/, "the running relay is told the same token the bridge checks");
+assert.match(relayScript, /solveInRenderBridge/, "a challenge on a phone is solved in the app's Chromium");
 assert.match(manifest, /androidx\.core\.content\.FileProvider/, "another app may read a file this one downloaded");
 assert.match(manifest, /networkSecurityConfig/, "cleartext is allowed only where it never leaves the phone");
 assert.match(gradle, /keystore\/veyra-keystore\.p12/, "the app is signed with a key that stays the same, so updates install over it");

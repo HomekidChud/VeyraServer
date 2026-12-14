@@ -34,6 +34,11 @@ public class RelayService extends Service {
   private static volatile boolean running = false;
   private PowerManager.WakeLock wakeLock;
   private Thread worker;
+  // The window is served by the activity, but the relay can outlive it and
+  // still needs the loopback render bridge. Binding here is a no-op when the
+  // activity already holds the port, and keeps Relay Chromium working when the
+  // screen is off and the activity is gone.
+  private BridgeServer bridge;
 
   static boolean isRunning() {
     return running;
@@ -52,6 +57,8 @@ public class RelayService extends Service {
     if (running) return START_STICKY;
 
     Config config = Config.read(this);
+    if (bridge == null) bridge = new BridgeServer(this);
+    bridge.start();
     File root = new File(getFilesDir(), "nodejs");
     installAssets(root, config);
 
@@ -88,6 +95,8 @@ public class RelayService extends Service {
 
   @Override public void onDestroy() {
     running = false;
+    // The bridge is deliberately left listening: it is process-wide, and the
+    // activity may still be on screen using it when the relay is stopped.
     if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
     super.onDestroy();
   }
@@ -125,6 +134,13 @@ public class RelayService extends Service {
       json.put("secret", config.secret);
       json.put("server", config.server);
       json.put("downloads", new File(getFilesDir(), "Downloads").getAbsolutePath());
+      // Relay Chromium on this phone is the app's own WebView. The relay reaches
+      // it on loopback and proves the request came from us with this process's
+      // token, so rendering is never open to another app on the device.
+      org.json.JSONObject render = new org.json.JSONObject();
+      render.put("url", "http://127.0.0.1:" + BridgeServer.PORT + "/render");
+      render.put("token", RenderBridge.TOKEN);
+      json.put("render", render);
       out.write(json.toString().getBytes());
     } catch (Exception ignored) {
     }

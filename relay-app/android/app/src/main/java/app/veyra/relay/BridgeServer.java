@@ -22,7 +22,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 // The window is a web page, so something has to serve it. That something is
 // this: a server bound to 127.0.0.1 only, reachable from this phone and nowhere
@@ -124,6 +129,26 @@ final class BridgeServer {
     String method = parts[0];
     String path = parts[1].split("\\?")[0];
 
+    // The relay renders through this phone's Chromium by asking its own app,
+    // and the request carries the per-process token RenderBridge generated.
+    // Without a matching token another app on the phone could use this as an
+    // open proxy, so the check comes before the body is looked at.
+    if ("/render".equals(path)) {
+      Map<String, String> request = headers(lines);
+      if (!"POST".equals(method)) {
+        send(client.getOutputStream(), 405, "application/json",
+            "{\"ok\":false,\"error\":\"Use POST.\"}".getBytes(StandardCharsets.UTF_8));
+        return;
+      }
+      if (!RenderBridge.tokenMatches(request.get("x-veyra-render-token"))) {
+        send(client.getOutputStream(), 403, "application/json",
+            "{\"ok\":false,\"error\":\"This render was not asked for by the relay.\"}".getBytes(StandardCharsets.UTF_8));
+        return;
+      }
+      send(client.getOutputStream(), 200, "application/json", render(payload).toString().getBytes(StandardCharsets.UTF_8));
+      return;
+    }
+
     if (path.startsWith("/api/")) {
       JSONObject answer = api(path, method, payload);
       send(client.getOutputStream(), 200, "application/json", answer.toString().getBytes(StandardCharsets.UTF_8));
@@ -202,6 +227,45 @@ final class BridgeServer {
       try { answer.put("ok", false); answer.put("error", String.valueOf(error.getMessage())); } catch (Exception ignored) {}
     }
     return answer;
+  }
+
+  private static Map<String, String> headers(String[] lines) {
+    Map<String, String> headers = new HashMap<>();
+    for (int index = 1; index < lines.length; index += 1) {
+      int colon = lines[index].indexOf(':');
+      if (colon <= 0) continue;
+      headers.put(lines[index].substring(0, colon).trim().toLowerCase(Locale.US),
+          lines[index].substring(colon + 1).trim());
+    }
+    return headers;
+  }
+
+  // A render is a whole page in a real browser, so the connection waits for it
+  // rather than answering early: the relay is blocked on this answer and has
+  // nothing useful to do until it arrives.
+  private JSONObject render(String body) {
+    final CountDownLatch latch = new CountDownLatch(1);
+    final JSONObject[] answer = new JSONObject[1];
+    try {
+      JSONObject input = new JSONObject(body);
+      RenderBridge.render(context, input.optString("url", ""), input.optInt("settleMs", 0),
+          input.optInt("timeoutMs", 0), result -> { answer[0] = result; latch.countDown(); });
+      if (!latch.await(90, TimeUnit.SECONDS) || answer[0] == null) {
+        JSONObject late = new JSONObject();
+        late.put("ok", false);
+        late.put("error", "The page did not finish rendering in time.");
+        return late;
+      }
+      return answer[0];
+    } catch (Exception error) {
+      JSONObject failure = new JSONObject();
+      try {
+        failure.put("ok", false);
+        failure.put("error", String.valueOf(error.getMessage()));
+      } catch (Exception ignored) {
+      }
+      return failure;
+    }
   }
 
   private JSONObject status() throws Exception {
@@ -308,7 +372,12 @@ final class BridgeServer {
   }
 
   private static void send(OutputStream out, int code, String type, byte[] body) throws IOException {
-    String head = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Not Found") + "\r\nContent-Type: " + type
+    String reason = code == 200 ? "OK"
+        : code == 400 ? "Bad Request"
+        : code == 403 ? "Forbidden"
+        : code == 405 ? "Method Not Allowed"
+        : "Not Found";
+    String head = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type
         + "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     out.write(head.getBytes(StandardCharsets.UTF_8));
     out.write(body);

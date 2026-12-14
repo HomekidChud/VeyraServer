@@ -23,11 +23,36 @@ run a Node binary the way a computer does. Instead:
   `xdg-open` here, so it posts the file's name to the app, which hands it to
   whichever app on the phone opens that kind of file.
 
+## Relay Chromium on a phone
+
+Android has no browser program to start, but it ships one: the System WebView
+is Chromium. The app lends it to the relay over a loopback bridge, so a page
+that needs JavaScript — a sign-in check, a bot wall, a consent gate — is opened
+on this phone's connection and this phone's cookie jar instead of being handed
+back to Veyra unfinished.
+
+- `RenderBridge.java` runs one WebView at a time, waits for the page to settle,
+  and returns the finished HTML and the cookies that came with it.
+- `BridgeServer` answers `POST /render` on `127.0.0.1` only, and only for a
+  request carrying the token `RenderBridge` generated in this process. Another
+  app on the phone cannot use it as an open proxy. Renders to loopback, private
+  and link-local addresses are refused.
+- The app writes the bridge's URL and token into the relay's `config.json`, and
+  `assets/nodejs/index.js` passes them on as `VEYRA_RELAY_RENDER_URL` and
+  `VEYRA_RELAY_RENDER_TOKEN`. With a bridge the relay advertises `render`; with
+  none it advertises exactly what it did before.
+- A challenge is solved twice before the relay gives up: once after seven
+  seconds, once after twelve, and the document is only accepted when its title
+  is no longer a challenge.
+
+The renderer cannot press, type or scroll, so the phone advertises `render` but
+not `act`, and a click that must happen inside a challenge still belongs on a
+computer. There is also no visible window to show or hide the WebView in.
+
 ## What it cannot do
 
-- **No desktop browser mode.** There is no child process to drive a Chromium, so
-  the relay reports capabilities of `download`, `open` and `share` and tells the
-  server it has no browser. Pages that need rendering stay on the computer.
+- **No acting.** Rendering returns a document; pressing a button on it needs a
+  browser the relay can keep and drive, which a phone's WebView is not.
 - **No self-supervision.** The desktop relay downloads a newer script and starts
   it as a child process. On a phone the worker runs in place, so a new relay
   script arrives with a new APK (`VEYRA_RELAY_EMBED=1`).
@@ -61,7 +86,8 @@ same for every build; it signs nothing else.
 ## Page engines on a phone
 
 The Relay Proxy engine works on a phone: pages and files come through the
-phone's connection. Relay Chromium and Relay Chromium + Relay Proxy need a
-browser on the relay's computer, which a phone relay does not have, so it does
-not announce the `render` capability and Veyra keeps fetching pages through it
-as plain bytes.
+phone's connection. Relay Chromium works there too, through the app's System
+WebView: when the render bridge is present the relay announces `render` and a
+page that needs JavaScript is built on the phone. Relay Chromium + Relay Proxy
+still needs a browser the relay can keep and press, so that engine stays on a
+computer, and the phone does not announce `act`.

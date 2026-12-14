@@ -11,6 +11,7 @@
 
 const assert = require("node:assert/strict");
 const http = require("node:http");
+const net = require("node:net");
 const { WebSocketServer } = require("ws");
 const { MiniSocket } = require("../relay/veyra-relay");
 
@@ -67,6 +68,62 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     /refused the connection/,
     "a refused upgrade is an error"
   );
+
+  // Frames handed straight to the parser, so the exact bytes a site sends can
+  // be tested without a server that would refuse to emit them.
+  const frame = (opcode, payload, fin = true) => {
+    const body = Buffer.from(payload);
+    const first = (fin ? 0x80 : 0) | opcode;
+    let header;
+    if (body.length < 126) header = Buffer.from([first, body.length]);
+    else if (body.length < 65536) { header = Buffer.alloc(4); header[0] = first; header[1] = 126; header.writeUInt16BE(body.length, 2); }
+    else { header = Buffer.alloc(10); header[0] = first; header[1] = 127; header.writeBigUInt64BE(BigInt(body.length), 2); }
+    return Buffer.concat([header, body]);
+  };
+  const parser = () => {
+    const ws = Object.create(MiniSocket.prototype);
+    ws.buffer = Buffer.alloc(0); ws.handlers = []; ws.partial = null; ws.partialBinary = null; ws.closed = false; ws.socket = { write() {} };
+    return ws;
+  };
+
+  // A multi-byte character split across two frames must survive as one
+  // character: decoding each frame separately is how a fragmented message
+  // arrived with replacement characters in the middle of it.
+  {
+    const ws = parser();
+    const texts = [];
+    ws.on({ message: text => texts.push(text) });
+    const bytes = Buffer.from("café", "utf8");
+    ws.buffer = Buffer.concat([frame(1, bytes.subarray(0, 4), false), frame(0, bytes.subarray(4), true)]);
+    ws.drain();
+    assert.deepEqual(texts, ["café"], "a character split across fragments is decoded once, whole");
+  }
+
+  // A fragmented binary message is a binary message. Its continuations carry no
+  // type of their own, so the parser has to remember what the first frame said.
+  {
+    const ws = parser();
+    const texts = [], binaries = [];
+    ws.on({ message: text => texts.push(text), binary: buffer => binaries.push(buffer) });
+    ws.buffer = Buffer.concat([frame(2, [1, 2], false), frame(0, [3, 4], true)]);
+    ws.drain();
+    assert.deepEqual(texts, [], "a fragmented binary message is not reported as text");
+    assert.deepEqual([...binaries[0]], [1, 2, 3, 4], "a fragmented binary message arrives whole");
+  }
+
+  // A 101 that does not echo the key is not this site's handshake.
+  {
+    const impostor = net.createServer(sock => {
+      sock.once("data", () => sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
+    });
+    const port2 = await new Promise(resolve => impostor.listen(0, "127.0.0.1", () => resolve(impostor.address().port)));
+    await assert.rejects(
+      MiniSocket.connect(`ws://127.0.0.1:${port2}/x`, {}, { what: "the site", timeout: 2000 }),
+      /handshake incorrectly/,
+      "a handshake without the accept hash is refused"
+    );
+    await new Promise(resolve => impostor.close(resolve));
+  }
 
   await close(server);
   console.log("Veyra Relay socket checks passed");
