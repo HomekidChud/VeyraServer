@@ -198,6 +198,13 @@ assert.match(renderBridge, /SecureRandom/, "the render token is generated, never
 assert.match(renderBridge, /getUrl\(\)\.getScheme\(\)/, "a rendered page cannot navigate this WebView off the web");
 assert.match(service, /RenderBridge\.TOKEN/, "the running relay is told the same token the bridge checks");
 assert.match(relayScript, /solveInRenderBridge/, "a challenge on a phone is solved in the app's Chromium");
+// The window and the relay share one loopback port, and whichever starts second
+// finds it taken. Closing the window must not take the port away from a relay
+// that is still running, or the relay renders against a dead address.
+const activity = android("app/src/main/java/app/veyra/relay/MainActivity.java");
+assert.match(activity, /!RelayService\.isRunning\(\)\) bridge\.stop\(\)/,
+  "the window leaves the bridge listening while the relay still needs it");
+assert.match(service, /if \(thread != null\) return;|bridge\.start\(\)/, "the relay serves the bridge itself");
 assert.match(manifest, /androidx\.core\.content\.FileProvider/, "another app may read a file this one downloaded");
 assert.match(manifest, /networkSecurityConfig/, "cleartext is allowed only where it never leaves the phone");
 assert.match(gradle, /keystore\/veyra-keystore\.p12/, "the app is signed with a key that stays the same, so updates install over it");

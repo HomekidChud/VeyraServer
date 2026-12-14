@@ -47,7 +47,12 @@ public class MainActivity extends Activity {
   }
 
   @Override protected void onDestroy() {
-    if (bridge != null) bridge.stop();
+    // Only the window that happens to hold the port may close it, and only when
+    // nothing else needs it. A relay that outlives this window reaches Relay
+    // Chromium through the same loopback bridge, so closing the socket here
+    // would leave the relay talking to a dead port. If the service is not
+    // running there is nobody to serve, and the port is released as before.
+    if (bridge != null && !RelayService.isRunning()) bridge.stop();
     if (view != null) view.destroy();
     super.onDestroy();
   }
