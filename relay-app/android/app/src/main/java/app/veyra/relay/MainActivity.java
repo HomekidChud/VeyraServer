@@ -38,12 +38,47 @@ public class MainActivity extends Activity {
       requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
     }
 
+    handleLink(getIntent());
+
     // Opening the app is the intent to relay. The service is started here, while
     // the app is on screen, because Android refuses that from the background.
     if (Config.read(this).paired()) {
       ContextCompat.startForegroundService(this,
           new Intent(this, RelayService.class).setAction(RelayService.ACTION_START));
     }
+  }
+
+  @Override protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    if (handleLink(intent) && Config.read(this).paired()) {
+      ContextCompat.startForegroundService(this,
+          new Intent(this, RelayService.class).setAction(RelayService.ACTION_START));
+    }
+  }
+
+  // veyra://open?code=…&secret=…&server=https://… pairs this phone with the
+  // session that opened the link. Credentials must be base64url and the server
+  // must be an HTTPS Veyra-style host, mirroring the desktop app.
+  private boolean handleLink(Intent intent) {
+    if (intent == null || intent.getData() == null) return false;
+    android.net.Uri uri = intent.getData();
+    if (!"veyra".equals(uri.getScheme())) return false;
+    String code = uri.getQueryParameter("code");
+    String secret = uri.getQueryParameter("secret");
+    java.util.regex.Pattern ok = java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{8,80}$");
+    if (code == null || secret == null || !ok.matcher(code).matches() || !ok.matcher(secret).matches()) return false;
+    Config current = Config.read(this);
+    String server = current.server;
+    String requested = uri.getQueryParameter("server");
+    if (requested != null) {
+      android.net.Uri s = android.net.Uri.parse(requested);
+      String host = s.getHost() == null ? "" : s.getHost().toLowerCase(java.util.Locale.ROOT);
+      boolean trusted = host.matches("(.+\\.)?(onrender\\.com|fly\\.dev|railway\\.app|koyeb\\.app|zeabur\\.app|veyra\\.dev)");
+      if ("https".equals(s.getScheme()) && trusted && s.getUserInfo() == null) server = "https://" + host;
+    }
+    new Config(code, secret, server).save(this);
+    return true;
   }
 
   @Override protected void onDestroy() {
