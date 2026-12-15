@@ -3300,6 +3300,20 @@ function cacheSafeResponse(result, url) {
   if (/(?:^|,)\s*(?:no-store|no-cache|private)\b/i.test(cacheControl) || vary || setCookie) return false;
   return true;
 }
+// How long the browser may keep a static asset, taken from the site's own
+// cache headers instead of a flat ten minutes. Sites that version their build
+// output mark it immutable and ask for a year; honouring that (capped) means a
+// second visit comes straight from the browser's cache instead of crossing the
+// proxy and, for a relay-only session, the visitor's own uplink again.
+// Anything the site did not ask to keep stays at the old default.
+function staticAssetMaxAge(cacheControl) {
+  const text = String(cacheControl || "").toLowerCase();
+  const match = /(?:^|[,\s])max-age\s*=\s*(\d+)/.exec(text);
+  const maxAge = match ? Number(match[1]) : 0;
+  if (!Number.isFinite(maxAge) || maxAge <= 0) return 0;
+  if (/\bimmutable\b/.test(text)) return Math.min(maxAge, 86400);
+  return Math.min(maxAge, 3600);
+}
 function isCredentialRequestHeader(name) {
   return /^(?:authorization|cookie2?|proxy-authorization|api[-_]key|x-(?:(?:[\w-]+-)?(?:api[-_]key|auth[-_]token|access[-_]token|authorization)|csrf[-_]token|xsrf[-_]token))$/i.test(name);
 }
@@ -10706,7 +10720,7 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   const staticResource = mode === "resource" && !download && !result.setCookieHeader && !requestHasAuth && !privateResponse && !cookieHeader(sid, canonical) && /^(?:text\/css|application\/(?:javascript|x-javascript)|text\/javascript|image\/|font\/)/i.test(result.contentType || "");
   const upstreamHeaders = {
     "content-type": result.contentType || (mode === "view" ? "text/html; charset=utf-8" : "application/octet-stream"),
-    "cache-control": req.veyraPrivateTraffic || download || !staticResource ? "no-store" : "private, max-age=600",
+    "cache-control": req.veyraPrivateTraffic || download || !staticResource ? "no-store" : `private, max-age=${staticAssetMaxAge(result.cacheControl) || 600}`,
     ...(download ? { "content-disposition": `attachment; filename="${safeDownloadFilename(result.finalUrl || canonical, result.contentType)}"` } : {}),
     // Mirror the upstream's own nosniff decision instead of forcing it on:
     // CDNs that serve scripts as binary/octet-stream without nosniff rely on
@@ -12507,4 +12521,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, rankScriptDirs, chunkContentTypeMatches, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, rankScriptDirs, chunkContentTypeMatches, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, staticAssetMaxAge, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
