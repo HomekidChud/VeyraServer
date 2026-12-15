@@ -2491,11 +2491,100 @@ function applyLoginItem(config) {
   } catch {}
 }
 
+// ── veyra:// links ─────────────────────────────────────────────────────────
+// Web Veyra (GitHub Pages, phone, any browser) cannot start a program, but it
+// can open a link the operating system routes here. The app therefore opens
+// itself, pairs with the session in the link, and starts a Chromium tab on this
+// computer. Credentials only ever go to a Veyra-looking HTTPS server, and a
+// link that would replace an existing pairing asks first.
+const DEEP_LINK_SCHEME = "veyra";
+const TRUSTED_SERVER = /(^|\.)(onrender\.com|fly\.dev|up\.railway\.app|railway\.app|koyeb\.app|zeabur\.app|veyra\.dev)$/i;
+let pendingDeepLink = "";
+
+function parseDeepLink(raw) {
+  let url;
+  try { url = new URL(String(raw || "")); } catch { return null; }
+  if (url.protocol !== DEEP_LINK_SCHEME + ":") return null;
+  const params = url.searchParams;
+  const code = params.get("code") || "";
+  const secret = params.get("secret") || "";
+  const ok = value => /^[A-Za-z0-9_-]{8,80}$/.test(value);
+  let server = "";
+  const rawServer = params.get("server") || "";
+  if (rawServer) {
+    try {
+      const s = new URL(rawServer);
+      const local = ["localhost", "127.0.0.1", "[::1]"].includes(s.hostname);
+      if (!s.username && !s.password && ((s.protocol === "https:" && TRUSTED_SERVER.test(s.hostname)) || (local && s.protocol === "http:"))) server = s.origin;
+    } catch {}
+  }
+  let target = "";
+  try {
+    const t = new URL(params.get("url") || "");
+    if (/^https?:$/.test(t.protocol) && !t.username && !t.password) target = t.toString();
+  } catch {}
+  return { code: ok(code) ? code : "", secret: ok(secret) ? secret : "", server, url: target };
+}
+
+async function handleDeepLink(raw) {
+  const link = parseDeepLink(raw);
+  if (!link) { log("!   ignored a veyra:// link that was not valid"); return { ok: false }; }
+  if (!app.isReady()) { pendingDeepLink = raw; return { ok: true, queued: true }; }
+  showWindow();
+  const current = readConfig();
+  if (link.code && link.secret) {
+    const changes = current.code && current.code !== link.code;
+    if (changes && mainWindow) {
+      const answer = await dialog.showMessageBox(mainWindow, {
+        type: "question", buttons: ["Yes", "No"], defaultId: 0, cancelId: 1,
+        message: "Connect this computer to a different Veyra session?",
+        detail: "A Veyra page asked this app to pair with its session. Choose No if you did not just click Open in Veyra Chromium."
+      });
+      if (answer.response !== 0) { log("·   veyra:// pairing declined"); return { ok: false, declined: true }; }
+    }
+    if (!current.code || changes || current.secret !== link.secret) {
+      state.config = writeConfig({ code: link.code, secret: link.secret, server: link.server || current.server });
+      stopRelay();
+      broadcast();
+      log("✓   paired from a veyra:// link");
+    }
+    if (!state.running) startRelay();
+  } else if (!current.code) {
+    log("!   veyra:// link carried no pairing and this computer is not paired yet");
+  }
+  if (link.url) {
+    let sessions = sessionsStore.listSessions(userData());
+    let record = sessions[0];
+    if (!record) { const made = createBrowserSession("Veyra Chromium"); record = made.ok ? made.session : null; }
+    if (record) {
+      sessionsStore.touchSession(userData(), record.id, { url: link.url });
+      const live = browserLive.get(record.id);
+      if (live) live.view.webContents.loadURL(link.url).catch(() => {});
+      else await openBrowserSession(record.id);
+      mainWindow?.webContents.send("deeplink:browser", record.id);
+    }
+  }
+  return { ok: true };
+}
+
+function registerDeepLinkScheme() {
+  try {
+    if (process.defaultApp && process.argv[1]) app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [require("node:path").resolve(process.argv[1])]);
+    else app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
+  } catch (error) { log(`!   could not register veyra:// links: ${error.message}`); }
+}
+const linkFromArgv = argv => (argv || []).find(arg => typeof arg === "string" && arg.toLowerCase().startsWith(DEEP_LINK_SCHEME + "://")) || "";
+
 // ── lifecycle ──────────────────────────────────────────────────────────────
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => { showWindow(); });
+  app.on("second-instance", (_event, argv) => {
+    const link = linkFromArgv(argv);
+    if (link) handleDeepLink(link); else showWindow();
+  });
+  // macOS delivers links as an event, possibly before the app is ready.
+  app.on("open-url", (event, url) => { event.preventDefault(); handleDeepLink(url); });
 
   app.whenReady().then(() => {
     app.setAppUserModelId("com.veyra.relay");
@@ -2506,6 +2595,8 @@ if (!app.requestSingleInstanceLock()) {
     detectBrowser(config);
     applyLoginItem(config);
     registerIpc();
+    registerDeepLinkScheme();
+    pendingDeepLink = pendingDeepLink || linkFromArgv(process.argv);
     const quiet = process.argv.includes("--hidden") || Boolean(config.startHidden);
     if (!quiet) createSplash();
     createWindow({ show: false });
@@ -2529,6 +2620,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     watchDownloads();
     watchVeyraDownloads();
+    if (pendingDeepLink) { const link = pendingDeepLink; pendingDeepLink = ""; setTimeout(() => handleDeepLink(link), 800); }
     // Only a configured relay starts on its own; a fresh install opens the
     // window so the visitor can paste the command. Once paired, the relay is
     // running whenever the app is — "start it as soon as Veyra starts" — and it
@@ -2555,4 +2647,4 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => { /* the tray keeps the app alive */ });
 }
 
-module.exports = { parseCredentials, defaultConfig };
+module.exports = { parseCredentials, defaultConfig, parseDeepLink };
