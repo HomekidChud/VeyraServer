@@ -84,6 +84,29 @@ assert.match(relayProgram, /function renderBridgeTarget\(/, "the relay recognize
 assert.match(relayProgram, /if \(target\.protocol !== "http:"\) return null;/, "it refuses a non-loopback bridge");
 assert.match(relayProgram, /loadInRenderBridge\(job\.url/, "render jobs use that Chromium when it is available");
 
+// ── a macOS download has to open, not be refused ──────────────────────────
+// Gatekeeper refuses a signed-but-unnotarized bundle with "Apple could not
+// verify 'Veyra' is free of malware". The visitor sees a blocked app, the relay
+// never starts, and Relay Chromium has no browser to render with — the failure
+// looks like a broken engine rather than a macOS build step. Signing with a
+// hardened runtime and notarizing is what removes that dialog.
+assert.equal(pkg.build.mac.hardenedRuntime, true, "the macOS build runs a hardened runtime, which notarization requires");
+assert.equal(pkg.build.mac.gatekeeperAssess, false, "the build does not reject its own signed bundle before notarization");
+assert.equal(pkg.build.mac.entitlements, "build/entitlements.mac.plist", "the hardened runtime is given Chromium's entitlements");
+assert.equal(pkg.build.mac.entitlementsInherit, "build/entitlements.mac.plist", "helpers inherit the same entitlements");
+const entitlements = read("build/entitlements.mac.plist");
+assert.match(entitlements, /com\.apple\.security\.cs\.allow-jit/, "Chromium needs the JIT exception");
+assert.match(entitlements, /com\.apple\.security\.cs\.allow-unsigned-executable-memory/, "and unsigned executable memory");
+assert.equal(pkg.build.afterSign, "./build/notarize.js", "a signed bundle is notarized before the disk image is built");
+const notarize = read("build/notarize.js");
+assert.match(notarize, /notarytool", "submit"/, "notarization goes through Apple's own tool");
+assert.match(notarize, /"--wait"/, "the build waits for Apple's verdict instead of shipping an unchecked bundle");
+assert.match(notarize, /stapler", "staple"/, "the ticket is stapled so the first launch works offline");
+assert.match(notarize, /APPLE_APP_SPECIFIC_PASSWORD/, "credentials come from the build machine, never the repository");
+assert.match(notarize, /Gatekeeper will refuse the first launch/, "a build without credentials says so instead of failing silently");
+assert.match(workflow, /APPLE_ID: \$\{\{ secrets\.APPLE_ID \}\}/, "the macOS job hands the notarization credentials to the build");
+assert.match(workflow, /APPLE_TEAM_ID: \$\{\{ secrets\.APPLE_TEAM_ID \}\}/, "including the team the app belongs to");
+
 // ── downloads belong to this computer ─────────────────────────────────────
 assert.match(main, /ipcMain\.handle\("downloads:fetch"/, "a link can be fetched on demand");
 assert.match(main, /function fetchFile\(/, "the fetch is a real stream with progress");

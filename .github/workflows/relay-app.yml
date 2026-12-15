@@ -140,6 +140,12 @@ jobs:
           # A certificate in the repository secrets signs the app properly; with
           # none, the afterPack hook signs it ad hoc so Apple Silicon will run it.
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK == '' && 'false' || 'true' }}
+          # Notarization is what stops Gatekeeper refusing the download with
+          # "Apple could not verify 'Veyra' is free of malware". The hook skips
+          # itself and says so when these are empty, so a fork still builds.
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Check what came out
         run: |

@@ -150,9 +150,21 @@ Gatekeeper still asks the visitor to confirm the first launch of a download. If
 the build machine has a certificate (`CSC_LINK` or `CSC_NAME`), electron-builder
 signs with it instead and the ad-hoc step leaves that signature alone.
 
-For a download that Gatekeeper will open without a prompt, the build needs a
-Developer ID Application certificate and notarization. Neither ships in the
-repository: they are secrets on the build machine.
+The macOS build uses a hardened runtime (`build/entitlements.mac.plist` allows
+the JIT and unsigned-memory exceptions Chromium needs), because that is what
+notarization checks. `build/notarize.js` submits the signed bundle to Apple and
+staples the ticket when the build machine holds these secrets:
+
+| Secret | What it is |
+| --- | --- |
+| `APPLE_ID` | the Apple developer account email |
+| `APPLE_APP_SPECIFIC_PASSWORD` | an app-specific password for that account |
+| `APPLE_TEAM_ID` | the developer team identifier |
+
+Without them the build still succeeds, the log says the bundle is not
+notarized, and Gatekeeper refuses the first launch until the visitor allows it.
+That refusal is the dialog below, and the relay never starts while it is up —
+which is why Relay Chromium has no browser to offer in that state.
 
 Windows SmartScreen has the same first-run question, and signing it is the same
 kind of build-machine concern.
@@ -172,13 +184,19 @@ The pairing credential in `config.json` is what lets this computer act for the
 session. It is stored locally and never sent anywhere except the Veyra server
 you set in Settings.
 
-## If macOS says Veyra is damaged
+## If macOS says "Veyra" Not Opened
 
 A build without a Developer ID certificate is signed ad hoc: macOS will run it,
-but it does not vouch for who made it. If the download is still refused, open
-**System Settings > Privacy & Security** and choose **Open Anyway** for Veyra;
-on macOS 14 and earlier you can also right-click the app and choose **Open**
-once. Clearing the download flag works too:
+but it does not vouch for who made it, so Gatekeeper shows *"Apple could not
+verify 'Veyra' is free of malware that may harm your Mac"* the first time the
+download is opened. **Done** dismisses it and leaves the app unopened, so the
+relay never starts and Relay Chromium has nothing to render with.
+
+Any one of these opens it:
+
+- **System Settings > Privacy & Security**, then **Open Anyway** for Veyra
+- right-click the app and choose **Open** (macOS 14 and earlier)
+- clear the download flag:
 
 ```
 xattr -dr com.apple.quarantine /Applications/Veyra.app
