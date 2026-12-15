@@ -138,7 +138,7 @@ async function serveFrames(res, session, preset, checkLive, capture, onFirstFram
     pulse = setInterval(() => {
       try {
         checkLive();
-        if (session.page !== page || (!sentFrame && performance.now() - began > (typeof capture === 'function' ? 9000 : 4500))) return stop();
+        if (session.page !== page || (!sentFrame && performance.now() - began > (typeof capture === 'function' ? 25000 : 4500))) return stop();
         if (blockedAt) {
           if (performance.now() - blockedAt > 3000) { res.destroy(); stop(); }
           return;
