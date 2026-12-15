@@ -520,6 +520,9 @@ const CFG = Object.freeze({
   browserLeaseMs: numberEnv("BROWSER_LEASE_MS", 10 * 60 * 1000, 30 * 1000, 24 * 60 * 60 * 1000),
   devConfigApi: boolEnv("VEYRA_DEV_CONFIG_API", VEYRA_CONFIG.envName === "development"),
   adminToken: process.env.VEYRA_ADMIN_TOKEN || "",
+  // A server-held credential for an agent-only relay test session. Unlike the
+  // admin token it cannot sign in, edit config, or reach an admin route.
+  agentTestToken: process.env.VEYRA_AGENT_TEST_TOKEN || "",
   gateEnabled: boolEnv("GATE_ENABLED", /^(production|prod)$/i.test(String(process.env.VEYRA_ENV || process.env.NODE_ENV || "").trim())),
   gateRotateMs: numberEnv("GATE_ROTATE_MS", 10 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000),
   gateGraceMs: numberEnv("GATE_GRACE_MS", 20 * 60 * 1000, 60 * 1000, 7 * 24 * 60 * 60 * 1000),
@@ -632,6 +635,27 @@ app.use(["/api/resource", "/api/view"], express.raw({ type: () => true, limit: C
 // Relay is a paid feature. The pairing code is the browsing session's own id,
 // so the server can answer "whose relay is this" without trusting the relay:
 // the session it belongs to names the account, and the account's plan decides.
+// An agent-only test session has relay for review work, but no account and no
+// administrator role. Keeping this access object separate means the relay gate
+// cannot accidentally inherit the admin plan.
+const AGENT_TEST_SESSION_MS = 10 * 60 * 1000;
+const AGENT_TEST_ACCESS = Object.freeze({
+  plan: "agent-test", label: "Agent test", relay: true, admin: false,
+  sessionMinutes: AGENT_TEST_SESSION_MS / 60000, sessionLimitedByOverride: false
+});
+function secretDigest(value) {
+  return crypto.createHash("sha256").update(String(value || "")).digest();
+}
+// Only a header counts. A query parameter, user-agent string, or other
+// client-supplied label is not proof, because any caller can invent those.
+function agentTestTokenMatches(req) {
+  const want = String(CFG.agentTestToken || "");
+  if (want.length < 32) return false;
+  const got = String(req?.get?.("x-veyra-agent-test") || "").trim();
+  if (!got) return false;
+  return crypto.timingSafeEqual(secretDigest(got), secretDigest(want));
+}
+
 // An administrator is never gated. A code with no live session cannot serve
 // anything anyway, so it is refused rather than queued.
 async function relayAccessFor(rawCode, req) {
@@ -689,14 +713,15 @@ async function relayAccessFor(rawCode, req) {
   }
   const user = session.userId ? authStore.userById(session.userId) : null;
   const role = session.role === 'admin' || (user && authStore.roleFor(user.email) === 'admin') ? 'admin' : 'user';
-  const access = subscriptions.describe({ userId: session.userId || '', role });
+  const agentTest = session.agentTest === true;
+  const access = agentTest ? AGENT_TEST_ACCESS : subscriptions.describe({ userId: session.userId || '', role });
   if (!access.relay) {
     return {
       ok: false, status: 402, code: 'RELAY_PAYWALL', access,
       error: 'Veyra Relay is part of a paid plan. Upgrade this account, then start the relay again with a fresh code.'
     };
   }
-  return { ok: true, code, sid, session, user, role, access, identity: identity || null, permanent: !!identity };
+  return { ok: true, code, sid, session, user, role: agentTest ? 'user' : role, access, identity: identity || null, permanent: !!identity };
 }
 function refuseRelay(res, verdict) {
   res.setHeader('cache-control', 'no-store');
@@ -7876,21 +7901,27 @@ app.delete('/api/admin/subscriptions/:account', requireAdmin, async (req, res) =
 });
 app.post('/api/session', async (req, res) => {
   await subscriptions.ready;
-  const user = authStore.userFromRequest(req);
+  // A test session is deliberately not tied to a visitor account even if the
+  // caller also happens to send a cookie: the token only reviews relay access.
+  const agentTest = agentTestTokenMatches(req);
+  const user = agentTest ? null : authStore.userFromRequest(req);
   const sid = crypto.randomUUID().replaceAll("-", "");
   const isAdmin = !!(user && authStore.roleFor(user.email) === "admin");
   const role = isAdmin ? "admin" : "user";
   // The subscription decides how long a session may live: an administrator's
   // duration comes from the session policy, a paid plan from its own minutes,
   // and a free account keeps the configured guest limit.
-  const limitInfo = subscriptions.sessionLimitMsFor({ userId: user?.id || "", role, policy: runtimeSessionPolicy });
+  const limitInfo = agentTest
+    ? { limitMs: AGENT_TEST_SESSION_MS, source: "agent-test", plan: AGENT_TEST_ACCESS.plan }
+    : subscriptions.sessionLimitMsFor({ userId: user?.id || "", role, policy: runtimeSessionPolicy });
   const rec = sessionManager.create(sid, { timeLimitMs: limitInfo.limitMs });
   rec.userId = user?.id || null;
   rec.role = role;
   rec.plan = limitInfo.plan;
   rec.limitSource = limitInfo.source;
+  rec.agentTest = agentTest;
 
-  rec.incognito = req.body?.incognito === true;
+  rec.incognito = agentTest ? false : req.body?.incognito === true;
   // Relay pairing identity is separate from the session id: the code is what
   // the relay program uses, the secret proves this caller created the session.
   // A signed-in visitor gets the account's durable relay identity, so the
@@ -7917,7 +7948,7 @@ app.post('/api/session', async (req, res) => {
     sessionSecret: rec.secret,
     capabilities: issueSessionCapability(rec),
     api: { current: 2, versions: ["1 (legacy, secret required)", "2 (session secret)", "3 (signed request)", "4 (scoped capability)"] },
-    plan: subscriptions.describe({ userId: user?.id || "", role }), sessionLimitSource: limitInfo.source
+    plan: agentTest ? AGENT_TEST_ACCESS : subscriptions.describe({ userId: user?.id || "", role }), sessionLimitSource: limitInfo.source
   });
 });
 // (Removed) /api/handoff/login, /api/handoff/return and
