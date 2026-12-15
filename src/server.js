@@ -12049,6 +12049,29 @@ function noteScriptDir(sid, url) {
   scriptDirsBySession.delete(sid); scriptDirsBySession.set(sid, list);
   while (scriptDirsBySession.size > 2000) scriptDirsBySession.delete(scriptDirsBySession.keys().next().value);
 }
+// Candidate directories for a chunk the page imported by a relative path.
+// Same-origin directories go first, but they must not consume the whole
+// candidate window: a page that loads several of its own scripts fills the
+// pool with same-origin directories, so the CDN that actually serves the
+// chunk (store.fastly.steamstatic.com for Steam, github.githubassets.com for
+// GitHub) was never probed and the chunk 404'd in the browser. Reserve part
+// of the window for other origins.
+function rankScriptDirs(pool, origin) {
+  const sameOriginDirs = pool.filter(dir => new URL(dir).origin === origin);
+  const otherOriginDirs = pool.filter(dir => new URL(dir).origin !== origin);
+  return [...new Set([...sameOriginDirs.slice(0, 4), ...otherOriginDirs.slice(0, 4), ...sameOriginDirs, ...otherOriginDirs])];
+}
+// A chunk can only be served if the candidate is really that kind of file.
+// Sites answer an unknown path with their home page (200 text/html), so a
+// status check alone accepted HTML for a `.js` import and the browser
+// executed a document as a script. Match the content type to the request.
+function chunkContentTypeMatches(relative, contentType) {
+  const ct = String(contentType || "").toLowerCase();
+  if (!ct) return true;
+  if (/\.css(?:[?#]|$)/i.test(relative)) return /^text\/css\b/.test(ct);
+  if (/\.(?:m?js|jsx)(?:[?#]|$)/i.test(relative)) return /(?:javascript|ecmascript)/.test(ct);
+  return true;
+}
 async function resolveEscapedChunk(sid, relative, pageUrl) {
   const origin = new URL(pageUrl).origin;
   // Bundles are often hosted on a CDN origin (GitHub keeps its chunks on
@@ -12057,8 +12080,7 @@ async function resolveEscapedChunk(sid, relative, pageUrl) {
   // validated with a HEAD probe, so an unrelated guess costs nothing.
   const allDirs = scriptDirsBySession.get(sid) || [];
   const pool = allDirs.length ? [...allDirs, ...scriptDirsRecent] : scriptDirsRecent;
-  const dirs = [...new Set([...pool.filter(dir => new URL(dir).origin === origin), ...pool.filter(dir => new URL(dir).origin !== origin)])];
-  const candidates = dirs.slice(0, 6).map(dir => {
+  const candidates = rankScriptDirs(pool, origin).slice(0, 8).map(dir => {
     try { return normalizeUrl(new URL(relative, dir).href); } catch { return null; }
   }).filter(Boolean);
   // A sequential probe made a missing ChatGPT/module chunk wait up to six
@@ -12066,10 +12088,11 @@ async function resolveEscapedChunk(sid, relative, pageUrl) {
   // request; the first valid response wins, otherwise normal fallback proceeds.
   const probes = candidates.map(async candidate => {
     const probe = await fetchCached(candidate, {
-      method: "HEAD", sessionId: sid, retries: 0, limit: 0,
+      method: "HEAD", sessionId: sid, retries: 0, limit: 0, referrer: pageUrl,
       timeout: Math.min(CFG.requestTimeoutMs, 1800), noCache: true
     });
     if (probe.status >= 400) throw new Error("Escaped chunk candidate not found");
+    if (!chunkContentTypeMatches(relative, probe.contentType)) throw new Error("Escaped chunk candidate is not this file type");
     return candidate;
   });
   try { return await Promise.any(probes); } catch { return null; }
@@ -12484,4 +12507,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, rankScriptDirs, chunkContentTypeMatches, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
