@@ -193,6 +193,39 @@ function removeSession(userData, id) {
   }
 }
 
+/**
+ * Delete the folders of sessions that Veyra no longer has.
+ *
+ * A Veyra session ends when it is closed or when it has been idle long enough,
+ * and the server stops listing it. The folder on this computer used to stay
+ * behind anyway, so the list filled up with sessions nobody could open again and
+ * a new folder was refused once twelve of those ghosts existed. Pruning is
+ * deliberately narrow: only folders this app made for a Veyra session (`origin:
+ * "veyra"`), only for the relay code that is paired right now, and only when the
+ * server has answered with a list — a failed request must never look like "every
+ * session ended" and wipe the person's files.
+ */
+function pruneEndedSessions(userData, { code, liveIds, keepId } = {}) {
+  const paired = String(code || "").trim();
+  if (!paired || !Array.isArray(liveIds)) return [];
+  const live = new Set(liveIds.map(value => safeId(value)).filter(Boolean));
+  const keep = safeId(keepId);
+  const removed = [];
+  for (const session of listSessions(userData)) {
+    if (live.has(session.id)) continue;
+    const dir = folderFor(sessionsRoot(userData), session.id);
+    const record = readSession(dir) || {};
+    if (record.origin !== "veyra") continue;
+    if (String(record.code || "") !== paired.slice(0, 32)) continue;
+    // The folder for the session that is live right now is made before the
+    // server's list is read; a race must not delete the folder just created.
+    if (keep && session.id === keep) continue;
+    const gone = removeSession(userData, session.id);
+    if (gone.ok) removed.push(session.id);
+  }
+  return removed;
+}
+
 function downloadsFor(userData, id) {
   const dir = folderFor(sessionsRoot(userData), id);
   if (!dir) return "";
@@ -209,6 +242,7 @@ module.exports = {
   listSessions,
   createSession,
   ensureSession,
+  pruneEndedSessions,
   touchSession,
   removeSession,
   downloadsFor,
