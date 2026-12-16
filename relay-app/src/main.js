@@ -523,8 +523,16 @@ async function adoptVeyraSession() {
     const list = Array.isArray(body.sessions) ? body.sessions : [];
     // Newest first: the session that just connected is the one to show.
     list.sort((a, b) => (Number(b.lastUsed) || Number(b.createdAt) || 0) - (Number(a.lastUsed) || Number(a.createdAt) || 0));
+    // Every session the server still has, named the way its folder is: one
+    // folder per account owner, one per guest session. Anything else under this
+    // relay's code is a folder for a session that ended, and the server's answer
+    // is the only proof of that, so the prune runs from it.
+    const liveFolders = list.map(item => (item.ownerId ? `u-${item.ownerId}` : String(item.id || "")));
     if (!list.length) {
+      const pruned = sessionsStore.pruneEndedSessions(userData(), { code: config.code, liveIds: liveFolders });
+      if (pruned.length) log(`✓   removed ${pruned.length} folder${pruned.length === 1 ? "" : "s"} for sessions that ended`);
       if (state.veyraSession.id) state.veyraSession = { id: "", name: "", code: config.code, at: Date.now(), error: "" };
+      state.browserUse = { ...state.browserUse, sessions: sessionsStore.listSessions(userData()) };
       broadcast();
       return null;
     }
@@ -545,6 +553,10 @@ async function adoptVeyraSession() {
     const changed = state.veyraSession.id !== made.session.id;
     state.veyraSession = { id: made.session.id, name: made.session.name, code: config.code, at: Date.now(), error: "" };
     if (made.created) log(`✓   made a folder for session ${made.session.name}`);
+    const pruned = sessionsStore.pruneEndedSessions(userData(), {
+      code: config.code, liveIds: liveFolders, keepId: made.session.id
+    });
+    if (pruned.length) log(`✓   removed ${pruned.length} folder${pruned.length === 1 ? "" : "s"} whose Veyra session ended`);
     // The folder list in the window is refreshed by the same answer, so a
     // session that arrives while the window is open appears without a reload.
     state.browserUse = { ...state.browserUse, sessions: sessionsStore.listSessions(userData()) };
