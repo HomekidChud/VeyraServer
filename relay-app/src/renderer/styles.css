@@ -696,7 +696,7 @@ input, textarea { caret-color: var(--color-accent); }
 .capCard[data-tier="superb"], .capCard[data-tier="fast"] { --tier: var(--color-ok); --tier-soft: var(--color-ok-soft); }
 .capCard[data-tier="medium"] { --tier: var(--color-cool); --tier-soft: var(--color-cool-soft); }
 .capCard[data-tier="slow"] { --tier: var(--color-accent); --tier-soft: var(--color-accent-soft); }
-.capCard[data-tier="blocked"] { --tier: var(--color-bad); --tier-soft: var(--color-bad-soft); }
+.capCard[data-tier="ultraSlow"] { --tier: var(--color-bad); --tier-soft: var(--color-bad-soft); }
 
 .capTop { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .capTier {

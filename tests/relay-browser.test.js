@@ -1,10 +1,9 @@
 // The relay app contains a real Chromium, and Chromium is heavy enough that
 // opening it on the wrong computer makes everything else on that computer
 // worse. So the app measures the machine first and grades it: super fast, fast,
-// medium, slow, or do not load at all. These tests hold that grading to its
-// promises — a strong machine gets the top tier, a weak one is told no instead
-// of being handed a browser that stalls it, and the budget that follows from
-// the grade is actually enforced.
+// medium, slow or ultra slow. These tests hold that grading to its promises — a
+// strong machine gets the top tier, a weak one is still given a browser with
+// everything trimmed, and the budget that follows from the grade is enforced.
 //
 // The second half is about the folders. One relay can serve several people, and
 // the only separation worth having is a real one: a profile, a downloads folder
@@ -103,11 +102,25 @@ const tight = gradeMachine(cramped);
 assert.equal(tight.tier, "slow", "a machine with under a gigabyte free is graded slow, not fast");
 assert.equal(tight.maxSessions, 1, "slow means one session, deliberately");
 
+// The smallest machines are no longer turned away: 1.5 GB of memory in total is
+// cramped, but it is enough for one stripped-back Chromium, so the grade is
+// Ultra slow rather than a refusal.
 const none = gradeMachine(hopeless);
-assert.equal(none.tier, "blocked", "1.5 GB of memory in total is not enough to start Chromium");
-assert.equal(none.maxSessions, 0, "so the browser stays shut");
-assert.equal(none.label, "Don't load");
+assert.equal(none.tier, "ultraSlow", "1.5 GB of memory in total is graded ultra slow, not refused");
+assert.equal(none.label, "Ultra slow");
+assert.equal(none.maxSessions, 1, "an ultra slow machine still opens one session");
+assert.ok(none.memoryPerSessionMB > 0 && none.memoryPerSessionMB < 520, "with a smaller memory budget than slow");
 assert.ok(none.reasons.some(line => /memory/.test(line)), "and the window is told why");
+assert.ok(none.warnings.some(line => /slowly/.test(line)), "and is warned that pages will be slow");
+
+// Nothing grades that way any more: the Don't load verdict is gone.
+assert.equal(TIERS.blocked, undefined, "there is no Don't load tier left to hand out");
+assert.ok(!Object.values(TIERS).some(spec => spec.maxSessions === 0), "every tier can open at least one session");
+
+// Disk is the other floor that used to refuse outright.
+const noDisk = gradeMachine({ ...modest, diskFree: 120 * 1024 * 1024 });
+assert.equal(noDisk.tier, "ultraSlow", "under 400 MB of disk grades ultra slow instead of refusing");
+assert.ok(noDisk.reasons.some(line => /disk/i.test(line)), "and says why the cache was cut down");
 
 // A busy machine is downgraded even when its numbers look good: free memory is
 // not headroom if something else is already using the cores.
@@ -121,19 +134,21 @@ const full = gradeMachine({ ...strong, memoryFree: 3 * GB });
 assert.notEqual(full.tier, "superb", "3 GB free is not super fast, however many cores there are");
 
 // Every tier the window can show is a real tier with words attached.
-for (const key of ["superb", "fast", "medium", "slow", "blocked"]) {
+for (const key of ["superb", "fast", "medium", "slow", "ultraSlow"]) {
   assert.ok(TIERS[key], `${key} exists`);
   assert.equal(typeof TIERS[key].label, "string");
   assert.ok(TIERS[key].label.length > 0);
 }
-assert.equal(TIERS.blocked.maxSessions, 0);
+assert.equal(TIERS.ultraSlow.maxSessions, 1);
+assert.equal(TIERS.ultraSlow.label, "Ultra slow");
 
 // ── the budget the verdict implies ─────────────────────────────────────────
 assert.equal(admitSession(top, 0, 20 * GB).ok, true, "an empty top-grade machine admits a session");
 assert.equal(admitSession(top, 4, 20 * GB).ok, false, "and refuses a fifth");
 assert.match(admitSession(top, 4, 20 * GB).reason, /Super fast/, "the refusal names the grade that limited it");
 assert.equal(admitSession(tight, 1, 4 * GB).ok, false, "a slow machine refuses a second session");
-assert.equal(admitSession(none, 0, 8 * GB).ok, false, "a blocked machine refuses everything");
+assert.equal(admitSession(none, 0, 8 * GB).ok, true, "even an ultra slow machine admits its one session");
+assert.equal(admitSession(none, 1, 8 * GB).ok, false, "but only one");
 assert.equal(admitSession(null, 0, 8 * GB).ok, false, "and nothing opens before the machine is measured");
 assert.equal(admitSession(top, 0, 200 * 1024 * 1024).ok, false,
   "a machine that has since run out of memory is refused even if its grade was good");
@@ -225,8 +240,9 @@ assert.match(page, /id="brViewport"/, "the browser has a viewport of its own");
 assert.match(page, /id="brUrl"/, "an address bar");
 assert.match(page, /id="sessionNew"/, "and a way to make a new session");
 
-assert.match(renderer, /TIER_WORDS = \{ superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", blocked: "Don't load" \}/,
-  "the five verdicts are shown in plain words");
+assert.match(renderer, /TIER_WORDS = \{ superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", ultraSlow: "Ultra slow" \}/,
+  "the verdicts are shown in plain words, with no Don't load among them");
+assert.doesNotMatch(renderer, /Don't load/, "the window has no Don't load wording left");
 assert.match(renderer, /function syncStageBounds\(/, "the window measures the viewport before telling the engine where to draw");
 assert.match(renderer, /ResizeObserver/, "and keeps measuring when the window changes size");
 assert.match(renderer, /suspendSurface\(true\)/, "a dialog hides the browser view instead of being drawn behind it");

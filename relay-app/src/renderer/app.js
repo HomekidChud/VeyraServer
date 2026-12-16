@@ -478,7 +478,7 @@ async function disconnectVpn() {
 // computer can carry, and which folder the page belongs to. Everything else —
 // the page itself — is drawn by Chromium on the other side of a hole cut in the
 // window, so the space below the address bar is kept empty on purpose.
-const TIER_WORDS = { superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", blocked: "Don't load" };
+const TIER_WORDS = { superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", ultraSlow: "Ultra slow" };
 
 let browserUse = { plan: null, sessions: [], live: [], activeId: "" };
 // The folder Veyra's own pairing code owns. It is made from that code, so the
@@ -560,12 +560,9 @@ function renderSessions() {
   const live = new Map((browserUse.live || []).map(entry => [entry.id, entry]));
   $("#sessionEmpty").hidden = sessions.length > 0;
   const plan = browserUse.plan || null;
-  const slots = plan ? (plan.maxSessions || 0) : 1;
-  const blocked = Boolean(plan) && slots < 1;
-  const full = !blocked && live.size >= slots;
-  const closed = blocked
-    ? "This computer is not rated for Chromium"
-    : full ? "Every browser slot is in use — close one first" : "";
+  const slots = plan ? Math.max(1, plan.maxSessions || 0) : 1;
+  const full = live.size >= slots;
+  const closed = full ? "Every browser slot is in use — close one first" : "";
   $("#sessionTally").textContent = sessions.length
     ? `${live.size} open, ${sessions.length} folder${sessions.length === 1 ? "" : "s"}`
     : "";
