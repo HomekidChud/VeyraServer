@@ -9,9 +9,11 @@
  * couple of tabs is hundreds of megabytes and a whole core while a page paints.
  *
  * So the app measures the machine before it offers the browser, and answers with
- * one of five verdicts — superb, fast, medium, slow, or do not load — plus the
+ * one of five verdicts — superb, fast, medium, slow, or ultra slow — plus the
  * numbers behind the verdict. The window shows the verdict and the reasoning;
- * the browser refuses to open past the budget it implies.
+ * the browser refuses to open past the budget it implies. There is no verdict
+ * that shuts Chromium out entirely: the weakest machine still gets one session,
+ * stripped to the frame, so the browser works for everybody.
  *
  * Everything here is a pure function of a probe, because a verdict that depends
  * on the machine should be testable without the machine.
@@ -65,20 +67,20 @@ const TIERS = {
     preload: "minimal",
     tone: "poor"
   },
-  blocked: {
-    key: "blocked",
-    label: "Don't load",
-    blurb: "Not enough headroom to start Chromium beside the relay. The relay keeps working; the browser stays shut.",
-    maxSessions: 0,
-    memoryPerSessionMB: 0,
-    cacheMB: 0,
+  ultraSlow: {
+    key: "ultraSlow",
+    label: "Ultra slow",
+    blurb: "The smallest machine Chromium will run on. One session with everything trimmed — pages load one at a time and the relay keeps working beside it.",
+    maxSessions: 1,
+    memoryPerSessionMB: 360,
+    cacheMB: 48,
     animations: "none",
-    preload: "minimal",
+    preload: "none",
     tone: "bad"
   }
 };
 
-const TIER_ORDER = ["blocked", "slow", "medium", "fast", "superb"];
+const TIER_ORDER = ["ultraSlow", "slow", "medium", "fast", "superb"];
 
 function clamp(value, low, high) {
   return Math.min(high, Math.max(low, value));
@@ -106,19 +108,22 @@ function gradeMachine(probe = {}) {
   const reasons = [];
   const warnings = [];
 
-  // A browser needs a hard floor before anything else matters: below this,
-  // Chromium does not open slowly, it takes the rest of the machine with it.
+  // Below a browser's comfortable floor the answer used to be "Do not load".
+  // It is not: a small computer still gets Chromium, just in the smallest shape
+  // it can take. Ultra slow is one session with the cache, animations and
+  // preloading all cut away, so the browser opens rather than the person being
+  // turned away for owning a slow PC.
   if (totalBytes && totalGB < 2) {
-    reasons.push(`Only ${totalGB.toFixed(1)} GB of memory in total — Chromium alone wants about 1 GB.`);
-    return finish("blocked", reasons, warnings, probe);
+    reasons.push(`Only ${totalGB.toFixed(1)} GB of memory in total — Chromium alone wants about 1 GB, so it opens in ultra slow mode.`);
+    return finish("ultraSlow", reasons, warnings, probe);
   }
   if (totalBytes && freeGB < 0.45) {
-    reasons.push(`Only ${Math.round(freeBytes / MB)} MB of memory is free right now.`);
-    return finish("blocked", reasons, warnings, probe);
+    reasons.push(`Only ${Math.round(freeBytes / MB)} MB of memory is free right now — one stripped-back session, and close what you can first.`);
+    return finish("ultraSlow", reasons, warnings, probe);
   }
   if (diskTotalBytes && diskFreeGB < 0.4) {
-    reasons.push(`Only ${Math.round(diskFreeBytes / MB)} MB of disk left — a browser cache needs somewhere to live.`);
-    return finish("blocked", reasons, warnings, probe);
+    reasons.push(`Only ${Math.round(diskFreeBytes / MB)} MB of disk left — the browser cache is cut to ${TIERS.ultraSlow.cacheMB} MB to fit.`);
+    return finish("ultraSlow", reasons, warnings, probe);
   }
 
   let score = 0;
@@ -141,7 +146,7 @@ function gradeMachine(probe = {}) {
   else if (score >= 50 && cores >= 4 && freeGB >= 3) tier = "fast";
   else if (score >= 26 && freeGB >= 1.4) tier = "medium";
   else if (freeGB >= 0.45) tier = "slow";
-  else tier = "blocked";
+  else tier = "ultraSlow";
 
   // Eight cores and 3 GB free is still "fast" rather than "superb": the top
   // tier is for machines that can carry several people at once.
@@ -150,7 +155,8 @@ function gradeMachine(probe = {}) {
 }
 
 function finish(tier, reasons, warnings, probe, score = 0) {
-  const spec = TIERS[tier] || TIERS.blocked;
+  const spec = TIERS[tier] || TIERS.ultraSlow;
+  if (tier === "ultraSlow") warnings.push("Expect pages to load slowly, one at a time — the relay itself keeps working normally.");
   return {
     ...spec,
     tier,
@@ -183,7 +189,7 @@ function finish(tier, reasons, warnings, probe, score = 0) {
  */
 function admitSession(plan, running = 0, freeBytes = 0) {
   if (!plan) return { ok: false, reason: "This computer has not been checked yet." };
-  if (plan.tier === "blocked" || plan.maxSessions === 0) {
+  if (!plan.maxSessions) {
     return { ok: false, reason: plan.blurb || "This computer cannot carry a browser right now." };
   }
   if (running >= plan.maxSessions) {

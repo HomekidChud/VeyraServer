@@ -29,7 +29,7 @@ the window is closed.
   "this browser will not start".
 - **Browses here.** A Browser tab runs Chromium on this computer with this
   computer's connection, after checking the cores, memory and disk it can spare.
-  The grade is Super fast, Fast, Medium, Slow or Don't load, and every person who
+  The grade is Super fast, Fast, Medium, Slow or Ultra slow, and every person who
   uses the relay gets a session folder of their own.
 - **Stays out of the way.** Closing the window hides it to the tray, or the menu
   bar on macOS. It starts at login if you leave that on, and a crash restarts it.
@@ -99,15 +99,16 @@ words the app uses everywhere else:
 | Super fast | 8+ cores, 6 GB free, disk and GPU in good shape | up to 4 sessions, ~1280 MB each, 640 MB cache |
 | Fast | 4+ cores, 3 GB free | up to 3 sessions, ~960 MB each, 448 MB cache |
 | Medium | 2+ cores, 1.4 GB free | up to 2 sessions, ~720 MB each, lighter animations |
-| Slow | anything above the floor | 1 session, ~520 MB, no animations, no preloading |
-| Don't load | under 2 GB total, under 450 MB free, or under 400 MB disk | no browser at all |
+| Slow | under 1.4 GB free, or too few cores for Medium | 1 session, ~520 MB, no animations, no preloading |
+| Ultra slow | under 2 GB total, under 450 MB free, or under 400 MB disk | 1 session, ~360 MB, 48 MB cache, no animations, no preloading |
 
 The card under the grade lists the readings behind it and the reasons that
-raised or lowered the grade, so a Slow verdict is never a mystery. On **Don't
-load** the relay keeps carrying pages exactly as before and every Open button is
-disabled with the reason in its tooltip. The grade is cached for 15 seconds and
-session slots are counted across every open window, so four tabs cannot each
-believe they are the only one.
+raised or lowered the grade, so a Slow verdict is never a mystery. There is no
+grade that shuts the browser out: a machine that is too small for Slow is graded
+**Ultra slow**, which still opens one session with the cache, animations and
+preloading cut away, so Chromium works on every PC that can run the relay. The
+grade is cached for 15 seconds and session slots are counted across every open
+window, so four tabs cannot each believe they are the only one.
 
 ## One folder per person
 

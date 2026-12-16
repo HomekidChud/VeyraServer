@@ -2040,7 +2040,7 @@ async function openBrowserSession(rawId) {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: plan.tier === "slow" || plan.tier === "medium"
+      backgroundThrottling: plan.tier === "ultraSlow" || plan.tier === "slow" || plan.tier === "medium"
     }
   });
   try { view.setBackgroundColor("#0a0e1a"); } catch {}
