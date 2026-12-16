@@ -529,7 +529,18 @@ async function adoptVeyraSession() {
       return null;
     }
     const current = list[0];
-    const made = sessionsStore.ensureSession(userData(), { id: current.id, name: current.name, code: config.code });
+    // A folder belongs to the person, not to one tab of one browser. The
+    // server names the account behind the session, so every session that
+    // person opens lands in the folder they already have instead of piling up
+    // a new one per session. A session with no account behind it (a guest)
+    // keeps its own folder, since there is no owner to share one with.
+    const ownerName = String(current.owner || "").trim();
+    const ownerKey = current.ownerId ? `u-${current.ownerId}` : current.id;
+    const made = sessionsStore.ensureSession(userData(), {
+      id: ownerKey,
+      name: ownerName || current.name,
+      code: config.code
+    });
     if (!made.ok) throw new Error(made.error);
     const changed = state.veyraSession.id !== made.session.id;
     state.veyraSession = { id: made.session.id, name: made.session.name, code: config.code, at: Date.now(), error: "" };
