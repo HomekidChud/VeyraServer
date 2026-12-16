@@ -913,11 +913,19 @@ app.get('/api/relay/session', async (req, res) => {
   res.setHeader('cache-control', 'no-store');
   const sessions = deviceEgress.sessionsForCode(verdict.code).map(sid => {
     const rec = sessionManager.peek(sid);
+    // Who owns this session, not just which tab it is. The relay app keeps one
+    // folder per person on the computer, so it needs the account behind the
+    // session: every session the same person opens has to land in the folder
+    // they already have, instead of a new one per tab.
+    const user = rec?.userId ? authStore.userById(rec.userId) : null;
+    const owner = user ? String(user.name || String(user.email || "").split("@")[0] || "").trim() : "";
     return {
       id: sid,
       createdAt: Number(rec?.createdAt) || 0,
       lastUsed: Number(rec?.lastUsed) || 0,
       requests: Number(rec?.requests) || 0,
+      owner: owner.slice(0, 48),
+      ownerId: user ? String(user.id) : "",
       live: !!rec
     };
   }).filter(item => item.live);
