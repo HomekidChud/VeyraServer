@@ -84,7 +84,7 @@
             <svg aria-hidden="true"><use href="#i-terminal"/></svg><span>Log</span><em>6</em>
           </button>
           <button class="navItem" data-view="settings">
-            <svg aria-hidden="true"><use href="#i-sliders"/></svg><span>Settings</span><em>7</em>
+            <svg aria-hidden="true"><use href="#i-sliders"/></svg><span>Settings</span><em>8</em>
           </button>
         </nav>
 
@@ -443,6 +443,22 @@
               </div>
               <div class="row">
                 <button class="btn ghost" id="openDlSettings"><svg aria-hidden="true"><use href="#i-folder"/></svg>Open folder</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="cardHead">
+                <h2>Updates</h2>
+                <span class="tag" id="updateTag">Up to date</span>
+              </div>
+              <p class="muted">Veyra checks for a new build every minute. Nothing is downloaded until you say yes, unless this is on.</p>
+              <label class="switchRow">
+                <span><strong>Update automatically</strong><small>Download and install new builds without asking.</small></span>
+                <span class="switch"><input type="checkbox" id="setAutoUpdate" /><i></i></span>
+              </label>
+              <div class="row">
+                <button class="btn ghost" id="checkUpdates"><svg aria-hidden="true"><use href="#i-refresh"/></svg>Check now</button>
+                <span class="hint" id="updateHint"></span>
               </div>
             </div>
 

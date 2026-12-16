@@ -227,6 +227,7 @@ function renderStatus(next) {
   set("#setBrowser", Boolean(config.browserWindow));
   set("#setDownloads", config.saveDownloads !== false);
   set("#setNotifications", config.notifications !== false);
+  set("#setAutoUpdate", config.autoUpdate === true);
   set("#setStealth", stealth);
   set("#setHideTaskbar", config.stealth?.hideFromTaskbar !== false);
   set("#setHideAltTab", config.stealth?.hideFromAltTab !== false);
@@ -852,10 +853,78 @@ function renderLogs() {
 }
 
 // ── updates (kept on the settings-free surface) ────────────────────────────
+// The app checks every minute, so this runs constantly. It speaks once per
+// version and asks once per version: a question that reappeared every minute
+// would be a nag rather than a permission screen.
+let announcedUpdate = "";
+let promptedUpdate = "";
+
 function renderUpdate(update) {
   const state = update || {};
-  if (!state.available && !state.ready && !state.downloading) return;
-  if (state.ready) toast(`Veyra ${state.version} is ready`, "Restart from Settings to install it.");
+  const tag = $("#updateTag");
+  const hint = $("#updateHint");
+
+  if (state.ready) {
+    if (tag) tag.textContent = "Update ready";
+    if (hint) hint.textContent = `Veyra ${state.version} is downloaded and installs when the relay is idle.`;
+    if (announcedUpdate !== state.version) {
+      announcedUpdate = state.version;
+      toast(`Veyra ${state.version} is ready`, "It installs when the relay is idle.");
+    }
+    return;
+  }
+
+  if (state.downloading) {
+    if (tag) tag.textContent = "Downloading update";
+    if (hint) {
+      hint.textContent = state.progress
+        ? `Downloading Veyra ${state.version} — ${state.progress}%.`
+        : `Downloading Veyra ${state.version}…`;
+    }
+    return;
+  }
+
+  if (state.available) {
+    if (tag) tag.textContent = "Update available";
+    if (hint) hint.textContent = `Veyra ${state.version} is available.`;
+  } else {
+    if (tag) tag.textContent = "Up to date";
+    if (hint && /checking/i.test(hint.textContent || "")) hint.textContent = "This is the newest build.";
+  }
+
+  if (!state.available) return;
+  if (!state.version || promptedUpdate === state.version) return;
+  promptedUpdate = state.version;
+  askUpdate(state);
+}
+
+// The permission screen. Nothing is fetched until it is answered yes — the
+// check is a few hundred bytes, a build is tens of megabytes on somebody
+// else's connection.
+async function askUpdate(state) {
+  const body = [
+    state.current ? `This computer is running Veyra ${state.current}.` : "",
+    String(state.notes || "").trim(),
+    "Nothing has been downloaded yet.",
+    "Tick “Update automatically” in Settings → Updates to skip this question."
+  ].filter(Boolean).join("\n\n");
+  const yes = await ask({
+    title: `Update Veyra to ${state.version}?`,
+    body,
+    yes: "Update now",
+    no: "Not now",
+    icon: "refresh"
+  });
+  if (!yes) {
+    toast("Update skipped", `Veyra ${state.version} will wait until you ask again.`, "");
+    return;
+  }
+  const result = await window.veyra.acceptUpdate();
+  if (!result || result.ok === false) {
+    toast("Could not update", (result && result.error) || "The download did not start.", "bad");
+    return;
+  }
+  if (result.scheduled) toast("Update waiting", "It installs as soon as the relay is idle.", "good");
 }
 
 // ── command palette ────────────────────────────────────────────────────────
@@ -1115,6 +1184,23 @@ function bind() {
   saveToggle("#setBrowser", "browserWindow");
   saveToggle("#setDownloads", "saveDownloads");
   saveToggle("#setNotifications", "notifications");
+  saveToggle("#setAutoUpdate", "autoUpdate");
+
+  $("#checkUpdates").addEventListener("click", async () => {
+    $("#updateHint").textContent = "Checking…";
+    const result = await window.veyra.checkUpdate();
+    if (!result.ok) {
+      $("#updateHint").textContent = result.error || "Could not check for updates.";
+      toast("Could not check for updates", result.error || "", "bad");
+      return;
+    }
+    if (result.available) {
+      $("#updateHint").textContent = `Veyra ${result.version} is available.`;
+      return;
+    }
+    $("#updateHint").textContent = "This is the newest build.";
+    toast("Up to date", `Veyra ${result.current || ""} is the newest build.`, "good");
+  });
 
   $("#setStealth").addEventListener("change", () => toggleStealth());
   $("#setHideTaskbar").addEventListener("change", () => setStealth({ hideFromTaskbar: $("#setHideTaskbar").checked }));
@@ -1265,6 +1351,7 @@ if (standalone) {
     const clean = Object.fromEntries(Object.entries(payload || {}).filter(([, value]) => value !== undefined));
     snapshot = { ...(snapshot || {}), ...clean };
     renderStatus(clean);
+    if (payload.update) renderUpdate(payload.update);
     if (payload.vpn) renderVpn(payload.vpn);
     if (payload.browserUse) renderBrowserUse(payload.browserUse);
   });

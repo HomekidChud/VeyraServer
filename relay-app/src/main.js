@@ -78,6 +78,7 @@ const defaultConfig = {
   browserPath: "",           // Chrome/Edge/Chromium used for challenged pages
   downloadConcurrency: 2,
   notifications: true,
+  autoUpdate: false,         // install new builds without asking first
   stealth: {
     // "Stealth" is the short name for the setting the app shows as
     // "Background mode": no taskbar button, no Alt-Tab entry, optionally no
@@ -1510,9 +1511,15 @@ async function checkForUpdate({ quiet = false } = {}) {
     if (available) log(`↑   Veyra ${version} is available — this is ${current}`);
     else if (!quiet) log(`✓   Veyra ${current} is the newest build`);
     broadcast();
-    // A new build downloads on its own; installing is still the visitor's
-    // choice, because it closes the window.
-    if (available && !state.update.downloading && !state.update.ready) downloadUpdate();
+    // Who fetches the new build depends on one setting. With "Update
+    // automatically" ticked it is fetched and installed here, without a word to
+    // anyone. Background mode counts too: there is no window on screen to
+    // answer a permission screen, so it keeps updating itself as it always has.
+    // Without either, nothing is downloaded until the visitor says yes — the
+    // check itself is free, a download is not.
+    if (available && !state.update.downloading && !state.update.ready) {
+      if (autoUpdateEnabled() || hiddenUpdateWanted()) downloadUpdate({ auto: true });
+    }
     return { ok: true, ...state.update, current };
   } catch (error) {
     state.update.error = `Could not check for updates: ${error.message}`;
@@ -1523,7 +1530,7 @@ async function checkForUpdate({ quiet = false } = {}) {
 }
 
 let updating = false;
-async function downloadUpdate() {
+async function downloadUpdate({ auto = false } = {}) {
   if (updating) return { ok: true, already: true };
   if (!state.update.available && !state.update.version) return { ok: false, error: "No update to download." };
   updating = true;
@@ -1560,11 +1567,18 @@ async function downloadUpdate() {
     state.update.path = target;
     log(`✓   downloaded Veyra ${state.update.version} (${(received / 1048576).toFixed(1)} MB)`);
     broadcast();
-    notify(`Veyra ${state.update.version} is ready`, "Open Veyra and choose Restart to update.");
-    // In background mode nobody is going to open the window and press Restart,
-    // so on Windows the update installs itself, silently, and Veyra comes back
-    // up hidden.
-    scheduleHiddenInstall();
+    if (auto) {
+      // Nobody asked for this one — the setting did — so it does not stop at
+      // "ready" waiting for a click that is never coming.
+      notify(`Updating Veyra to ${state.update.version}`, "It installs itself as soon as the relay is idle.");
+      scheduleAutoInstall();
+    } else {
+      notify(`Veyra ${state.update.version} is ready`, "Open Veyra and choose Restart to update.");
+      // In background mode nobody is going to open the window and press
+      // Restart, so on Windows the update installs itself, silently, and Veyra
+      // comes back up hidden.
+      scheduleHiddenInstall();
+    }
     return { ok: true, path: target };
   } catch (error) {
     state.update.error = `Could not download the update: ${error.message}`;
@@ -1601,6 +1615,25 @@ function scheduleHiddenInstall() {
     return;
   }
   log("↑   background mode: installing the new build silently");
+  installUpdate({ silent: true });
+}
+
+function autoUpdateEnabled() {
+  return readConfig().autoUpdate === true;
+}
+
+// The same bargain as background mode, chosen in Settings instead: once the
+// build is downloaded it installs itself, but not while the relay is in the
+// middle of carrying a file — that would cut the file in half.
+function scheduleAutoInstall() {
+  if (!state.update.ready || state.update.installing) return;
+  clearTimeout(hiddenInstallTimer);
+  if (relayBusy()) {
+    hiddenInstallTimer = setTimeout(scheduleAutoInstall, 5 * 60_000);
+    hiddenInstallTimer.unref?.();
+    return;
+  }
+  log("↑   automatic updates are on: installing the new build");
   installUpdate({ silent: true });
 }
 
@@ -2357,6 +2390,14 @@ function registerIpc() {
   ipcMain.handle("update:check", () => checkForUpdate());
   ipcMain.handle("update:download", () => downloadUpdate());
   ipcMain.handle("update:install", () => installUpdate());
+  ipcMain.handle("update:accept", async () => {
+    const download = await downloadUpdate();
+    if (!download.ok) return download;
+    // A download in flight is not a reason to refuse, just to wait: the update
+    // goes in as soon as the relay is quiet again.
+    if (relayBusy()) { scheduleAutoInstall(); return { ok: true, scheduled: true }; }
+    return installUpdate({ silent: true });
+  });
   ipcMain.handle("update:open-page", () => { shell.openExternal(`https://github.com/${UPDATE_REPO}/releases/tag/${UPDATE_TAG}`); return { ok: true }; });
   ipcMain.handle("relay:machines", () => loadMachines());
 
@@ -2654,12 +2695,11 @@ if (!app.requestSingleInstanceLock()) {
     }
     loadMachines();
     setTimeout(() => checkForUpdate({ quiet: true }), 4000);
-    // Background mode checks every hour, because nobody is watching the window
-    // to notice a new build; otherwise every six hours is plenty.
-    const updateTick = setInterval(() => {
-      const hourly = Boolean(readConfig().stealth?.enabled);
-      if (hourly || Date.now() - (state.update.checkedAt || 0) >= 6 * 60 * 60_000 - 60_000) checkForUpdate({ quiet: true });
-    }, 60 * 60_000);
+    // Once a minute: the manifest is a few hundred bytes, and a build that
+    // ships a fix should reach a relay quickly rather than within six hours.
+    // A check that finds nothing costs nothing; a download only happens when
+    // the setting allows it or the visitor says yes.
+    const updateTick = setInterval(() => checkForUpdate({ quiet: true }), 60_000);
     updateTick.unref?.();
     setInterval(() => loadMachines(), 60_000).unref?.();
   });
