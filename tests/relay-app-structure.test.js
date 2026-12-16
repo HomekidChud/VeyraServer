@@ -331,4 +331,46 @@ assert.match(main, /resize\(\{ width: 18, height: 18 \}\)/, "at the size a menu 
 assert.match(main, /if \(process\.platform === "win32"\) \{\s*settings\.openAsHidden/,
   "the login item stops handing Windows-only arguments to a Mac");
 
+// ── updates: checked often, installed only when allowed ───────────────────
+// An update that is checked rarely leaves a fixed bug sitting on a stranger's
+// computer for hours. So the check runs every minute — it is a few hundred
+// bytes — while the tens of megabytes behind it are only fetched when somebody
+// has said yes, either in the permission screen or once and for all with the
+// setting in Settings → Updates.
+assert.match(main, /setInterval\(\(\) => checkForUpdate\(\{ quiet: true \}\), 60_000\)/,
+  "the app looks for a new build every minute");
+assert.doesNotMatch(main, /6 \* 60 \* 60_000/,
+  "the old six-hour condition is gone, not left lying beside the new one");
+
+const configDefaults = main.slice(main.indexOf("const defaultConfig"), main.indexOf("function configPath"));
+assert.match(configDefaults, /autoUpdate: false/,
+  "an update is never installed without permission unless the setting is on");
+assert.match(main, /function autoUpdateEnabled\(\) \{\s*return readConfig\(\)\.autoUpdate === true;/,
+  "the setting is read from the config file, not guessed");
+assert.match(main, /if \(autoUpdateEnabled\(\) \|\| hiddenUpdateWanted\(\)\) downloadUpdate\(\{ auto: true \}\)/,
+  "only the setting — or background mode, which has no window to ask in — starts a download nobody asked for");
+assert.doesNotMatch(main, /if \(available && !state\.update\.downloading && !state\.update\.ready\) downloadUpdate\(\);/,
+  "a check on its own no longer downloads a build");
+
+// The permission screen is the window's own modal, and its answer is what
+// starts the download.
+assert.match(renderer, /askUpdate\(state\)/, "finding an update opens the permission screen");
+assert.match(renderer, /title: `Update Veyra to \$\{state\.version\}\?`/, "the screen names the build it is asking about");
+assert.match(renderer, /yes: "Update now",\s*no: "Not now"/, "with a plain yes and no");
+assert.match(renderer, /window\.veyra\.acceptUpdate\(\)/, "yes starts the update through the app, not the page");
+assert.match(renderer, /promptedUpdate === state\.version/, "and the same build is not asked about twice");
+assert.match(renderer, /if \(payload\.update\) renderUpdate\(payload\.update\)/,
+  "a state broadcast reaches the screen that asks, not just the first paint");
+assert.match(preload, /acceptUpdate: \(\) => ipcRenderer\.invoke\("update:accept"\)/,
+  "the window can accept an update");
+assert.match(main, /ipcMain\.handle\("update:accept"/, "and the app handles that answer");
+
+// The other way to answer: once, in Settings.
+assert.match(page, /id="setAutoUpdate"/, "Settings has an update-automatically switch");
+assert.match(page, /<h2>Updates<\/h2>/, "in a card of its own");
+assert.match(renderer, /saveToggle\("#setAutoUpdate", "autoUpdate"\)/, "the switch is saved to the config");
+assert.match(renderer, /set\("#setAutoUpdate", config\.autoUpdate === true\)/, "and reads back what was saved");
+assert.match(page, /id="checkUpdates"/, "Settings can check on demand instead of waiting");
+assert.match(main, /scheduleAutoInstall/, "with the setting on, the build installs itself when the relay is idle");
+
 console.log("relay-app-structure: ok");

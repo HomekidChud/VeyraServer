@@ -58,6 +58,16 @@ background mode is on, so the app stays silent until it is asked for.
 | Hide the tray icon | the tray icon and its menu, leaving only the hotkey |
 | Hide when unfocused | the window hides itself when focus is lost |
 
+## Updates
+
+Veyra checks for a new build every minute and does nothing else until it has an
+answer to give. When one exists, the window asks — *Update Veyra to 1.5.x?* —
+with **Update now** and **Not now**, and only Update now downloads anything. Tick
+**Update automatically** in Settings → Updates and the question stops being
+asked: the build downloads and installs itself, waiting for the relay to be idle
+so a file in flight is not cut in half. **Check now** in the same card asks
+immediately instead of waiting for the next minute.
+
 ## Downloads
 
 Downloads is a queue, not one request at a time: links are fetched with a

@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld("veyra", {
   checkUpdate: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
+  acceptUpdate: () => ipcRenderer.invoke("update:accept"),
   openUpdatePage: () => ipcRenderer.invoke("update:open-page"),
   machines: () => ipcRenderer.invoke("relay:machines"),
   fetchFile: url => ipcRenderer.invoke("downloads:fetch", url),
