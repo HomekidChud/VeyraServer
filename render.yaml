@@ -1,4 +1,4 @@
-# Veyra 8.17.2
+# Veyra 8.22.10
 services:
   - type: web
     name: VeyraServer
