@@ -8658,6 +8658,94 @@ app.post('/api/v1/fetch', requirePlatformKey, async (req, res) => {
   } catch (e) { respondError(res, 502, `Veyra could not fetch that URL: ${e.message}`, "FETCH_FAILED", { requestId: req.veyraRequestId }); }
 });
 
+/* ---------- agent reading: a public page as text an AI can use ----------
+   /api/v1/fetch returns raw bytes, which an agent has to parse and which does
+   not strip navigation chrome. These routes reuse the bounded HTTP reader, so
+   a key can work through many pages with robots rules, SSRF checks and size
+   caps applied exactly as they are for the reader UI. There is no server-side
+   conversation state: the API key itself is the long-lived identity, so a
+   crawl survives restarts and does not need a heartbeat to stay alive. */
+async function platformReadPage(url, maxChars, req) {
+  const assertPublic = app.locals.veyraReaderAssertPublic || acquisitionManager.assertPublicUrl;
+  try { await assertPublic(url); }
+  catch (e) {
+    // The reader's own check reports a generic extraction failure, which reads
+    // like a retryable network problem. An agent should be told plainly that
+    // the address is refused, so it stops rather than hammering private hosts.
+    throw Object.assign(new Error("The target did not pass public-address safety checks."), { code: "SSRF_BLOCKED" });
+  }
+  const payload = await acquireHttpReaderPayload(url, req);
+  const full = String(payload?.text || "");
+  const limit = Math.max(1000, Math.min(200000, Number(maxChars) || 20000));
+  const text = full.slice(0, limit);
+  return {
+    url: payload?.url || url,
+    title: payload?.title || "",
+    description: payload?.description || "",
+    author: payload?.author || "",
+    publishedAt: payload?.publishedAt || "",
+    language: payload?.language || "",
+    headings: Array.isArray(payload?.headings) ? payload.headings.slice(0, 40) : [],
+    text,
+    textLength: full.length,
+    truncated: full.length > text.length,
+    links: Array.isArray(payload?.links) ? payload.links.slice(0, 60) : [],
+    extractionStatus: payload?.extractionStatus || "",
+    httpStatus: Number(payload?.httpStatus) || 200,
+    contentType: payload?.contentType || ""
+  };
+}
+function platformReadUrl(raw) {
+  const url = normalizeUrl(String(raw || ""));
+  if (!url) return { error: ["READ_URL_INVALID", "Provide a public http(s) URL: {\"url\":\"https://example.com\"}", 400] };
+  if (url.length > 2048) return { error: ["URL_TOO_LONG", "URLs are limited to 2,048 characters.", 400] };
+  if (viewSourceUrlHasSecrets(url)) return { error: ["SENSITIVE_URL", "URLs containing credentials or sensitive query parameters cannot be read.", 400] };
+  return { url };
+}
+
+// POST /api/v1/read — read one public page as readable text, headings and links.
+app.post('/api/v1/read', requirePlatformKey, platformRateLimit({ max: 60, windowMs: 60000, scope: "key" }), async (req, res) => {
+  const check = platformReadUrl(req.body?.url);
+  if (check.error) return respondError(res, check.error[2], check.error[1], check.error[0]);
+  try {
+    const page = await platformReadPage(check.url, req.body?.maxChars, req);
+    res.json({ ok: true, ...page });
+  } catch (error) {
+    const failure = httpReaderError(error);
+    respondError(res, failure.status, failure.message, failure.code);
+  }
+});
+
+// POST /api/v1/read/batch — up to 10 pages at once, four in flight. This is
+// the "many tabs" shape: an agent sends the next set of URLs it wants to see.
+app.post('/api/v1/read/batch', requirePlatformKey, platformRateLimit({ max: 20, windowMs: 60000, scope: "key" }), async (req, res) => {
+  const list = Array.isArray(req.body?.urls) ? req.body.urls : [];
+  const urls = [];
+  for (const raw of list) {
+    const check = platformReadUrl(raw);
+    if (check.url && !urls.includes(check.url)) urls.push(check.url);
+    if (urls.length >= 10) break;
+  }
+  if (!urls.length) return respondError(res, 400, 'Provide between 1 and 10 public http(s) URLs as {"urls":["https://example.com"]}.', "READ_URLS_REQUIRED");
+  const results = new Array(urls.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < urls.length) {
+      const index = cursor++;
+      const url = urls[index];
+      try {
+        results[index] = { ok: true, ...(await platformReadPage(url, req.body?.maxChars, req)) };
+      } catch (error) {
+        const failure = httpReaderError(error);
+        results[index] = { ok: false, url, code: failure.code, error: failure.message };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
+  res.json({ ok: true, count: results.length, results });
+});
+
+
 
 app.post('/api/auth/test-login', (req, res) => {
   res.set("Cache-Control", "no-store");
