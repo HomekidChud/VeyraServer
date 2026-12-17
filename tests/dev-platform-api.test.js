@@ -58,6 +58,11 @@ const assert = require("assert");
     }
     const fetchNoKey = await fetchJson("/api/v1/fetch", { method: "POST", body: JSON.stringify({ url: "https://example.com/" }) });
     assert.equal(fetchNoKey.status, 401, "fetch requires a key");
+    const readNoKey = await fetchJson("/api/v1/read", { method: "POST", body: JSON.stringify({ url: "https://example.com/" }) });
+    assert.equal(readNoKey.status, 401, "read requires a key");
+    assert.equal(readNoKey.json.code, "PLATFORM_KEY_REQUIRED");
+    const readBatchNoKey = await fetchJson("/api/v1/read/batch", { method: "POST", body: JSON.stringify({ urls: ["https://example.com/"] }) });
+    assert.equal(readBatchNoKey.status, 401, "batch read requires a key");
 
     // ---- sign up, set up billing, create a workspace + key ----
     const email = `devapi-${Date.now()}@example.com`, password = "DevApiTest2026!";
@@ -123,6 +128,20 @@ const assert = require("assert");
     assert.equal(fetchPrivate.status, 502);
     assert.equal(fetchPrivate.json.code, "FETCH_FAILED");
     assert.match(fetchPrivate.json.error, /Private\/local destinations are blocked/, "the fetch endpoint reuses the proxy's SSRF guards");
+
+    // ---- read endpoints: validation + SSRF guard (network-free) ----
+    const readBad = await fetchJson("/api/v1/read", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ url: "not a url" }) });
+    assert.equal(readBad.status, 400);
+    assert.equal(readBad.json.code, "READ_URL_INVALID");
+    const readPrivate = await fetchJson("/api/v1/read", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ url: "http://127.0.0.1:9/" }) });
+    assert.equal(readPrivate.status, 403, "private addresses are refused before the page is fetched");
+    assert.match(readPrivate.json.error, /public-address safety/);
+    const readSensitive = await fetchJson("/api/v1/read", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ url: "https://example.com/?token=abc123" }) });
+    assert.equal(readSensitive.status, 400);
+    assert.equal(readSensitive.json.code, "SENSITIVE_URL");
+    const readBatchEmpty = await fetchJson("/api/v1/read/batch", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ urls: [] }) });
+    assert.equal(readBatchEmpty.status, 400);
+    assert.equal(readBatchEmpty.json.code, "READ_URLS_REQUIRED");
 
     const postFetch = (path, format = "text") => fetchJson("/api/v1/fetch", {
       method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ url: fixtureBase + path, format }),
