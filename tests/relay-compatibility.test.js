@@ -168,6 +168,12 @@ assert.equal(compatibility.parseStored({ preference: "ON" }).preference, "on", "
 assert.deepEqual(compatibility.parseStored({ failures: { gpu: 2, bogus: 9 } }).failures, { gpu: 2 },
   "only known failures survive the record");
 
+assert.equal(compatibility.launchLevel({ preference: "off", level: "minimal" }), "normal",
+  "off wins over a leftover level, so a PC told to drop the switches starts plain");
+assert.equal(compatibility.launchLevel({ preference: "auto", level: "software" }), "software",
+  "otherwise the next launch starts at the level the last run settled on");
+assert.equal(compatibility.launchLevel(null), "normal", "and a first launch starts plain");
+
 const roundTrip = compatibility.parseStored(JSON.stringify(compatibility.serializeStored({
   preference: "on",
   level: "minimal",
@@ -205,6 +211,7 @@ const styles = read("src/renderer/styles.css");
 
 assert.match(main, /const compatibility = require\("\.\/compatibility"\)/, "the app loads the module");
 assert.match(main, /applyCompatibilityAtLaunch\(\)/, "the last level is applied before the first window");
+assert.match(main, /compatibility\.launchLevel\(stored\)/, "and off in the record beats a leftover level");
 assert.match(main, /app\.commandLine\.appendSwitch\(/, "and reaches Chromium as command-line switches");
 assert.match(main, /compatibility\.webPreferencesFor\(compatibilityProfile, \{ surface: "session" \}\)/,
   "sessions take the web preferences the level asks for");
