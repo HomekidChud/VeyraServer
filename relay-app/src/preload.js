@@ -50,6 +50,9 @@ contextBridge.exposeInMainWorld("veyra", {
   // The built-in browser. Everything the window can ask it to do is listed
   // here by name; the page never gets a way to run arbitrary code in the view.
   capacity: force => ipcRenderer.invoke("capacity:probe", force === true),
+  compatibility: () => ipcRenderer.invoke("compatibility:state"),
+  setCompatibility: preference => ipcRenderer.invoke("compatibility:set", preference),
+  restartCompatibility: () => ipcRenderer.invoke("compatibility:restart"),
   sessions: () => ipcRenderer.invoke("sessions:list"),
   createSession: name => ipcRenderer.invoke("sessions:create", name),
   removeSession: id => ipcRenderer.invoke("sessions:remove", id),

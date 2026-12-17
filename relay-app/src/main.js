@@ -26,6 +26,7 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { gradeMachine, admitSession, formatBytes } = require("./capability");
 const sessionsStore = require("./sessions");
+const compatibility = require("./compatibility");
 
 const APP_NAME = "Veyra";
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
@@ -63,6 +64,15 @@ let lastExit = null;
 let renderBridge = null;   // the loopback server that lends this app's Chromium
 let renderWindow = null;
 let renderQueue = Promise.resolve();
+// What compatibility mode has decided for this PC: the choice the person made,
+// the failures Chromium has had, and the profile that follows from both. The
+// switches themselves were applied at module load, because that is the only
+// moment Electron reads them.
+let compatibilityPreference = "auto";
+let compatibilityFailures = {};
+let compatibilityProfile = compatibility.profileFor("normal");
+let compatibilityLaunchSwitches = [];
+let compatibilityRestartRequired = false;
 
 // ── settings ────────────────────────────────────────────────────────────────
 // Everything the app needs to come back the same after a restart lives in one
@@ -151,7 +161,7 @@ const state = {
   window: { maximized: false, stealth: false },
   // The built-in browser: what this computer was judged able to carry, the
   // session folders on disk, and which of them are open right now.
-  browserUse: { plan: null, sessions: [], live: [], activeId: "", checkedAt: 0, probing: false },
+  browserUse: { plan: null, sessions: [], live: [], activeId: "", checkedAt: 0, probing: false, compatibility: null },
   // The Veyra session this relay is currently holding, learned from the
   // pairing code. Its folder is made here the moment it is known.
   veyraSession: { id: "", name: "", code: "", at: 0, error: "" },
@@ -293,7 +303,11 @@ function renderWindowForBridge() {
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: true,
-      spellcheck: false
+      spellcheck: false,
+      // A render the relay is waiting on must not inherit background
+      // throttling, but the rest of the compatibility profile applies here too:
+      // this window is Relay Chromium as much as a session is.
+      ...compatibility.webPreferencesFor(compatibilityProfile, { surface: "render" })
     }
   });
   const contents = renderWindow.webContents;
@@ -1873,12 +1887,15 @@ async function refreshCapacity({ force = false } = {}) {
   state.browserUse.probing = true;
   broadcast();
   let plan;
+  let probe = null;
   try {
-    plan = gradeMachine(await probeMachine());
+    probe = await probeMachine();
+    plan = gradeMachine(probe);
   } catch (error) {
     log(`!   could not measure this computer: ${error.message}`);
     plan = gradeMachine({ cpuCount: 1, memoryTotal: 0, memoryFree: 0 });
   }
+  refreshCompatibility(plan, probe);
   capacityCache = { at: Date.now(), plan };
   state.browserUse.plan = plan;
   state.browserUse.checkedAt = plan.checkedAt;
@@ -1886,6 +1903,131 @@ async function refreshCapacity({ force = false } = {}) {
   state.browserUse.sessions = sessionsStore.listSessions(userData());
   broadcast();
   return plan;
+}
+
+// ── compatibility mode ─────────────────────────────────────────────────────
+// The capability verdict says how many sessions this PC may open. Compatibility
+// mode says what shape Chromium takes so the session it does open still loads
+// pages: caches trimmed, graphics acceleration off, renderers cut down. The
+// choice, the level and the failures behind it are kept in one file beside the
+// settings, so the next launch starts the same way instead of learning again.
+function compatibilityPath() { return path.join(userData(), "compatibility.json"); }
+
+function readCompatibilityStored() {
+  try { return compatibility.parseStored(fs.readFileSync(compatibilityPath(), "utf8")); }
+  catch { return compatibility.parseStored(null); }
+}
+
+function writeCompatibilityStored() {
+  try {
+    fs.mkdirSync(path.dirname(compatibilityPath()), { recursive: true });
+    fs.writeFileSync(compatibilityPath(), JSON.stringify(compatibility.serializeStored({
+      preference: compatibilityPreference,
+      level: compatibilityProfile.level,
+      failures: compatibilityFailures,
+      cacheMB: compatibilityProfile.cacheMB
+    }), null, 2));
+  } catch (error) { log(`!   could not save compatibility mode: ${error.message}`); }
+}
+
+function compatibilitySummary() {
+  const failed = compatibility.FAILURE_KINDS
+    .map(kind => ({ kind, count: Number(compatibilityFailures[kind]) || 0 }))
+    .filter(entry => entry.count > 0);
+  return {
+    preference: compatibilityPreference,
+    level: compatibilityProfile.level,
+    label: compatibilityProfile.label,
+    blurb: compatibilityProfile.blurb,
+    active: compatibilityProfile.active === true,
+    reasons: compatibilityProfile.reasons || [],
+    failed,
+    restartRequired: compatibilityRestartRequired === true,
+    switches: compatibilityProfile.switches || [],
+    cacheMB: compatibilityProfile.cacheMB || 0
+  };
+}
+
+function refreshCompatibility(plan, probe = null) {
+  compatibilityProfile = compatibility.decideCompatibility({
+    plan: plan || null,
+    probe: probe || {},
+    preference: compatibilityPreference,
+    failures: compatibilityFailures,
+    fallbackLevel: compatibilityProfile.level
+  });
+  // Switches only exist from before the first window, so a level that asks for
+  // different ones is a level the next launch has to apply.
+  compatibilityRestartRequired = !compatibility.sameSwitchNames(
+    compatibilityProfile.switches,
+    compatibilityLaunchSwitches
+  );
+  state.browserUse.compatibility = compatibilitySummary();
+  writeCompatibilityStored();
+  return state.browserUse.compatibility;
+}
+
+/**
+ * The level the last run settled on, applied before Electron has a window.
+ * Nothing here guesses: a missing or unreadable file means the defaults.
+ */
+function applyCompatibilityAtLaunch() {
+  const stored = readCompatibilityStored();
+  compatibilityPreference = stored.preference;
+  compatibilityFailures = { ...stored.failures };
+  compatibilityProfile = compatibility.profileFor(stored.level, { cacheMB: stored.cacheMB });
+  compatibilityProfile.reasons = [stored.level === "normal"
+    ? "Compatibility mode is off at launch — the last run did not need it."
+    : "Compatibility mode is starting at the level the last run settled on."];
+
+  const applied = [];
+  for (const entry of compatibilityProfile.switches) {
+    const [name, value] = compatibility.splitSwitch(entry);
+    if (!name) continue;
+    try {
+      if (value === undefined) app.commandLine.appendSwitch(name);
+      else app.commandLine.appendSwitch(name, value);
+      applied.push(name);
+    } catch (error) { log(`!   could not set ${name}: ${error.message}`); }
+  }
+  compatibilityLaunchSwitches = applied;
+  state.browserUse.compatibility = compatibilitySummary();
+  if (applied.length) {
+    log(`·   compatibility mode at launch — ${compatibilityProfile.label.toLowerCase()} (${applied.length} Chromium switch${applied.length === 1 ? "" : "es"})`);
+  }
+  return compatibilityProfile;
+}
+
+/**
+ * Chromium broke on this PC. Record it, move up the ladder if the record says
+ * so, and say what changed. The new level reaches a session opened now; the
+ * switches reach the one after a restart.
+ */
+function noteCompatibilityFailure(kind) {
+  if (!compatibility.FAILURE_KINDS.includes(kind)) return;
+  if (compatibilityPreference === "off") return;
+  const before = compatibilityProfile.level;
+  compatibilityFailures = { ...compatibilityFailures, [kind]: (Number(compatibilityFailures[kind]) || 0) + 1 };
+  refreshCompatibility(state.browserUse.plan, null);
+  if (compatibilityProfile.level !== before) {
+    log(`!   ${kind} — compatibility mode is now ${compatibilityProfile.label.toLowerCase()}${compatibilityRestartRequired ? ". Restart Veyra so Chromium starts with it" : ""}`);
+  } else {
+    log(`·   ${kind} recorded for compatibility mode (${compatibilityProfile.label.toLowerCase()})`);
+  }
+  broadcastBrowser();
+}
+
+function setCompatibilityPreference(value) {
+  const preference = compatibility.normalizePreference(value);
+  const changed = preference !== compatibilityPreference;
+  compatibilityPreference = preference;
+  // A person choosing a level is better information than an old crash count, so
+  // the counters start again rather than pinning Auto to yesterday's failure.
+  if (changed) compatibilityFailures = {};
+  refreshCompatibility(state.browserUse.plan, null);
+  log(`·   compatibility mode set to ${preference} — ${compatibilityProfile.label.toLowerCase()}`);
+  broadcastBrowser();
+  return { ok: true, compatibility: compatibilitySummary() };
 }
 
 function browserLiveSummary() {
@@ -2019,8 +2161,16 @@ function wireBrowserWebContents(entry) {
   wc.on("render-process-gone", (_event, details) => {
     entry.crashed = true;
     log(`!   a browser session stopped (${details?.reason || "unknown"}) — reload it to start it again`);
+    const reason = String(details?.reason || "");
+    // A clean exit or a page closed on purpose is not evidence about this PC.
+    if (reason && !["clean-exit", "killed"].includes(reason)) {
+      noteCompatibilityFailure(reason === "oom" ? "oom" : "renderer-crash");
+    }
     refresh();
   });
+  // A page that stops answering is usually the page, but three of them on one
+  // PC is worth trimming background work for.
+  wc.on("unresponsive", () => noteCompatibilityFailure("unresponsive"));
   // Somebody else's page does not get to open windows on this desktop. A link
   // that asks for a new window is followed in the same session instead, so the
   // visit stays inside the folder it belongs to.
@@ -2073,7 +2223,10 @@ async function openBrowserSession(rawId) {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: plan.tier === "ultraSlow" || plan.tier === "slow" || plan.tier === "medium"
+      backgroundThrottling: plan.tier === "ultraSlow" || plan.tier === "slow" || plan.tier === "medium",
+      // Compatibility mode takes effect on the next session opened, so a person
+      // who changes it sees the change without waiting for the whole app.
+      ...compatibility.webPreferencesFor(compatibilityProfile, { surface: "session" })
     }
   });
   try { view.setBackgroundColor("#0a0e1a"); } catch {}
@@ -2442,6 +2595,18 @@ function registerIpc() {
 
   // The browser: measure the machine, keep the folders, drive the view.
   ipcMain.handle("capacity:probe", (_event, force) => refreshCapacity({ force: force === true }).then(plan => ({ ok: true, plan, sessions: state.browserUse.sessions })));
+  ipcMain.handle("compatibility:state", () => compatibilitySummary());
+  ipcMain.handle("compatibility:set", (_event, preference) => setCompatibilityPreference(preference));
+  ipcMain.handle("compatibility:restart", () => {
+    // A restart is the only way Chromium reads its switches again. The relay is
+    // stopped first so the child does not outlive the window and answer twice.
+    log("·   restarting to apply compatibility mode");
+    quitting = true;
+    try { stopRelay(); } catch {}
+    app.relaunch();
+    app.quit();
+    return { ok: true };
+  });
   ipcMain.handle("sessions:list", async () => {
     await refreshCapacity();
     state.browserUse.sessions = sessionsStore.listSessions(userData());
@@ -2640,6 +2805,20 @@ function registerDeepLinkScheme() {
 const linkFromArgv = argv => (argv || []).find(arg => typeof arg === "string" && arg.toLowerCase().startsWith(DEEP_LINK_SCHEME + "://")) || "";
 
 // ── lifecycle ──────────────────────────────────────────────────────────────
+// Compatibility mode has to be decided before the first window exists, because
+// Electron reads command-line switches only at startup.
+applyCompatibilityAtLaunch();
+
+// A GPU process that died is the clearest sign the graphics card is the
+// problem, so one is enough to stop using it. Other process types are the
+// app's own business and are left alone.
+app.on("child-process-gone", (_event, details) => {
+  if (details?.type !== "GPU") return;
+  const reason = String(details.reason || "");
+  if (!["crashed", "oom", "launch-failed", "integrity-failure", "abnormal-exit"].includes(reason)) return;
+  noteCompatibilityFailure("gpu");
+});
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {

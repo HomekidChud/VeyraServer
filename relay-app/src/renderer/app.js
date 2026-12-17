@@ -480,6 +480,10 @@ async function disconnectVpn() {
 // the page itself — is drawn by Chromium on the other side of a hole cut in the
 // window, so the space below the address bar is kept empty on purpose.
 const TIER_WORDS = { superb: "Super fast", fast: "Fast", medium: "Medium", slow: "Slow", ultraSlow: "Ultra slow" };
+// Compatibility mode is the second half of the same question the tier answers:
+// not how many sessions this PC may open, but what shape Chromium takes so the
+// one it opens still loads pages.
+const COMPAT_WORDS = { off: "Off", auto: "Auto", on: "On" };
 
 let browserUse = { plan: null, sessions: [], live: [], activeId: "" };
 // The folder Veyra's own pairing code owns. It is made from that code, so the
@@ -554,6 +558,28 @@ function renderCapacity(plan) {
     : "No browser sessions on this computer";
   $("#capVerdict").textContent = `score ${plan.score}/100`;
   $("#brTierChip").textContent = TIER_WORDS[plan.tier] || "Fast";
+}
+
+function renderCompatibility(info) {
+  const compat = info || null;
+  const preference = compat?.preference || "auto";
+  $$("#capCompatChoices [data-compat]").forEach(button => {
+    const on = button.dataset.compat === preference;
+    button.classList.toggle("isOn", on);
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  $("#capCompatRestart").hidden = !compat?.restartRequired;
+  const note = $("#capCompatNote");
+  if (!compat) {
+    note.textContent = "Auto turns Chromium's graphics acceleration and caches down when this PC cannot keep up, so Relay Chromium still loads pages.";
+    return;
+  }
+  if (!compat.active || compat.level === "normal") {
+    note.textContent = `${COMPAT_WORDS[preference] || "Auto"} — Chromium runs with the settings it ships with. Auto turns it down from this PC and from what Chromium has already failed at.`;
+    return;
+  }
+  const reason = (compat.reasons || [])[0] || compat.blurb || "";
+  note.textContent = `${compat.label}. ${reason}${compat.restartRequired ? " Restart Veyra so Chromium starts with the new switches." : ""}`;
 }
 
 function renderSessions() {
@@ -695,6 +721,7 @@ function renderBrowserUse(payload) {
   if (!activeSession && (browserUse.live || []).length) activeSession = browserUse.live[0].id;
   if (activeSession && !(browserUse.live || []).some(item => item.id === activeSession)) activeSession = "";
   renderCapacity(browserUse.plan);
+  renderCompatibility(browserUse.compatibility);
   renderSessions();
   applyStageVisibility();
 }
@@ -746,6 +773,23 @@ function bindBrowser() {
       toast("Checked", `${TIER_WORDS[result.plan.tier] || result.plan.tier} — ${result.plan.maxSessions} session${result.plan.maxSessions === 1 ? "" : "s"} at once.`, "good");
     }
     await refreshBrowserUse();
+  });
+
+  $("#capCompatChoices").addEventListener("click", async event => {
+    const button = event.target.closest("[data-compat]");
+    if (!button) return;
+    const result = await window.veyra.setCompatibility(button.dataset.compat);
+    if (result?.compatibility) {
+      browserUse.compatibility = result.compatibility;
+      renderCompatibility(result.compatibility);
+    }
+    toast("Compatibility mode", `${COMPAT_WORDS[button.dataset.compat] || "Auto"} — ${result?.compatibility?.label || "saved"}.`, "good");
+    await refreshBrowserUse();
+  });
+
+  $("#capCompatRestart").addEventListener("click", async () => {
+    toast("Restarting", "Veyra restarts so Chromium can start with compatibility mode.", "good");
+    await window.veyra.restartCompatibility();
   });
 
   $("#sessionNew").addEventListener("click", async () => {
