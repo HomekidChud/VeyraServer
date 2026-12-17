@@ -769,6 +769,20 @@ input, textarea { caret-color: var(--color-accent); }
 .capLimits { font-size: var(--text-xs); }
 .capVerdict { font-family: var(--font-outlier); font-size: var(--text-2xs); }
 
+.capCompat {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--rule) solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.capCompatTop { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.capCompatTitle { font-size: var(--text-sm); font-weight: 500; color: var(--color-ink); }
+.capCompatChoices { display: inline-flex; gap: var(--space-2); }
+.capCompatChoices .chip { cursor: pointer; }
+.capCompatNote { font-size: var(--text-xs); color: var(--color-muted); max-width: 78ch; }
+
 .sessionBar { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); margin: var(--space-7) 0 var(--space-4); }
 .sessionBar h2 { font-size: var(--text-md); }
 .sessionBar .muted { margin-top: var(--space-1); }

@@ -195,6 +195,41 @@ The pairing credential in `config.json` is what lets this computer act for the
 session. It is stored locally and never sent anywhere except the Veyra server
 you set in Settings.
 
+## Compatibility Mode
+
+Relay Chromium is a whole browser, and some PCs cannot carry the full one: the
+graphics driver crashes, a page runs the machine out of memory, or a 2 GB laptop
+gets a tab that never paints. Compatibility mode changes Chromium's own shape
+instead of refusing to open it.
+
+The Browser view has one control, **Off / Auto / On**:
+
+- **Auto** reads the same machine check the browser tier comes from, plus what
+  Chromium has already failed at on this PC.
+- **On** starts at software rendering and stays there.
+- **Off** leaves Chromium exactly as it ships.
+
+There are four shapes, and Auto only ever moves up:
+
+| Level | What changes |
+| --- | --- |
+| normal | nothing |
+| trimmed | smaller disk and media caches, fewer background jobs, no spellcheck work |
+| software | graphics acceleration, GPU compositing and WebGL off; pages paint on the CPU |
+| minimal | one renderer process, site isolation relaxed, caches at their smallest |
+
+The ladder moves on evidence: one dead graphics process moves it to software
+rendering, a second to the smallest Chromium; two renderer crashes or
+out-of-memory kills move it a step, three take it to the smallest. A person who
+switches it Off is not argued with.
+
+The choice, the level and the failures behind it live in `compatibility.json`
+beside `config.json`, so the next launch starts the same way.
+
+Chromium reads command-line switches only at startup, so web preferences apply to
+the next session opened and switches to the next launch. When a restart is needed
+the window says so and offers **Restart to apply**.
+
 ## If macOS says "Veyra" Not Opened
 
 A build without a Developer ID certificate is signed ad hoc: macOS will run it,

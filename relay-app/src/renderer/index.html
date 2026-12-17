@@ -210,6 +210,18 @@
               <span class="capLimits" id="capLimits"></span>
               <span class="capVerdict" id="capVerdict"></span>
             </div>
+            <div class="capCompat" id="capCompat">
+              <div class="capCompatTop">
+                <strong class="capCompatTitle">Compatibility mode</strong>
+                <div class="capCompatChoices" id="capCompatChoices" role="group" aria-label="Compatibility mode">
+                  <button class="chip chipButton" type="button" data-compat="off">Off</button>
+                  <button class="chip chipButton" type="button" data-compat="auto">Auto</button>
+                  <button class="chip chipButton" type="button" data-compat="on">On</button>
+                </div>
+                <button class="btn ghost tiny" type="button" id="capCompatRestart" hidden>Restart to apply</button>
+              </div>
+              <p class="capCompatNote" id="capCompatNote">Auto turns Chromium's graphics acceleration and caches down when this PC cannot keep up, so Relay Chromium still loads pages.</p>
+            </div>
           </div>
 
           <div class="sessionBar">
