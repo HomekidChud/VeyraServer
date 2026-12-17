@@ -575,7 +575,10 @@ function renderCompatibility(info) {
     return;
   }
   if (!compat.active || compat.level === "normal") {
-    note.textContent = `${COMPAT_WORDS[preference] || "Auto"} — Chromium runs with the settings it ships with. Auto turns it down from this PC and from what Chromium has already failed at.`;
+    // The switches from a previous level are still in Chromium until the app
+    // restarts, so saying "as it ships" without that would be a small lie.
+    const pending = compat.restartRequired ? " Restart Veyra to drop the switches the last level applied." : "";
+    note.textContent = `${COMPAT_WORDS[preference] || "Auto"} — Chromium runs with the settings it ships with. Auto turns it down from this PC and from what Chromium has already failed at.${pending}`;
     return;
   }
   const reason = (compat.reasons || [])[0] || compat.blurb || "";
@@ -789,7 +792,9 @@ function bindBrowser() {
 
   $("#capCompatRestart").addEventListener("click", async () => {
     toast("Restarting", "Veyra restarts so Chromium can start with compatibility mode.", "good");
-    await window.veyra.restartCompatibility();
+    // The app quits before it can answer, so a rejected invoke here is the
+    // restart working, not a fault to report.
+    try { await window.veyra.restartCompatibility(); } catch {}
   });
 
   $("#sessionNew").addEventListener("click", async () => {

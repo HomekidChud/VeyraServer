@@ -366,6 +366,19 @@ function parseStored(value) {
   };
 }
 
+/**
+ * The level Chromium should start at on the next launch.
+ *
+ * A record that says "off" and "minimal" at once can only come from an
+ * interrupted write or a hand edit. Off wins: the choice is the newer fact, and
+ * starting a machine with switches it was told to drop is worse than starting it
+ * plain for one launch.
+ */
+function launchLevel(stored) {
+  const state = parseStored(stored);
+  return state.preference === "off" ? "normal" : state.level;
+}
+
 function serializeStored({ preference, level, failures, cacheMB } = {}) {
   const state = parseStored({ preference, level, failures, cacheMB, updatedAt: Date.now() });
   return { preference: state.preference, level: state.level, failures: state.failures, cacheMB: state.cacheMB, updatedAt: Date.now() };
@@ -405,6 +418,7 @@ module.exports = {
   escalateForFailures,
   parseStored,
   serializeStored,
+  launchLevel,
   sameSwitchNames,
   webPreferencesFor
 };

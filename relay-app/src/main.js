@@ -1975,7 +1975,7 @@ function applyCompatibilityAtLaunch() {
   const stored = readCompatibilityStored();
   compatibilityPreference = stored.preference;
   compatibilityFailures = { ...stored.failures };
-  compatibilityProfile = compatibility.profileFor(stored.level, { cacheMB: stored.cacheMB });
+  compatibilityProfile = compatibility.profileFor(compatibility.launchLevel(stored), { cacheMB: stored.cacheMB });
   compatibilityProfile.reasons = [stored.level === "normal"
     ? "Compatibility mode is off at launch — the last run did not need it."
     : "Compatibility mode is starting at the level the last run settled on."];
