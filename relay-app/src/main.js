@@ -27,6 +27,7 @@ const { spawn } = require("node:child_process");
 const { gradeMachine, admitSession, formatBytes } = require("./capability");
 const sessionsStore = require("./sessions");
 const compatibility = require("./compatibility");
+const { normalizeServerText } = require("./server-address.js");
 
 const APP_NAME = "Veyra";
 const DEFAULT_SERVER = "https://veyraserver-xscy.onrender.com";
@@ -2494,12 +2495,20 @@ function registerIpc() {
   }));
   ipcMain.handle("app:logs", () => state.logs.slice(-400));
   ipcMain.handle("config:save", (_event, patch) => {
-    const config = writeConfig(patch || {});
+    let next = patch || {};
+    // A relay pointed at an address it cannot open reports "Not paired" forever,
+    // so a server value is checked before it is written rather than after.
+    if (next.server !== undefined) {
+      const checked = normalizeServerText(next.server);
+      if (checked.error) return { ok: false, error: checked.error, config: readConfig() };
+      next = { ...next, server: checked.value };
+    }
+    const config = writeConfig(next);
     if (patch && patch.startWithWindows !== undefined) applyLoginItem(config);
     if (patch && patch.stealth !== undefined) applyStealth({ recreate: true });
     state.config = config;
     broadcast();
-    return config;
+    return { ok: true, config };
   });
   ipcMain.handle("relay:paste", (_event, text) => {
     const parsed = parseCredentials(text);
