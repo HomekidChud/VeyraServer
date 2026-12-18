@@ -3979,9 +3979,8 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   let query = "";
   try { const u = new URL(url); const cont = u.searchParams.get("continue"); const src = cont ? new URL(cont) : u; query = src.searchParams.get("q") || src.searchParams.get("query") || ""; } catch {}
   const googleQuery = googleProxySearchQuery(url);
-  const google = info?.type === "unusual-traffic" || info?.type === "google-search-interstitial";
-  const title = info?.type === "google-search-interstitial" ? "Google did not return a results page" :
-    google ? "Google is asking for a captcha" : "This site requires its own security verification";
+  const google = info?.type === "unusual-traffic";
+  const title = google ? "Google is asking for a captcha" : "This site requires its own security verification";
   const why = google
     ? "Google did not serve search results through Fast Proxy. Continue with Veyra Search or open Google directly. Veyra will not bypass Google's checks."
     : `Veyra's server proxy detected a security or bot-verification page (${escapeHtml(info?.type || "verification")}). It was not indexed as site content and Veyra will not attempt to bypass the site's security controls.`;
@@ -11092,9 +11091,15 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   if (mode === "view" && mayTransform && /html/i.test(result.contentType) && googleProxySearchQuery(canonical) &&
       googleProxySearchQuery(result.finalUrl || canonical) &&
       /<a\b[^>]*href=["'](?:https:\/\/(?:www\.)?google\.(?:com|co\.uk|co\.in))?\/httpservice\/retry\/enablejs(?:[?"'])/i.test(result.body.toString("utf8", 0, 30000))) {
-    res.setHeader("X-Veyra-Challenge", "google-search-interstitial");
-    res.setHeader("X-Veyra-Canonical-URL", canonical);
-    return res.status(200).type("html").send(challengeFallbackHtml(canonical, { type: "google-search-interstitial" }, sid, requestOrigin(req)));
+    // Google answers a search only to a JavaScript client: every server-side
+    // fetch gets this enable-JS page instead of results, and the proxy cannot
+    // run Google's bundle on the visitor's behalf. Putting a card here said why
+    // the search could not work; sending the tab to Google makes the search
+    // work, which is what the card's own "open directly" link was for.
+    const googleTarget = googleProxySearchQuery(result.finalUrl || canonical) ? (result.finalUrl || canonical) : canonical;
+    res.setHeader("x-veyra-direct-google", "enablejs");
+    res.setHeader("cache-control", "no-store");
+    return res.redirect(302, googleTarget);
   }
   // Same safety fix as the early 302: only redirect when the Referer origin
   // matches YouTube itself (native tab). Fast-proxy iframes must receive the
