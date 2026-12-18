@@ -120,6 +120,30 @@ const assert = require("assert");
     assert.equal(suggest.status, 200);
     assert.ok(Array.isArray(suggest.json.suggestions));
 
+    // ---- seed discovery: a topic turns into crawlable sites ----
+    app.locals.veyraWebSearch = { search: async query => ({ provider: "fixture", results: query === "nothing" ? [] : [
+      { url: "https://shop.example.test/login", title: "Sign in", snippet: "" },
+      { url: "https://shop.example.test/", title: "Shop", snippet: "A shop" },
+      { url: "https://shop.example.test/categories?utm_source=x", title: "Categories", snippet: "" },
+      { url: "https://help.example.test/orders", title: "Help", snippet: "" },
+      { url: "https://other.example.test/deep/page/one", title: "Deep", snippet: "" },
+    ] }) };
+    const discover = await fetchJson("/api/v1/discover?q=shop", { headers: { Authorization: `Bearer ${key}` } });
+    assert.equal(discover.status, 200);
+    assert.deepEqual(discover.json.sites.map(site => site.host), ["shop.example.test", "other.example.test"], "one site per host, and sign-in or help pages are never a starting point");
+    assert.ok(discover.json.sites[0].url.startsWith("https://shop.example.test"), "the shallowest page on a site is the one kept");
+    const discoverText = await fetchJson("/api/v1/discover?q=shop&format=text", { headers: { Authorization: `Bearer ${key}` } });
+    const discoverLines = discoverText.text.trim().split("\n");
+    assert.equal(discoverLines.length, 2, "text format is one URL per line");
+    assert.ok(discoverLines[0].startsWith("https://shop.example.test"));
+    const discoverNoQuery = await fetchJson("/api/v1/discover", { headers: { Authorization: `Bearer ${key}` } });
+    assert.equal(discoverNoQuery.status, 400);
+    assert.equal(discoverNoQuery.json.code, "DISCOVER_QUERY_REQUIRED");
+    const discoverNoSites = await fetchJson("/api/v1/discover?q=nothing", { headers: { Authorization: `Bearer ${key}` } });
+    assert.equal(discoverNoSites.status, 404, "an empty result is a clear miss, not an empty list");
+    assert.equal(discoverNoSites.json.code, "DISCOVER_NO_SITES");
+    delete app.locals.veyraWebSearch;
+
     // ---- fetch endpoint: validation + SSRF guard (network-free) ----
     const fetchBad = await fetchJson("/api/v1/fetch", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ url: "not a url" }) });
     assert.equal(fetchBad.status, 400);
