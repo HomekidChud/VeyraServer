@@ -187,6 +187,15 @@ function unusualTrafficHtml() {
     assert.match(html, /--code/ , "the paste box must expect the relay command");
     assert.match(html, /"veyra:challenge"[\s\S]{0,400}auto:false/,
       "the card must not ask the app to auto-hand the tab away before the command can be pasted");
+    // The app probes a proxied frame for Veyra's runtime a couple of seconds
+    // after it loads and treats silence as a page that escaped the proxy: it
+    // reloaded the card and then offered to open the real site, which on a
+    // Google search pulled the tab to google.com before the card was read.
+    // A card served by Veyra itself therefore has to answer that probe.
+    assert.match(html, /veyra:embed-probe-ack/,
+      "the card must answer the app's frame probe so it is not mistaken for an escaped page");
+    assert.match(html, /veyra:dom-ready/,
+      "the card must report readiness so the tab does not wait on a runtime it does not have");
     assert.match(html, /Open directly in a new tab/, "the framed card must offer a way out to a real tab");
     assert.match(html, /Search with Veyra/);
     r = await view("https://example.com/search?q=example");
