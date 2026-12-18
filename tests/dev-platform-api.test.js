@@ -110,9 +110,15 @@ const assert = require("assert");
     assert.ok(hours.json.hours[currentHour] >= 1, "the current hour includes this request");
 
     // ---- search + suggest (index may be empty; envelope must be right) ----
+    app.locals.veyraWebSearch = { search: async () => ({ provider: "fixture", results: [{ url: "https://search.example.test/hit", title: "Hit", snippet: "" }] }) };
     const search = await fetchJson("/api/v1/search?q=veyra", { headers: { Authorization: `Bearer ${key}` } });
     assert.equal(search.status, 200);
     assert.ok(Array.isArray(search.json.results), "search returns a results array");
+    assert.equal(search.json.provider, "fixture", "an empty local index falls through to the live engines instead of answering nothing");
+    assert.equal(search.json.results.length, 1);
+    const searchIndexOnly = await fetchJson("/api/v1/search?q=veyra&index=1", { headers: { Authorization: `Bearer ${key}` } });
+    assert.equal(searchIndexOnly.json.provider, "veyra-index", "?index=1 pins the search to the local index");
+    delete app.locals.veyraWebSearch;
     const searchNoQuery = await fetchJson("/api/v1/search", { headers: { Authorization: `Bearer ${key}` } });
     assert.equal(searchNoQuery.status, 400);
     assert.equal(searchNoQuery.json.code, "SEARCH_QUERY_REQUIRED");
