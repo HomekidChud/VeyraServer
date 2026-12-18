@@ -8686,6 +8686,26 @@ app.get('/api/v1/usage/hours', requirePlatformKey, (req, res) => {
   res.json({ ok: true, keyId: k.id, hours, windowHours: 24 });
 });
 
+// Platform API searches through the caller's own relay.
+//
+// The Programmable Search API needs a key and a quota. A paired relay is the
+// visitor's own computer, where Google answers a real browser with no key, so a
+// key-authenticated search may name its relay (x-veyra-relay-code plus
+// x-veyra-relay-secret, or ?relay_code=&secret=) and the query is run by that
+// relay and read from the page its Chrome built. Returns {lane} when the relay
+// carries the query, {error} when one was asked for but cannot, and {} when none
+// was asked for. A named relay never silently falls back to Veyra's address.
+async function platformRelayLane(req) {
+  const raw = String(req.get("x-veyra-relay-code") || req.query.relay_code || "").trim();
+  if (!raw) return {};
+  const verdict = await relayAccessFor(raw, req);
+  if (!verdict.ok) return { error: { status: verdict.status, code: verdict.code, message: verdict.error } };
+  const lane = relaySearchLaneFor(verdict.code);
+  if (!lane) return { error: { status: 503, code: "RELAY_NOT_CONNECTED", message: "That relay is not running. Start the Veyra relay on your computer, then search again." } };
+  noteRelayLiveness(verdict);
+  return { lane };
+}
+
 // GET /api/v1/search?q= — search with an API key. The local index only holds
 // what this deployment has crawled, so a fresh or self-hosted install answers
 // every query with nothing. When the index has no match this falls through to
@@ -8700,13 +8720,16 @@ app.get('/api/v1/search', requirePlatformKey, async (req, res) => {
   try {
     const started = Date.now();
     indexed = localSearch(query, offset, limit);
-    if (indexed.results.length || String(req.query.index || "") === "1") {
+    const wantsRelay = !!(req.get("x-veyra-relay-code") || req.query.relay_code);
+    if ((indexed.results.length && !wantsRelay) || String(req.query.index || "") === "1") {
       return res.json({ ok: true, query, ...indexed, provider: "veyra-index", responseTimeMs: Date.now() - started });
     }
   } catch (e) { return respondError(res, 500, e.message, "SEARCH_ERROR"); }
+  const relay = await platformRelayLane(req);
+  if (relay.error) return respondError(res, relay.error.status, relay.error.message, relay.error.code);
   try {
     const started = Date.now();
-    const result = await (app.locals.veyraWebSearch || webSearch).search(query, {
+    const result = await (relay.lane?.web || app.locals.veyraWebSearch || webSearch).search(query, {
       offset, limit, lang: "en", feed: false, reference: true,
       engine: typeof req.query.engine === "string" ? req.query.engine.slice(0, 32) : "",
       signal: AbortSignal.timeout(12000),
@@ -8716,7 +8739,7 @@ app.get('/api/v1/search', requirePlatformKey, async (req, res) => {
     // them a caller cannot tell "this engine has nothing" from "this engine was
     // never asked, because it needs a key".
     const attempts = Array.isArray(result?.attempts) ? result.attempts : [];
-    res.json({ ok: true, query, total: results.length, results, offset, limit, indexSize: indexed.indexSize, terms: indexed.terms, filters: indexed.filters, provider: result?.provider || "web", live: true, attempts, responseTimeMs: Date.now() - started });
+    res.json({ ok: true, query, total: results.length, results, offset, limit, indexSize: indexed.indexSize, terms: indexed.terms, filters: indexed.filters, provider: result?.provider || "web", live: true, viaRelay: !!relay.lane, attempts, responseTimeMs: Date.now() - started });
   } catch (e) { respondError(res, 502, "Search is temporarily unavailable.", "SEARCH_UNAVAILABLE"); }
 });
 
@@ -8763,9 +8786,11 @@ app.get('/api/v1/discover', requirePlatformKey, platformRateLimit({ max: 20, win
   if (!query) return respondError(res, 400, "Provide a topic to find sites for: ?q=shop", "DISCOVER_QUERY_REQUIRED");
   const limit = Math.min(25, Math.max(1, Number(req.query.limit || 10) || 10));
   const started = Date.now();
+  const relay = await platformRelayLane(req);
+  if (relay.error) return respondError(res, relay.error.status, relay.error.message, relay.error.code);
   let result;
   try {
-    result = await (app.locals.veyraWebSearch || webSearch).search(query, {
+    result = await (relay.lane?.web || app.locals.veyraWebSearch || webSearch).search(query, {
       // Ask for plenty of rows regardless of how few sites are wanted: sign-in
       // pages, query-string URLs and scaffolding subdomains are thrown away
       // below, so a small limit against a small pool can filter down to nothing
@@ -8781,7 +8806,7 @@ app.get('/api/v1/discover', requirePlatformKey, platformRateLimit({ max: 20, win
   if (String(req.query.format || "").toLowerCase() === "text") {
     return res.type("text/plain; charset=utf-8").send(sites.map(site => site.url).join("\n") + "\n");
   }
-  res.json({ ok: true, query, total: sites.length, sites, provider: result?.provider || "none", responseTimeMs: Date.now() - started });
+  res.json({ ok: true, query, total: sites.length, sites, provider: result?.provider || "none", viaRelay: !!relay.lane, responseTimeMs: Date.now() - started });
 });
 
 // GET /api/v1/suggest?q= — search suggestions from the Veyra index.
