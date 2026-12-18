@@ -3193,6 +3193,7 @@ app.get("/view_source/:sourceId/:link", (req, res) => {
 const MAX_HTTP_READER_BYTES = Math.min(CFG.maxProxyTextBytes || 4 * 1024 * 1024, 4 * 1024 * 1024);
 function httpReaderError(error) {
   const code = String(error?.code || "HTTP_READER_FAILED").toUpperCase();
+  const upstreamStatus = Number(error?.status) || 0;
   const known = {
     INVALID_URL: [400, "A valid public HTTP(S) URL is required."],
     URL_TOO_LONG: [400, "Reader URLs are limited to 2,048 characters."],
@@ -3207,7 +3208,26 @@ function httpReaderError(error) {
     YOUTUBE_UNAVAILABLE: [502, "YouTube's public metadata endpoint is temporarily unavailable."],
   };
   const [status, message] = known[code] || [502, "The page could not be extracted over HTTP."];
-  return { status, code, message };
+  if (known[code] || !upstreamStatus) return { status, code, message };
+  // The site answered, just not with a page: an upstream 4xx is the site's own
+  // verdict, not a reader fault. Reporting it as a bare 502 made a missing page
+  // indistinguishable from a broken reader, which is what a crawl needs to tell
+  // apart before it spends the next request on the same dead URL.
+  if (upstreamStatus >= 400 && upstreamStatus < 500) {
+    const upstream = {
+      401: [403, "The site requires sign-in before it will serve that page."],
+      403: [403, "The site refused to serve that page to Veyra."],
+      404: [404, "The page does not exist (the site returned HTTP 404)."],
+      410: [410, "The page has been removed (the site returned HTTP 410)."],
+      429: [429, "The site is rate limiting Veyra. Try again shortly."],
+    };
+    const [mappedStatus, mappedMessage] = upstream[upstreamStatus] || [502, `The site refused the request (HTTP ${upstreamStatus}).`];
+    return { status: mappedStatus, code: `UPSTREAM_HTTP_${upstreamStatus}`, message: mappedMessage, upstreamStatus };
+  }
+  return { status, code, message, upstreamStatus };
+}
+function statusDetail(failure) {
+  return failure?.upstreamStatus ? { upstreamStatus: failure.upstreamStatus } : {};
 }
 function httpReaderRequestOrigin(req) {
   for (const raw of [CFG.publicApiOrigin, process.env.RENDER_EXTERNAL_URL]) {
@@ -8362,7 +8382,7 @@ function requirePlatformKey(req, res, next) {
   const raw = m ? m[1] : "";
   if (!raw.startsWith("vyr_live_")) return respondError(res, 401, "Provide an API key: Authorization: Bearer vyr_live_…", "PLATFORM_KEY_REQUIRED");
   const found = platformFindKeyByHash(platformHashKey(raw));
-  if (!found) return respondError(res, 401, "That API key is not valid or was revoked.", "PLATFORM_KEY_INVALID");
+  if (!found) return respondError(res, 401, "That API key is not valid on this server. Keys are issued per deployment, so a key created on another Veyra host will not work here unless the deployments share a database.", "PLATFORM_KEY_INVALID");
   const k = found.key, u = k.usage || (k.usage = { requests: 0, last24h: 0, window: [] });
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   u.window = (Array.isArray(u.window) ? u.window : []).filter(t => Number(t) > cutoff);
@@ -8734,7 +8754,7 @@ app.post('/api/v1/read', requirePlatformKey, platformRateLimit({ max: 60, window
     res.json({ ok: true, ...page });
   } catch (error) {
     const failure = httpReaderError(error);
-    respondError(res, failure.status, failure.message, failure.code);
+    respondError(res, failure.status, failure.message, failure.code, statusDetail(failure));
   }
 });
 
@@ -8759,7 +8779,7 @@ app.post('/api/v1/read/batch', requirePlatformKey, platformRateLimit({ max: 20, 
         results[index] = { ok: true, ...(await platformReadPage(url, req.body?.maxChars, req)) };
       } catch (error) {
         const failure = httpReaderError(error);
-        results[index] = { ok: false, url, code: failure.code, error: failure.message };
+        results[index] = { ok: false, url, code: failure.code, error: failure.message, ...statusDetail(failure) };
       }
     }
   };
