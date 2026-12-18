@@ -8656,17 +8656,34 @@ app.get('/api/v1/usage/hours', requirePlatformKey, (req, res) => {
   res.json({ ok: true, keyId: k.id, hours, windowHours: 24 });
 });
 
-// GET /api/v1/search?q= — search the Veyra index with an API key.
-app.get('/api/v1/search', requirePlatformKey, (req, res) => {
+// GET /api/v1/search?q= — search with an API key. The local index only holds
+// what this deployment has crawled, so a fresh or self-hosted install answers
+// every query with nothing. When the index has no match this falls through to
+// the same live engines the browser uses, which is what makes search useful on
+// localhost; ?index=1 pins it to the local index instead.
+app.get('/api/v1/search', requirePlatformKey, async (req, res) => {
   const query = String(req.query.q || "").trim().slice(0, CFG.maxSearchQueryChars);
   if (!query) return respondError(res, 400, "Provide a search term: ?q=…", "SEARCH_QUERY_REQUIRED");
   const offset = Math.max(0, Number(req.query.offset || 0) || 0);
   const limit = Math.min(CFG.maxSearchResults, Math.max(1, Number(req.query.limit || 10) || 10));
+  let indexed;
   try {
     const started = Date.now();
-    const result = localSearch(query, offset, limit);
-    res.json({ ok: true, ...result, provider: "veyra-index", responseTimeMs: Date.now() - started });
-  } catch (e) { respondError(res, 500, e.message, "SEARCH_ERROR"); }
+    indexed = localSearch(query, offset, limit);
+    if (indexed.results.length || String(req.query.index || "") === "1") {
+      return res.json({ ok: true, query, ...indexed, provider: "veyra-index", responseTimeMs: Date.now() - started });
+    }
+  } catch (e) { return respondError(res, 500, e.message, "SEARCH_ERROR"); }
+  try {
+    const started = Date.now();
+    const result = await (app.locals.veyraWebSearch || webSearch).search(query, {
+      offset, limit, lang: "en", feed: false, reference: true,
+      engine: typeof req.query.engine === "string" ? req.query.engine.slice(0, 32) : "",
+      signal: AbortSignal.timeout(12000),
+    });
+    const results = (Array.isArray(result?.results) ? result.results : []).filter(row => canonicalKey(row?.url)).slice(0, limit);
+    res.json({ ok: true, query, total: results.length, results, offset, limit, indexSize: indexed.indexSize, terms: indexed.terms, filters: indexed.filters, provider: result?.provider || "web", live: true, responseTimeMs: Date.now() - started });
+  } catch (e) { respondError(res, 502, "Search is temporarily unavailable.", "SEARCH_UNAVAILABLE"); }
 });
 
 /* ---------- seed discovery ----------
