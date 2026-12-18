@@ -162,6 +162,26 @@ function unusualTrafficHtml() {
     assert.equal(r.headers.get("x-veyra-direct-google"), "enablejs");
     assert.equal(r.headers.get("cache-control"), "no-store");
     assert.equal(r.headers.get("x-veyra-challenge"), null, "no challenge card is shown for a searchable page");
+    // The same search inside the fast-proxy iframe must not be redirected:
+    // Google refuses framing, so the browser kills a cross-origin 302 in a
+    // frame and the tab goes blank (chrome-error, net::ERR_BLOCKED_BY_RESPONSE).
+    // A framed read gets the card, whose actions can reach a real tab.
+    const framedHeaders = { "sec-fetch-dest": "iframe", accept: "text/html" };
+    r = await fetch(`${base}/api/view?url=${encodeURIComponent("https://www.google.com/search?q=example")}&sid=challengetestsid00000000001`,
+      { redirect: "manual", headers: framedHeaders });
+    // The proxy first moves a document onto its escaped path; the frame follows
+    // that same-origin hop, and the Google hand-off happens on the second one.
+    assert.equal(r.status, 302);
+    const escaped = r.headers.get("location");
+    assert.ok(escaped, "the first hop must be the escaped-path form of the page");
+    r = await fetch(new URL(escaped, base), { redirect: "manual", headers: framedHeaders });
+    assert.equal(r.status, 200, "a framed Google search must render a page, not redirect into a frame Google blocks");
+    assert.equal(String(r.headers.get("x-veyra-challenge") || ""), "google-search-interstitial");
+    assert.equal(r.headers.get("x-veyra-direct-google"), "framed");
+    html = await r.text();
+    assert.match(html, /Google did not return a results page/);
+    assert.match(html, /Open directly in a new tab/, "the framed card must offer a way out to a real tab");
+    assert.match(html, /Search with Veyra/);
     r = await view("https://example.com/search?q=example");
     assert.equal(r.headers.get("x-veyra-challenge"), null);
     assert.doesNotMatch(await r.text(), /Search with Veyra/);

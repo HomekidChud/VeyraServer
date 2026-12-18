@@ -2231,6 +2231,14 @@ function documentNavigation(req) {
   if (dest) return false;
   return /text\/html/i.test(String(req.get("Accept") || ""));
 }
+// A subframe navigation — the fast-proxy iframe — as opposed to a top-level
+// one. Only the browser sends Sec-Fetch-Dest, so a request without it is
+// treated as top-level, which is what the proxy's own redirects have always
+// assumed for native tabs and API callers.
+function framedNavigation(req) {
+  const dest = String(req.get("Sec-Fetch-Dest") || "").toLowerCase();
+  return dest === "iframe" || dest === "frame";
+}
 // The escaped (path-based) form is only safe for site paths that cannot be
 // confused with Veyra's own origin routes: not a reserved asset/brand path,
 // not /api/*, and not a bare static asset (those are loaded as resources,
@@ -3979,9 +3987,14 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   let query = "";
   try { const u = new URL(url); const cont = u.searchParams.get("continue"); const src = cont ? new URL(cont) : u; query = src.searchParams.get("q") || src.searchParams.get("query") || ""; } catch {}
   const googleQuery = googleProxySearchQuery(url);
-  const google = info?.type === "unusual-traffic";
-  const title = google ? "Google is asking for a captcha" : "This site requires its own security verification";
-  const why = google
+  const googleCaptcha = info?.type === "unusual-traffic";
+  const googleSearch = info?.type === "google-search-interstitial";
+  const title = googleSearch ? "Google did not return a results page"
+    : googleCaptcha ? "Google is asking for a captcha"
+    : "This site requires its own security verification";
+  const why = googleSearch
+    ? "Google answers a search only to a browser running its own scripts, so a search cannot render inside this frame. Open Google directly to finish the search, or search with Veyra."
+    : googleCaptcha
     ? "Google did not serve search results through Fast Proxy. Continue with Veyra Search or open Google directly. Veyra will not bypass Google's checks."
     : `Veyra's server proxy detected a security or bot-verification page (${escapeHtml(info?.type || "verification")}). It was not indexed as site content and Veyra will not attempt to bypass the site's security controls.`;
   const alt = query ? [
@@ -11110,6 +11123,20 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
     // the search could not work; sending the tab to Google makes the search
     // work, which is what the card's own "open directly" link was for.
     const googleTarget = googleProxySearchQuery(result.finalUrl || canonical) ? (result.finalUrl || canonical) : canonical;
+    // A 302 into Google only works for a top-level navigation. Google refuses
+    // framing (X-Frame-Options/CSP), so the same redirect inside the fast-proxy
+    // iframe is killed by the browser and the frame shows a blank
+    // chrome-error page — the tab looks dead with no explanation. A framed read
+    // gets the card instead, whose "open directly" action asks the app for a
+    // real tab, which Google will load. The card cannot complete the search in
+    // place, but a blank frame could not either.
+    if (framedNavigation(req)) {
+      res.setHeader("X-Veyra-Challenge", "google-search-interstitial");
+      res.setHeader("X-Veyra-Canonical-URL", canonical);
+      res.setHeader("x-veyra-direct-google", "framed");
+      res.setHeader("cache-control", "no-store");
+      return res.status(200).type("html").send(challengeFallbackHtml(googleTarget, { type: "google-search-interstitial" }, sid, requestOrigin(req)));
+    }
     res.setHeader("x-veyra-direct-google", "enablejs");
     res.setHeader("cache-control", "no-store");
     return res.redirect(302, googleTarget);
