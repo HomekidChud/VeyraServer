@@ -31,6 +31,31 @@ assert.match(encrypted[0].snippet, /Cloudy this evening/);
 assert.match(encrypted[1].url, /^https:\/\/www\.timeanddate\.com\/?$/, "a truncated breadcrumb falls back to the site root");
 assert.ok(encrypted.every(r => !/google\.com/.test(r.url)), "no google.com links leak out");
 
+// Breadcrumbs cut inside the last step used to survive as /collections/storage-and-… and reached
+// the research queue as INVALID_URL. Each shape from a real report is checked: none may keep the
+// cut text, none may be extended, and the row must say the address is not a page address.
+const cutCases = [
+  ["https://www.lakeland.co.uk", " \u203a collections \u203a storage-and-\u2026", "https://www.lakeland.co.uk/"],
+  ["https://www.utilitygift.co.uk", " \u203a collections \u203a storage-org...", "https://www.utilitygift.co.uk/"],
+  ["https://www.houseandgarden.co.uk", " \u203a gallery \u203a best-inde\u2026", "https://www.houseandgarden.co.uk/"],
+  ["https://aliceinscandiland.com", " \u203a blog \u203a post \u203a house-and\u2026", "https://aliceinscandiland.com/"],
+];
+const cutHtml = `<div id="search">${cutCases.map(([host, tail], i) => `<div class="MjjYud"><a href="https://www.google.com/goto?url=${gotoToken}${i}"><h3>Result ${i} storage</h3><cite>${host}<span> ${tail.replace(/\u203a/g, "&#8250;")}</span></cite></a><div class="VwiC3b">A shop description.</div></div>`).join("")}</div>`;
+const cutRows = parseGoogleHtml(cutHtml);
+assert.equal(cutRows.length, 4);
+cutRows.forEach((r, i) => {
+  assert.ok(!/\u2026|\.\.\./.test(r.url), "no ellipsis in a returned url");
+  assert.equal(r.url.replace(/\/$/, ""), cutCases[i][2].replace(/\/$/, ""), "only the site root is trusted");
+  assert.equal(r.urlTruncated, true);
+  assert.equal(r.urlSource, "breadcrumb_root");
+  assert.match(r.displayUrl, /\u2026|\.\.\./, "the cut text stays visible as displayUrl only");
+});
+// A complete breadcrumb and a real href are still passed through, with their origin recorded.
+assert.equal(encrypted[0].urlSource, "breadcrumb");
+assert.equal(encrypted[0].urlTruncated, false);
+const realHref = parseGoogleHtml(`<div class="g"><a href="/url?q=https%3A%2F%2Fwww.lakeland.co.uk%2Fcollections%2Fstorage-and-organisation&amp;sa=U"><h3>Storage</h3></a><div>desc</div></div>`);
+assert.equal(realHref[0].url, "https://www.lakeland.co.uk/collections/storage-and-organisation");
+
 const legacyHtml = `<div class="g"><a href="https://example.org/a"><h3>Example result</h3></a><div>A description.</div></div>`;
 assert.equal(parseGoogleHtml(legacyHtml).length, 1, "classic div.g markup still parses");
 

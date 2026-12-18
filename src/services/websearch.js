@@ -140,24 +140,29 @@ function decodeHtmlEntities(value) {
 const stripTags = value => decodeHtmlEntities(String(value || "").replace(/<[^>]*>/g, " "));
 // A rendered Google result no longer links anywhere useful: the anchor carries
 // an encrypted /goto?url=CAES... token that cannot be read back into a URL.
-// The visible breadcrumb beside the title does hold the real address, so the
-// result's address is rebuilt from it ("https://www.bbc.co.uk › weather").
+// The visible breadcrumb beside the title does hold the address, so it is used
+// when it is complete ("https://www.bbc.co.uk › weather").
+//
+// Google cuts long breadcrumbs, either as a whole step ("› … ›") or inside the
+// last step ("› storage-and-…"). A cut breadcrumb is not an address: guessing
+// the rest sends the reader to a 404, and keeping the cut text produced URLs
+// like /collections/storage-and-… that were queued as research targets. So any
+// ellipsis anywhere means only the site root is trusted, and the row says so.
+const CITE_ELLIPSIS = /\u2026|%E2%80%A6|\.{2,}/i;
 function googleCiteUrl(citeText) {
-  const text = cleanText(stripTags(citeText), 300).replace(/\s*›\s*/g, "\u203a");
-  if (!text) return "";
+  const text = cleanText(stripTags(citeText), 300).replace(/\s*\u203a\s*/g, "\u203a");
+  if (!text) return { url: "", truncated: false };
   const parts = text.split("\u203a");
   const head = parts.shift().trim().replace(/^https?:\/\//i, "").replace(/^\/\//, "");
-  const host = head.split("/")[0].replace(/[.,;:]+$/, "");
-  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host)) return "";
+  const host = head.split("/")[0].replace(/[.,;:\u2026]+$/, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host)) return { url: "", truncated: false };
   const rest = parts.map(part => part.trim()).filter(Boolean);
-  // A breadcrumb cut short ("... ") cannot be turned into a real path, and
-  // guessing one sends the reader to a 404, so the site root is used instead.
-  const truncated = rest.some(part => /^(?:\u2026|\.{2,})$/.test(part)) || /^\/(?:\u2026|\.{2,})/.test(head);
+  const truncated = CITE_ELLIPSIS.test(text);
   const path = truncated ? "" : rest
     .map(part => part.replace(/^\/+|\/+$/g, "").replace(/\s+/g, "%20"))
     .filter(Boolean)
     .join("/");
-  return `https://${host}${path ? `/${path}` : ""}`;
+  return { url: `https://${host}${path ? `/${path}` : ""}`, truncated };
 }
 function parseGoogleHtml(html) {
   const source = String(html || "");
@@ -188,12 +193,23 @@ function parseGoogleHtml(html) {
     const unwrapped = googleUnwrap(href) || String(href || "");
     let url = /^https?:\/\//i.test(unwrapped) ? unwrapped : "";
     const token = !url || googleInternal(url) || /\/goto\?|\/url\?/i.test(url);
-    if (token) url = googleCiteUrl(cite);
+    let urlSource = "href", urlTruncated = false;
+    if (token) {
+      const built = googleCiteUrl(cite);
+      url = built.url; urlTruncated = built.truncated;
+      urlSource = urlTruncated ? "breadcrumb_root" : "breadcrumb";
+    }
     if (!url || !/^https?:\/\//i.test(url) || googleInternal(url)) continue;
     const key = canonicalKey(url);
     if (!key || seen.has(key)) continue;
     const item = row(url, title, snippet, "google");
     if (!item) continue;
+    // Where the address came from travels with the row. A caller must be able
+    // to tell a real href from a rebuilt breadcrumb, and a root-only row from
+    // a result page: the cut text is kept as displayUrl but never as the url.
+    item.urlSource = urlSource;
+    item.urlTruncated = urlTruncated;
+    if (urlTruncated) item.displayUrl = cleanText(stripTags(cite), 300);
     seen.add(key); out.push(item);
   }
   // Older / simplified markup keeps the classic result container and real hrefs.
