@@ -10629,7 +10629,20 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
   const preserveQuery = mode === "resource";
   const canonical = formRouting?.url || mergeStrayProxyParams(req, firstValidUrl([query.url, query.target, query.u], req.get('Origin') || undefined, { preserveQuery })) || proxyRefererCanonical(req);
   const download = downloadOption === true || forceDownload || String(query.download || "") === "1";
-  if (!canonical) return respondError(res, 400, "Missing or invalid public HTTP(S) URL.", "INVALID_URL");
+  if (!canonical) {
+    // A navigation that arrives without a usable target used to answer with
+    // JSON, so the tab showed a raw {"error":"Missing or invalid public HTTP(S)
+    // URL."} document and the page it came from was gone. A browser navigation
+    // gets a coded page with the request id instead; API callers still get JSON.
+    serverLog("warn", "PROXY", `Navigation without a usable target (${mode})`, { requestId: req.veyraRequestId, code: "INVALID_URL" });
+    if (wantsHtmlDocument(req)) {
+      return sendViewFailurePage(req, res, {
+        status: 400, message: "This link did not carry a page address Veyra could open. Go back and try again.",
+        publicCode: "INVALID_URL", upstreamCode: null, requestId: req.veyraRequestId
+      });
+    }
+    return respondError(res, 400, "Missing or invalid public HTTP(S) URL.", "INVALID_URL");
+  }
   await assertPublicUrl(canonical);
   const accept = proxyAcceptForResource(req, mode);
   const method = req.method.toUpperCase();

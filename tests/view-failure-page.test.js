@@ -55,6 +55,22 @@ assert.match(serverSource, /wantsHtmlDocument\(req\)\) return sendViewFailurePag
     const json = await api.json();
     assert.equal(json.code, "PROXY_VIEW_ERROR");
     assert.equal(json.upstreamCode, "ENOTFOUND");
+
+    // 3. A page opened without a usable target gets a coded page, not raw JSON.
+    const lost = await fetch(`${base}/api/view`, {
+      headers: { Accept: "text/html,application/xhtml+xml", "Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate" }
+    });
+    const lostBody = await lost.text();
+    assert.equal(lost.status, 400, "a lost target is the caller's mistake, not a site failure");
+    assert.match(lost.headers.get("content-type") || "", /text\/html/, "a navigation must not receive JSON");
+    assert.match(lostBody, /INVALID_URL/, "the page names the reason");
+    assert.match(lostBody, /<h1>/, "the page is never blank");
+
+    // 4. The JSON contract is unchanged for callers that ask for it.
+    const lostJson = await fetch(`${base}/api/view`, { headers: { Accept: "application/json" } });
+    assert.equal(lostJson.status, 400);
+    assert.match(lostJson.headers.get("content-type") || "", /json/);
+    assert.equal((await lostJson.json()).code, "INVALID_URL");
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
