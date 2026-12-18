@@ -613,6 +613,15 @@ const browserCorsOptions = {
   preflightContinue: false,
   exposedHeaders: ["X-Veyra-Request-ID", "X-Veyra-Canonical-URL", "X-Veyra-Challenge", "X-Veyra-Content-Type", "X-Veyra-Session-ID", "X-Veyra-Session-Expires", "Retry-After"]
 };
+/* Chrome's Private Network Access check: a page on the public web calling a
+   server on this machine (the developer platform on GitHub Pages calling
+   http://127.0.0.1:10000, for example) sends a preflight asking permission, and
+   the request is refused unless the answer opts in. Only the header the browser
+   asked for is set, and the origin rules below still decide who may call. */
+app.use((req, res, next) => {
+  if (req.get("Access-Control-Request-Private-Network")) res.set("Access-Control-Allow-Private-Network", "true");
+  next();
+});
 const browserCors = cors(browserCorsOptions);
 const proxyOptionsCors = cors({ ...browserCorsOptions, preflightContinue: true });
 app.use((req, res, next) => {
