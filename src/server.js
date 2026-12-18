@@ -4017,7 +4017,7 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   const chromiumNote = CHROMIUM_VERIFY_DISABLED
     ? ""
     : `<p style="font-size:13px;margin-top:18px">Chromium shows the site's own check so <b>you</b> can complete it. Veyra does not solve, evade, or weaken CAPTCHA/anti-bot checks. Once you finish the check, this tab returns to the fast proxy automatically.</p>`;
-  const chromiumScript = CHROMIUM_VERIFY_DISABLED ? "" : `<script>(function(){var m={type:"veyra:challenge",url:${JSON.stringify(String(url)).replace(/</g, "\\u003c")},kind:${JSON.stringify(String(info?.type || "verification"))},provider:${JSON.stringify(String(info?.provider || ""))},auto:${process.env.CHALLENGE_AUTO_HANDOFF == null ? "true" : /^(1|true|yes|on)$/i.test(String(process.env.CHALLENGE_AUTO_HANDOFF)) ? "true" : "false"}};try{if(parent!==window)parent.postMessage(m,"*")}catch(e){}var b=document.getElementById("veyraChromium");if(b){if(parent===window){b.href=${JSON.stringify(String(url)).replace(/</g, "\\u003c")};b.target="_blank";b.textContent="Open Google directly to verify"}else b.onclick=function(e){e.preventDefault();m.auto=false;m.manual=true;try{parent.postMessage(m,"*")}catch(x){}}}})();</script>`;
+  const chromiumScript = CHROMIUM_VERIFY_DISABLED ? "" : `<script>(function(){var m={type:"veyra:challenge",url:${JSON.stringify(String(url)).replace(/</g, "\\u003c")},kind:${JSON.stringify(String(info?.type || "verification"))},provider:${JSON.stringify(String(info?.provider || ""))},auto:${info?.autoHandoff === false ? "false" : process.env.CHALLENGE_AUTO_HANDOFF == null ? "true" : /^(1|true|yes|on)$/i.test(String(process.env.CHALLENGE_AUTO_HANDOFF)) ? "true" : "false"}};try{if(parent!==window)parent.postMessage(m,"*")}catch(e){}var b=document.getElementById("veyraChromium");if(b){if(parent===window){b.href=${JSON.stringify(String(url)).replace(/</g, "\\u003c")};b.target="_blank";b.textContent="Open Google directly to verify"}else b.onclick=function(e){e.preventDefault();m.auto=false;m.manual=true;try{parent.postMessage(m,"*")}catch(x){}}}})();</script>`;
   // The cross-session cookie handoff (open the real site in your own
   // browser, then bring your cookies back) was removed. Sign-in and
   // verification happen inside the fast proxy: the challenge page runs in
@@ -11151,7 +11151,12 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       // attached; when one is attached but still returned Google's enable-JS
       // page, there is nothing left to offer and the card just explains.
       const relayOffer = !relayActiveFor(sid);
-      return res.status(200).type("html").send(challengeFallbackHtml(googleTarget, { type: "google-search-interstitial", relayOffer }, sid, requestOrigin(req)));
+      // The card must stay put. Every other challenge page asks the app to hand
+      // the tab to Chromium the moment it loads (auto:true), which on a Google
+      // search meant the card appeared and the tab was pulled away to google.com
+      // before the relay command could be pasted. The Chromium button is still
+      // there for anyone who wants it, as a deliberate click.
+      return res.status(200).type("html").send(challengeFallbackHtml(googleTarget, { type: "google-search-interstitial", relayOffer, autoHandoff: false }, sid, requestOrigin(req)));
     }
     res.setHeader("x-veyra-direct-google", "enablejs");
     res.setHeader("cache-control", "no-store");

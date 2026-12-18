@@ -185,6 +185,8 @@ function unusualTrafficHtml() {
     assert.match(html, /\/api\/session\/challengetestsid00000000001\/relay\/pair/,
       "the offer must pair through the relay-pair endpoint for this session");
     assert.match(html, /--code/ , "the paste box must expect the relay command");
+    assert.match(html, /"veyra:challenge"[\s\S]{0,400}auto:false/,
+      "the card must not ask the app to auto-hand the tab away before the command can be pasted");
     assert.match(html, /Open directly in a new tab/, "the framed card must offer a way out to a real tab");
     assert.match(html, /Search with Veyra/);
     r = await view("https://example.com/search?q=example");
