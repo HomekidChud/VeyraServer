@@ -3989,10 +3989,18 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   const googleQuery = googleProxySearchQuery(url);
   const googleCaptcha = info?.type === "unusual-traffic";
   const googleSearch = info?.type === "google-search-interstitial";
-  const title = googleSearch ? "Google did not return a results page"
+  // A relay can do what the proxy cannot: Google's search runs in the
+  // visitor's own Chromium there, and every page after it does too. When a
+  // framed search hits the enable-JS wall with no relay connected, the card
+  // offers to attach one instead of only explaining the dead end.
+  const relayOffer = googleSearch && info?.relayOffer === true && !!sid;
+  const title = relayOffer ? "Use your relay for this search"
+    : googleSearch ? "Google did not return a results page"
     : googleCaptcha ? "Google is asking for a captcha"
     : "This site requires its own security verification";
-  const why = googleSearch
+  const why = relayOffer
+    ? "Google answers a search only to a browser running its own scripts, so the proxy cannot show results. Your relay runs on your own computer, where Google's scripts do run."
+    : googleSearch
     ? "Google answers a search only to a browser running its own scripts, so a search cannot render inside this frame. Open Google directly to finish the search, or search with Veyra."
     : googleCaptcha
     ? "Google did not serve search results through Fast Proxy. Continue with Veyra Search or open Google directly. Veyra will not bypass Google's checks."
@@ -4026,8 +4034,11 @@ function challengeFallbackHtml(url, info, sid = "", apiOrigin = "") {
   // load with ERR_BLOCKED_BY_RESPONSE. A popup opened by the top-level app is
   // a normal tab and always works. If the app does not answer the ping (very
   // old cached frontend), the plain link still runs as before.
+  const relayPairUrl = relayOffer ? `/api/session/${encodeURIComponent(sid)}/relay/pair` : "";
+  const relayForm = relayOffer ? `<form id="veyraRelayForm" class="relay"><label for="veyraRelayCommand">Would you like to use the relay for this?</label><p class="hint">Start Veyra Relay on your computer, then paste the command it prints. The search then renders in your own browser, and so does every page after it.</p><input id="veyraRelayCommand" autocomplete="off" spellcheck="false" placeholder="node veyra-relay.js --code … --secret …"><button class="primary" type="submit">Use my relay</button><p class="hint" id="veyraRelayStatus" role="status"></p></form>` : "";
+  const relayScript = relayOffer ? `<script>(function(){var f=document.getElementById('veyraRelayForm'),i=document.getElementById('veyraRelayCommand'),s=document.getElementById('veyraRelayStatus');if(!f||!i||!s)return;function say(t){s.textContent=t}f.addEventListener('submit',function(e){e.preventDefault();var text=String(i.value||'').trim(),code='',secret='';var mc=text.match(/--code[=\\s]+["']?([A-Za-z0-9_-]+)/),ms=text.match(/--secret[=\\s]+["']?([A-Za-z0-9_-]+)/);if(mc)code=mc[1];if(ms)secret=ms[1];if(!code||!secret){try{var u=new URL(text);code=code||u.searchParams.get('code')||'';secret=secret||u.searchParams.get('secret')||''}catch(x){}}if(!code||!secret){say('Paste the whole command, including --code and --secret.');return}say('Connecting…');fetch(${JSON.stringify(relayPairUrl)},{method:'POST',headers:{'content-type':'application/json','x-veyra-relay-secret':secret},body:JSON.stringify({code:code})}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){return{ok:r.ok,j:j}})}).then(function(x){if(!x.ok||!x.j||x.j.ok===false){say((x.j&&(x.j.error||x.j.message))||'That relay could not be paired.');return}location.reload()}).catch(function(){say('Could not reach Veyra to pair the relay.')})})})();</${"script"}>` : "";
   const handoffEscapeScript = `<script>(function(){if(parent===window)return;var haveParent=false;try{addEventListener('message',function(ev){try{var d=ev.data;if(d&&d.type==='veyra:open-direct-ack')haveParent=true}catch(e){}});parent.postMessage({type:'veyra:open-direct-ping'},'*')}catch(e){}var links=document.querySelectorAll('.actions a[target="_blank"]');for(var i=0;i<links.length;i++){(function(a){a.addEventListener('click',function(e){if(!haveParent)return;e.preventDefault();try{parent.postMessage({type:'veyra:open-direct',url:a.href},'*')}catch(err){}})})(links[i])}})();</${"script"}>`;
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10151d;color:#eaf0f6;font:15px/1.5 system-ui,sans-serif}.card{max-width:650px;margin:24px;padding:32px;background:#171e28;border:1px solid #303a48;border-radius:18px;box-shadow:0 20px 60px #0008}.ey{font-size:11px;letter-spacing:.15em;text-transform:uppercase;color:#86a9d5}.card h1{font-size:26px;margin:10px 0}.card p{color:#aab5c4}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}.actions :is(a,button){padding:10px 15px;border-radius:9px;text-decoration:none;font:inherit;cursor:pointer}.primary{background:#4b82c9;color:#fff;border:0}.secondary{border:1px solid #3a4657;color:#dce5ef}.secondary:hover{background:#1f2835}</style></head><body><main class="card"><div class="ey">Veyra Browser</div><h1>${escapeHtml(title)}</h1><p>${why}</p><div class="actions">${veyraSearch}${chromiumActions}<a class="${veyraSearch ? "secondary" : directClass}" href="${safe}" target="_blank" rel="noopener noreferrer">Open directly in a new tab</a><a class="secondary" href="${escapeHtml(makeViewUrl(url, sid))}">Retry through Veyra</a>${alt}</div>${chromiumNote}</main>${chromiumScript}${handoffEscapeScript}${searchFallbackScript}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10151d;color:#eaf0f6;font:15px/1.5 system-ui,sans-serif}.card{max-width:650px;margin:24px;padding:32px;background:#171e28;border:1px solid #303a48;border-radius:18px;box-shadow:0 20px 60px #0008}.ey{font-size:11px;letter-spacing:.15em;text-transform:uppercase;color:#86a9d5}.card h1{font-size:26px;margin:10px 0}.card p{color:#aab5c4}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}.actions :is(a,button){padding:10px 15px;border-radius:9px;text-decoration:none;font:inherit;cursor:pointer}.primary{background:#4b82c9;color:#fff;border:0}.secondary{border:1px solid #3a4657;color:#dce5ef}.secondary:hover{background:#1f2835}.relay{margin-top:20px;padding-top:18px;border-top:1px solid #2b3542}.relay label{display:block;font-weight:600;margin-bottom:6px}.relay .hint{font-size:13px;margin:0 0 10px}.relay input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #3a4657;background:#0f141b;color:#eaf0f6;font:inherit;margin-bottom:10px}</style></head><body><main class="card"><div class="ey">Veyra Browser</div><h1>${escapeHtml(title)}</h1><p>${why}</p>${relayForm}<div class="actions">${veyraSearch}${chromiumActions}<a class="${veyraSearch ? "secondary" : directClass}" href="${safe}" target="_blank" rel="noopener noreferrer">Open directly in a new tab</a><a class="secondary" href="${escapeHtml(makeViewUrl(url, sid))}">Retry through Veyra</a>${alt}</div>${chromiumNote}</main>${chromiumScript}${relayScript}${handoffEscapeScript}${searchFallbackScript}</body></html>`;
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m])); }
 
@@ -11135,7 +11146,12 @@ async function proxyRequest(req, res, mode, { formRouting, download: downloadOpt
       res.setHeader("X-Veyra-Canonical-URL", canonical);
       res.setHeader("x-veyra-direct-google", "framed");
       res.setHeader("cache-control", "no-store");
-      return res.status(200).type("html").send(challengeFallbackHtml(googleTarget, { type: "google-search-interstitial" }, sid, requestOrigin(req)));
+      // A relay renders the search in the visitor's own Chromium, which is the
+      // one way a Google search works inside the frame. Offer it when none is
+      // attached; when one is attached but still returned Google's enable-JS
+      // page, there is nothing left to offer and the card just explains.
+      const relayOffer = !relayActiveFor(sid);
+      return res.status(200).type("html").send(challengeFallbackHtml(googleTarget, { type: "google-search-interstitial", relayOffer }, sid, requestOrigin(req)));
     }
     res.setHeader("x-veyra-direct-google", "enablejs");
     res.setHeader("cache-control", "no-store");
