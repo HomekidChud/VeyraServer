@@ -8732,7 +8732,11 @@ app.get('/api/v1/discover', requirePlatformKey, platformRateLimit({ max: 20, win
   let result;
   try {
     result = await (app.locals.veyraWebSearch || webSearch).search(query, {
-      limit: Math.min(40, limit * 3), lang: "en",
+      // Ask for plenty of rows regardless of how few sites are wanted: sign-in
+      // pages, query-string URLs and scaffolding subdomains are thrown away
+      // below, so a small limit against a small pool can filter down to nothing
+      // and look like the topic has no sites at all.
+      limit: Math.min(40, Math.max(20, limit * 4)), lang: "en",
       region: typeof req.query.region === "string" ? req.query.region.slice(0, 8) : "",
       feed: false, reference: true, signal: AbortSignal.timeout(12000),
     }).catch(error => ({ error }));

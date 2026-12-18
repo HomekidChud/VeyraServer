@@ -148,6 +148,17 @@ const assert = require("assert");
     const discoverNoSites = await fetchJson("/api/v1/discover?q=nothing", { headers: { Authorization: `Bearer ${key}` } });
     assert.equal(discoverNoSites.status, 404, "an empty result is a clear miss, not an empty list");
     assert.equal(discoverNoSites.json.code, "DISCOVER_NO_SITES");
+    // A small limit must not shrink the candidate pool to nothing: engines rank
+    // sign-in pages and query-string URLs highly, and those all get filtered.
+    app.locals.veyraWebSearch = { search: async (query, options = {}) => ({
+      provider: "fixture",
+      results: Array.from({ length: 8 }, (_, index) => index === 7
+        ? { url: "https://only-good.example.test/", title: "Good", snippet: "" }
+        : { url: `https://junk${index}.example.test/login`, title: "Sign in", snippet: "" }).slice(0, options.limit || 8),
+    }) };
+    const discoverSmallLimit = await fetchJson("/api/v1/discover?q=shop&limit=2", { headers: { Authorization: `Bearer ${key}` } });
+    assert.equal(discoverSmallLimit.status, 200, "a small limit still finds sites when the best row is further down the results");
+    assert.deepEqual(discoverSmallLimit.json.sites.map(site => site.host), ["only-good.example.test"]);
     delete app.locals.veyraWebSearch;
 
     // ---- fetch endpoint: validation + SSRF guard (network-free) ----
