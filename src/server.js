@@ -8649,6 +8649,66 @@ app.get('/api/v1/search', requirePlatformKey, (req, res) => {
   } catch (e) { respondError(res, 500, e.message, "SEARCH_ERROR"); }
 });
 
+/* ---------- seed discovery ----------
+   A crawl should not need a hand-written list of URLs. This turns a topic
+   ("shop", "ai pricing") into the sites worth starting from: it runs Veyra's
+   own web search and keeps the best URL per site, dropping the pages that are
+   never useful as a starting point (sign-in, carts, checkouts, legal pages). */
+const DISCOVER_DEAD_PATH = /\/(?:log-?in|sign-?in|signup|register|create-account|account|accounts|cart|basket|checkout|orders?|wishlist|help|support|faq|privacy|terms|cookies?|legal|contact|about)(?:\/|$)/i;
+const DISCOVER_DEAD_HOST = /^(?:help|support|status|docs|cdn|static|api|assets|img)\./i;
+function discoverSites(rows, limit) {
+  const byHost = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const url = canonicalKey(row?.url);
+    if (!url) continue;
+    let parsed;
+    try { parsed = new URL(url); } catch { continue; }
+    if (!/^https?:$/.test(parsed.protocol)) continue;
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    if (!host || !host.includes(".") || DISCOVER_DEAD_HOST.test(host)) continue;
+    if (parsed.search) continue;
+    const path = parsed.pathname.replace(/\/+$/, "") || "/";
+    if (DISCOVER_DEAD_PATH.test(path)) continue;
+    const depth = path === "/" ? 0 : path.split("/").filter(Boolean).length;
+    const existing = byHost.get(host);
+    // Search order is relevance order, so the first hit for a host wins unless a
+    // later one sits shallower in the same site, which is a better way in.
+    if (existing && existing.depth <= depth) continue;
+    byHost.set(host, {
+      url, host, depth,
+      title: String(row.title || "").replace(/\s+/g, " ").trim().slice(0, 200),
+      snippet: String(row.snippet || "").replace(/\s+/g, " ").trim().slice(0, 300),
+      provider: String(row.provider || row.source || ""),
+    });
+  }
+  return [...byHost.values()].slice(0, limit).map(({ depth, ...site }) => site);
+}
+
+// GET /api/v1/discover?q= — turn a topic into starting sites for a crawl.
+// ?format=text returns one URL per line so it can be appended straight to a
+// seed file without any parsing.
+app.get('/api/v1/discover', requirePlatformKey, platformRateLimit({ max: 20, windowMs: 60000, scope: "key" }), async (req, res) => {
+  const query = String(req.query.q || "").trim().slice(0, CFG.maxSearchQueryChars);
+  if (!query) return respondError(res, 400, "Provide a topic to find sites for: ?q=shop", "DISCOVER_QUERY_REQUIRED");
+  const limit = Math.min(25, Math.max(1, Number(req.query.limit || 10) || 10));
+  const started = Date.now();
+  let result;
+  try {
+    result = await (app.locals.veyraWebSearch || webSearch).search(query, {
+      limit: Math.min(40, limit * 3), lang: "en",
+      region: typeof req.query.region === "string" ? req.query.region.slice(0, 8) : "",
+      feed: false, reference: true, signal: AbortSignal.timeout(12000),
+    }).catch(error => ({ error }));
+  } catch (error) { result = { error }; }
+  if (result?.error) return respondError(res, 502, "Site discovery is temporarily unavailable.", "DISCOVER_UNAVAILABLE");
+  const sites = discoverSites(result?.results, limit);
+  if (!sites.length) return respondError(res, 404, "No sites were found for that topic. Try a broader term.", "DISCOVER_NO_SITES", { query });
+  if (String(req.query.format || "").toLowerCase() === "text") {
+    return res.type("text/plain; charset=utf-8").send(sites.map(site => site.url).join("\n") + "\n");
+  }
+  res.json({ ok: true, query, total: sites.length, sites, provider: result?.provider || "none", responseTimeMs: Date.now() - started });
+});
+
 // GET /api/v1/suggest?q= — search suggestions from the Veyra index.
 app.get('/api/v1/suggest', requirePlatformKey, (req, res) => {
   const q = String(req.query.q || "").trim().slice(0, CFG.maxSearchQueryChars);
