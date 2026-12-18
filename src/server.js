@@ -8477,11 +8477,24 @@ app.post('/api/platform/waitlist/:id/accept', requireAdmin, async (req, res) => 
   const result = await sendPlatformEmail({ to: x.email, subject: "Your Veyra platform access is ready", html: `<p>Hi ${escapeHtml(x.name || "there")},</p><p>Your Veyra Developer Platform access is ready.</p><p><a href="${escapeHtml(base)}">Open the Veyra platform</a> and sign in to create your workspace.</p>${x.plan === "early_access" ? `<p>Early access is <strong>$2.99/month</strong>. ${checkout ? `<a href="${escapeHtml(checkout)}">Continue to secure checkout</a>.` : "A checkout link will be added by the Veyra team."}</p>` : ""}<p>Keep your API keys private and rotate them regularly.</p>` });
   x.emailStatus = result.status; writePlatformWaitlist(rows); res.json({ ok: true, entry: publicWaitlistEntry(x), email: result });
 });
+/* Billing on the platform is a profile form, not a payment: it exists so the
+   hosted service knows who to invoice. A server someone runs on their own machine
+   has nobody to invoice, so key creation there does not ask for one. The test is
+   the socket peer address, never a header, so a forwarded or proxied request
+   cannot claim to be local; VEYRA_BILLING_OPTIONAL=1 waives it for other setups. */
+function platformBillingWaived(req) {
+  if (/^(1|true|yes|on)$/i.test(String(process.env.VEYRA_BILLING_OPTIONAL || ""))) return true;
+  const peer = String(req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+  return peer === "127.0.0.1" || peer === "::1";
+}
+
 app.get('/api/platform/pricing', (req, res) => res.json({ ok: true, currency: "USD", plans: PLATFORM_PRICING }));
 app.get('/api/platform/overview', requireUser, (req, res) => {
   const d = platformData(req.veyraUser), owner = platformOwner(req.veyraUser);
   const waitlist = owner ? readPlatformWaitlist() : [];
-  res.json({ ok: true, owner, billing: owner ? { status: "owner_free", provider: null } : d.platform.billing, workspaces: d.platform.workspaces.map(platformPublicWorkspace), limits: owner ? { workspaces: 999, keysPerWorkspace: 999 } : { workspaces: 3, keysPerWorkspace: 10 }, pricing: PLATFORM_PRICING, waitlist: owner ? { total: waitlist.length, pending: waitlist.filter(x => x.status === "pending").length, entries: waitlist.map(publicWaitlistEntry) } : null });
+  const billing = owner ? { status: "owner_free", provider: null }
+    : (platformBillingWaived(req) && d.platform.billing.status !== "configured" ? { status: "not_required", provider: null } : d.platform.billing);
+  res.json({ ok: true, owner, billing, workspaces: d.platform.workspaces.map(platformPublicWorkspace), limits: owner ? { workspaces: 999, keysPerWorkspace: 999 } : { workspaces: 3, keysPerWorkspace: 10 }, pricing: PLATFORM_PRICING, waitlist: owner ? { total: waitlist.length, pending: waitlist.filter(x => x.status === "pending").length, entries: waitlist.map(publicWaitlistEntry) } : null });
 });
 app.post('/api/platform/billing/setup', requireUser, (req, res) => {
   if (platformOwner(req.veyraUser)) return res.json({ ok: true, billing: { status: "owner_free", provider: null } });
@@ -8523,7 +8536,7 @@ app.get('/api/platform/workspaces/:id/keys', requireUser, (req, res) => {
 });
 app.post('/api/platform/workspaces/:id/keys', requireUser, (req, res) => {
   const d = platformData(req.veyraUser), w = d.platform.workspaces.find(x => x.id === req.params.id); if (!w) return respondError(res, 404, "Workspace not found.", "WORKSPACE_NOT_FOUND");
-  const owner = platformOwner(req.veyraUser); if (!owner && d.platform.billing.status !== "configured") return respondError(res, 402, "Set up billing before creating API keys.", "BILLING_REQUIRED");
+  const owner = platformOwner(req.veyraUser); if (!owner && !platformBillingWaived(req) && d.platform.billing.status !== "configured") return respondError(res, 402, "Set up billing before creating API keys.", "BILLING_REQUIRED");
   if (!owner && w.keys.filter(k => !k.revokedAt).length >= 10) return respondError(res, 402, "This workspace reached its API key limit.", "PLATFORM_KEY_LIMIT");
   const name = req.body?.name != null ? platformCheckName(req.body.name, { min: 2, max: 80 }) : "Default key";
   if (!name) return respondError(res, 400, "API key name must be 2–80 characters and include a letter or digit.", "API_KEY_NAME_INVALID");
@@ -12657,4 +12670,4 @@ const __workerOps = {
   discover: (text, kind, base, contentType) => collectDiscovery(text, kind, base, contentType)
 };
 
-module.exports = { app, rankScriptDirs, chunkContentTypeMatches, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, staticAssetMaxAge, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
+module.exports = { app, platformBillingWaived, rankScriptDirs, chunkContentTypeMatches, relayIdentities, relayFirstPolicy, deviceEgress, relayOnlyFor, relayActiveFor, relayCodeFor, RELAY_MODE, subscriptions, authStore, get accessGate() { return accessGate; }, browserEngine, mongoStore, mergeStrayProxyParams, detectChallenge, maybeCompressProxyPayload, proxyCompressibleContentType, CFG, browserCapabilitySignals, canRenderHtmlWithBrowser, renderHtmlWithBrowser, __workerOps, sessionManager, vpnManager, workerPool, scheduleCrawl, crawlQueue, activeCrawlCount, effectiveMaxActiveJobs, sweepAbandonedCrawls, createJob, jobs, collectDiscovery, VEYRA_CONFIG, Semaphore, normalizeUrl, resolveNavigation, resolveResource, makeViewUrl, makeResourceUrl, rewriteHtml, rewriteCssText, rewriteJsText, rewriteMediaManifest, harvestMediaCandidates, injectRuntime, detectChallenge, PriorityFrontier, BrowserTaskScheduler, CooperativeRobotPool, robotsAllowed, crawlPriority, crawlLimitForContentType, tokenizeSearch, parseSearchQuery, localSearch, searchIndexStats, indexDocument, localSearchSuggestions, normalizeOpenEngineMode, shouldStartCrawlerForEngineMode, startVeyraServer, cacheSafeUrl, cacheSafeResponse, staticAssetMaxAge, fetchBuffer, escapedPageContext, escapedPathFor, requestOrigin, liveSessionId, resolveEscapedTarget, workerScopePrelude, noteClientResolvedPage, orphanedPageContext, DIRECT_HTTP_AGENT, UPSTREAM_MAX_HEADER_BYTES: require("./network/header-cap").UPSTREAM_MAX_HEADER_BYTES };
