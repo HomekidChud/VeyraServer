@@ -153,9 +153,15 @@ function unusualTrafficHtml() {
     r = await view("https://www.google.com/");
     assert.match(await r.text(), /Google Search<\/button>/);
     assert.equal(r.headers.get("x-veyra-challenge"), null);
-    r = await view("https://www.google.com/search?q=example");
-    assert.equal(r.headers.get("x-veyra-challenge"), "google-search-interstitial");
-    assert.match(await r.text(), /Google did not return a results page/);
+    // Google serves results only to a JavaScript client, so the proxy hands the
+    // search to Google itself instead of a card explaining it cannot run them.
+    r = await fetch(`${base}/api/view?url=${encodeURIComponent("https://www.google.com/search?q=example")}&sid=challengetestsid00000000001`,
+      { redirect: "manual" });
+    assert.equal(r.status, 302, "a Google search leaves the proxy instead of a dead end");
+    assert.equal(r.headers.get("location"), "https://www.google.com/search?q=example");
+    assert.equal(r.headers.get("x-veyra-direct-google"), "enablejs");
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    assert.equal(r.headers.get("x-veyra-challenge"), null, "no challenge card is shown for a searchable page");
     r = await view("https://example.com/search?q=example");
     assert.equal(r.headers.get("x-veyra-challenge"), null);
     assert.doesNotMatch(await r.text(), /Search with Veyra/);
