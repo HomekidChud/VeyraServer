@@ -13,10 +13,11 @@ app.locals.veyraReaderAssertPublic = async url => {
 };
 app.locals.veyraReaderFetch = async (url, options) => {
   fetches++;
-  assert.equal(url, "https://reader.fixture.test/article");
   assert.equal(options.engine, "http-reader");
   assert.equal(options.retries, 0);
   assert.ok(options.maxBytes <= 4 * 1024 * 1024);
+  if (url === "https://reader.fixture.test/missing") throw Object.assign(new Error("HTTP 404"), { status: 404 });
+  assert.equal(url, "https://reader.fixture.test/article");
   return {
     ok: true, status: 200, finalUrl: url, durationMs: 7,
     contentType: "text/html; charset=utf-8",
@@ -92,7 +93,11 @@ assert.equal(linkRows(["https://safe.fixture.test/ok", "https://safe.fixture.tes
     const privateTarget = await fetch(`${base}/api/scrape?url=${encodeURIComponent("http://127.0.0.1/private")}`);
     assert.equal(privateTarget.status, 403);
     assert.equal((await privateTarget.json()).code, "SSRF_BLOCKED");
-    assert.equal(fetches, 2, "sensitive and private URLs must be rejected before outbound fetches");
+    const missing = await fetch(`${base}/api/scrape?url=${encodeURIComponent("https://reader.fixture.test/missing")}`);
+    const missingBody = await missing.json();
+    assert.equal(missing.status, 404, "a page the site says is missing is reported as 404, not an opaque 502");
+    assert.equal(missingBody.code, "UPSTREAM_HTTP_404");
+    assert.equal(fetches, 3, "sensitive and private URLs must be rejected before outbound fetches");
     assert.equal(CFG.browserEnabled, false);
     console.log("HTTP scraper and reader route, CSP, URL safety, and official YouTube embed tests passed");
   } finally {
