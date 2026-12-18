@@ -8682,7 +8682,11 @@ app.get('/api/v1/search', requirePlatformKey, async (req, res) => {
       signal: AbortSignal.timeout(12000),
     });
     const results = (Array.isArray(result?.results) ? result.results : []).filter(row => canonicalKey(row?.url)).slice(0, limit);
-    res.json({ ok: true, query, total: results.length, results, offset, limit, indexSize: indexed.indexSize, terms: indexed.terms, filters: indexed.filters, provider: result?.provider || "web", live: true, responseTimeMs: Date.now() - started });
+    // The engines that were skipped or failed travel with the answer: without
+    // them a caller cannot tell "this engine has nothing" from "this engine was
+    // never asked, because it needs a key".
+    const attempts = Array.isArray(result?.attempts) ? result.attempts : [];
+    res.json({ ok: true, query, total: results.length, results, offset, limit, indexSize: indexed.indexSize, terms: indexed.terms, filters: indexed.filters, provider: result?.provider || "web", live: true, attempts, responseTimeMs: Date.now() - started });
   } catch (e) { respondError(res, 502, "Search is temporarily unavailable.", "SEARCH_UNAVAILABLE"); }
 });
 
