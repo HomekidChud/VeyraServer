@@ -179,7 +179,12 @@ function unusualTrafficHtml() {
     assert.equal(String(r.headers.get("x-veyra-challenge") || ""), "google-search-interstitial");
     assert.equal(r.headers.get("x-veyra-direct-google"), "framed");
     html = await r.text();
-    assert.match(html, /Google did not return a results page/);
+    assert.match(html, /Use your relay for this search/,
+      "with no relay attached the framed card must offer to use one");
+    assert.match(html, /Would you like to use the relay for this\?/);
+    assert.match(html, /\/api\/session\/challengetestsid00000000001\/relay\/pair/,
+      "the offer must pair through the relay-pair endpoint for this session");
+    assert.match(html, /--code/ , "the paste box must expect the relay command");
     assert.match(html, /Open directly in a new tab/, "the framed card must offer a way out to a real tab");
     assert.match(html, /Search with Veyra/);
     r = await view("https://example.com/search?q=example");
