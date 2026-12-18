@@ -1288,7 +1288,13 @@ function bind() {
   });
 
   $("#saveServer").addEventListener("click", async () => {
-    await window.veyra.saveConfig({ server: $("#setServer").value.trim() });
+    const saved = await window.veyra.saveConfig({ server: $("#setServer").value.trim() });
+    // An address the relay cannot open is refused here, in the field's own
+    // hint, instead of being stored and reported later as "Not paired".
+    if (saved && saved.ok === false) {
+      $("#serverHint").textContent = saved.error || "That server address cannot be used.";
+      return;
+    }
     $("#serverHint").textContent = "Saved.";
     setTimeout(() => { $("#serverHint").textContent = "Changing this needs a fresh pairing command from that server."; }, 2500);
   });
