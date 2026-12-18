@@ -272,5 +272,28 @@ const { searchEntry, googleProxySearchQuery } = require("../src/services/search-
   await meta.search("site:guide.example CSS grid", { ...nativeOptions, privateSearch: true });
   assert.equal(metaCalls.filter(u => u.hostname === "engine.example").length, 1);
 
+  // An engine on the operator's own machine answers over http on a port, which
+  // the private-destination guard blocks anyway, so the origin is refused up
+  // front instead of failing mid-request with a message about the wrong layer.
+  for (const rejected of ["http://127.0.0.1:8080", "http://engine.example", "https://engine.example:8080", "ftp://engine.example"]) {
+    const off = createWebSearch({ env: { WEB_SEARCH_ORDER: "searxng", VEYRA_SEARXNG_ORIGIN: rejected },
+      fetchText: async () => { throw new Error("an unusable engine origin must not be called"); } });
+    const offResult = await off.search("local engine", { engine: "searxng" });
+    assert.deepEqual(offResult.attempts[0], { provider: "searxng", skipped: "not-configured" }, `${rejected} is not a usable engine origin`);
+  }
+  const publicEngine = createWebSearch({ env: { WEB_SEARCH_ORDER: "searxng", VEYRA_SEARXNG_ORIGIN: "https://engine.example" },
+    fetchText: async url => ({ ok: true, text: JSON.stringify({ results: [
+      { url: "https://local.example/one", title: "Public engine", content: "Answer" }
+    ] }) }) });
+  assert.equal((await publicEngine.search("local engine", { engine: "searxng" })).results[0]?.url, "https://local.example/one", "a public https engine still answers");
+  // The skipped list is worth reporting once, with the setting that fixes it.
+  const notices = [];
+  const quiet = createWebSearch({ env: { WEB_SEARCH_ORDER: "google,brave" },
+    fetchText: async () => ({ ok: true, text: "{}" }), log: (level, source, message) => notices.push(message) });
+  await quiet.search("quiet engine");
+  await quiet.search("quiet engine two");
+  assert.equal(notices.filter(message => message.startsWith("google search provider")).length, 1, "the missing Google key is reported once");
+  assert.equal(notices.some(message => /GOOGLE_SEARCH_API_KEY/.test(message)), true, "the notice names the setting to set");
+
   console.log("Live web search regression tests passed (credentials, Google classification, bounded/adaptive parallelism, circuit cooldown, deadlines, cancellation, dedupe)");
 })().catch(error => { console.error(error); process.exit(1); });

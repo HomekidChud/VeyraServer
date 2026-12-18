@@ -32,6 +32,10 @@ function rows(value) {
 }
 
 function searxOrigin(value) {
+  // A private or loopback origin is refused here as well as in the fetch guard:
+  // an engine on this machine would answer over plain http on a port, but every
+  // outbound request passes the private-destination check, so accepting the
+  // origin would only move the failure later and less clearly.
   try {
     const u = new URL(value);
     return u.protocol === "https:" && !u.username && !u.password && !u.port &&

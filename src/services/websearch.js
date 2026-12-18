@@ -385,6 +385,14 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
   // used to answer with nothing.
   const relayTransport = Boolean(env.WEB_SEARCH_RELAY_TRANSPORT);
   const cache = new Map(); const MAX_CACHE = 200; const cooldowns = new Map(), nextAllowed = new Map();
+  // Which unconfigured engines have already been reported, so the notice names
+  // the missing setting once instead of on every search.
+  const skipNotices = new Set();
+  const SKIP_HINTS = {
+    google: "set GOOGLE_SEARCH_API_KEY and GOOGLE_SEARCH_CX, or reach Google through a browser relay",
+    brave: "set BRAVE_SEARCH_API_KEY",
+    searxng: "set VEYRA_SEARXNG_ORIGIN to a public https SearXNG instance"
+  };
   const health = Object.create(null);
   let stackBackoffUntil = 0;
   const providers = {
@@ -602,7 +610,18 @@ function createWebSearch({ fetchText, renderText = null, env = process.env, log 
     const attempts = []; let eligible = [];
     for (const name of requested) {
       if (feed && offset && providers[name].firstPage) continue;
-      if (!configured(name)) { attempts.push({ provider: name, skipped: "not-configured" }); continue; }
+      if (!configured(name)) {
+        attempts.push({ provider: name, skipped: "not-configured" });
+        // A provider that is never configured used to vanish from the answer
+        // without a word: the log showed the engines that failed and nothing
+        // about the one that was never asked, which reads as "it did not even
+        // load Google". Say it once per provider, with the setting that fixes it.
+        if (!skipNotices.has(name)) {
+          skipNotices.add(name);
+          log("info", "SEARCH", `${name} search provider is skipped because it is not configured (${SKIP_HINTS[name] || "no credentials are set for it"})`);
+        }
+        continue;
+      }
       if ((cooldowns.get(name) || 0) > Date.now()) { attempts.push({ provider: name, skipped: "cooldown" }); continue; }
       eligible.push(name);
     }
